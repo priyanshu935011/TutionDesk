@@ -3,6 +3,11 @@ import SystemSetting from "../models/SystemSetting.js";
 
 const SARVAM_BASE_URL = "https://api.sarvam.ai";
 
+const VALID_BULBUL_SPEAKERS = [
+  "shubh", "aditya", "rahul", "rohan", "amit", "dev", "ratan", "varun", "manan", "sumit", "kabir", "aayan", "ashutosh", "advait", "anand", "tarun", "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
+  "ritu", "priya", "neha", "pooja", "simran", "kavya", "ishita", "shreya", "roopa", "tanya", "shruti", "suhani", "kavitha", "rupali"
+];
+
 /**
  * Fetch Sarvam AI configuration from SystemSetting or process.env
  */
@@ -12,10 +17,16 @@ export async function getSarvamConfig() {
     const val = setting?.value || {};
     const apiKey = val.sarvamApiKey || process.env.SARVAM_API_KEY || "";
     const isEnabled = val.sarvamEnabled !== undefined ? Boolean(val.sarvamEnabled) : true;
-    const defaultVoice = val.sarvamTtsVoice || "meera";
-    const sttModel = val.sarvamSttModel || "saarika:v2";
-    const ttsModel = val.sarvamTtsModel || "bulbul:v1";
-    const pace = Number(val.sarvamPace ?? 1.05);
+    
+    // Validate speaker voice
+    let defaultVoice = (val.sarvamTtsVoice || "shubh").toLowerCase().trim();
+    if (!VALID_BULBUL_SPEAKERS.includes(defaultVoice)) {
+      defaultVoice = "shubh";
+    }
+
+    const sttModel = (val.sarvamSttModel === "saaras:v4" || val.sarvamSttModel === "saaras:v3") ? val.sarvamSttModel : "saaras:v4";
+    const ttsModel = (val.sarvamTtsModel === "bulbul:v3" || val.sarvamTtsModel === "bulbul:v4-flash") ? val.sarvamTtsModel : "bulbul:v3";
+    const pace = Number(val.sarvamPace ?? 1.0);
 
     return {
       apiKey: apiKey.trim(),
@@ -31,33 +42,35 @@ export async function getSarvamConfig() {
     return {
       apiKey: envKey,
       isEnabled: Boolean(envKey),
-      defaultVoice: "meera",
-      sttModel: "saarika:v2",
-      ttsModel: "bulbul:v1",
-      pace: 1.05,
+      defaultVoice: "shubh",
+      sttModel: "saaras:v4",
+      ttsModel: "bulbul:v3",
+      pace: 1.0,
     };
   }
 }
 
 /**
- * Convert tutor personality to Sarvam speaker
+ * Convert tutor personality to Sarvam Bulbul speaker
  */
 export function getSpeakerForTutor(tutorId, gender = "male", preferredVoice = null) {
-  if (preferredVoice) return preferredVoice;
+  if (preferredVoice && VALID_BULBUL_SPEAKERS.includes(String(preferredVoice).toLowerCase().trim())) {
+    return String(preferredVoice).toLowerCase().trim();
+  }
 
   switch (String(tutorId).toLowerCase()) {
     case "anaya":
-      return "meera"; // Warm, friendly female
+      return "ritu"; // Warm, friendly female
     case "aarav":
-      return "arvind"; // Clear, articulate male
+      return "shubh"; // Clear, engaging male
     case "professor":
-      return "amartya"; // Deep, academic male
+      return "ratan"; // Academic, deep male
     case "coach":
-      return "arvind"; // Energetic male
+      return "dev"; // Energetic, dynamic male
     case "examiner":
-      return "ratan"; // Firm, disciplined male
+      return "amit"; // Firm, focused male
     default:
-      return gender === "female" ? "meera" : "arvind";
+      return gender === "female" ? "ritu" : "shubh";
   }
 }
 
@@ -71,7 +84,7 @@ export function mapLanguageToCode(language) {
     case "hi":
       return "hi-IN";
     case "hinglish":
-      return "hi-IN"; // Sarvam Bulbul & Saarika handle Hinglish using hi-IN with auto code-switching
+      return "hi-IN"; // Sarvam Bulbul & Saaras handle Hinglish naturally via hi-IN with code-switching
     case "english":
     case "en":
       return "en-IN";
@@ -103,12 +116,12 @@ export function mapLanguageToCode(language) {
     case "or":
       return "od-IN";
     default:
-      return "hi-IN";
+      return "en-IN";
   }
 }
 
 /**
- * Text-to-Speech via Sarvam AI (Bulbul V3 / V1)
+ * Text-to-Speech via Sarvam AI (Bulbul V3 / V4)
  * Ultra-low latency voice synthesis for natural Indic & Hinglish speech
  */
 export async function textToSpeech({
@@ -129,7 +142,7 @@ export async function textToSpeech({
   }
 
   const cleanText = (text || "")
-    .replace(/[*#`_~]/g, "") // Strip markdown symbols
+    .replace(/[*#`_~[\]]/g, "") // Strip markdown symbols
     .replace(/\s+/g, " ")
     .trim();
 
@@ -137,32 +150,32 @@ export async function textToSpeech({
     return { success: false, message: "Empty text for speech synthesis" };
   }
 
-  // Maximum characters per chunk for Sarvam TTS is 500-1000
-  const speechText = cleanText.length > 800 ? cleanText.slice(0, 800) + "..." : cleanText;
+  // Maximum characters per chunk for Sarvam TTS is 2500
+  const speechText = cleanText.length > 1500 ? cleanText.slice(0, 1500) + "..." : cleanText;
   const targetLanguageCode = mapLanguageToCode(language);
   const selectedSpeaker = speaker || getSpeakerForTutor(tutorId, gender, config.defaultVoice);
-  const speechPace = pace || config.pace || 1.05;
+  const speechPace = pace || config.pace || 1.0;
+  const model = config.ttsModel && config.ttsModel.startsWith("bulbul:") ? config.ttsModel : "bulbul:v3";
 
   try {
+    const payload = {
+      text: speechText,
+      language_code: targetLanguageCode,
+      speaker: selectedSpeaker,
+      model,
+      pace: Number(speechPace) || 1.0,
+      speech_sample_rate: 22050,
+    };
+
     const response = await axios.post(
       `${SARVAM_BASE_URL}/text-to-speech`,
-      {
-        inputs: [speechText],
-        target_language_code: targetLanguageCode,
-        speaker: selectedSpeaker,
-        pitch: 0,
-        pace: speechPace,
-        loudness: 1.5,
-        speech_sample_rate: 16000,
-        enable_preprocessing: true,
-        model: config.ttsModel || "bulbul:v1",
-      },
+      payload,
       {
         headers: {
           "api-subscription-key": config.apiKey,
           "Content-Type": "application/json",
         },
-        timeout: 10000,
+        timeout: 12000,
       }
     );
 
@@ -174,7 +187,7 @@ export async function textToSpeech({
         mimeType: "audio/wav",
         speaker: selectedSpeaker,
         languageCode: targetLanguageCode,
-        model: config.ttsModel || "bulbul:v1",
+        model,
       };
     }
 
@@ -183,7 +196,8 @@ export async function textToSpeech({
       message: "No audio generated in Sarvam response",
     };
   } catch (error) {
-    const errorDetails = error.response?.data?.message || error.message;
+    const errorData = error.response?.data;
+    const errorDetails = errorData?.error?.message || errorData?.detail || errorData?.message || error.message;
     console.error("[SarvamService] textToSpeech error:", errorDetails);
     return {
       success: false,
@@ -194,38 +208,30 @@ export async function textToSpeech({
 }
 
 /**
- * Speech-to-Text via Sarvam AI (Saarika V2)
+ * Speech-to-Text via Sarvam AI (Saaras V4)
  * High accuracy speech recognition for Indian accents & Hinglish
  */
 export async function speechToText({
   audioBuffer,
   mimeType = "audio/wav",
   language = "Hinglish",
+  model = "saaras:v4",
 }) {
   const config = await getSarvamConfig();
   if (!config.apiKey) {
-    return {
-      success: false,
-      reason: "NO_API_KEY",
-      message: "Sarvam AI API key is not configured.",
-    };
+    return { success: false, message: "Sarvam AI API key is not configured." };
   }
 
-  const languageCode = mapLanguageToCode(language);
-
   try {
-    const FormDataModule = (await import("form-data")).default || (await import("form-data"));
-    const form = new FormDataModule();
-    const filename = mimeType.includes("mp3") ? "audio.mp3" : "audio.wav";
-    form.append("file", audioBuffer, { filename, contentType: mimeType });
-    form.append("model", config.sttModel || "saarika:v2");
-    form.append("language_code", languageCode);
-    form.append("with_diarization", "false");
+    const formData = new FormData();
+    const blob = new Blob([audioBuffer], { type: mimeType });
+    formData.append("file", blob, "speech.wav");
+    formData.append("model", config.sttModel || model || "saaras:v4");
+    formData.append("mode", "transcribe");
 
-    const response = await axios.post(`${SARVAM_BASE_URL}/speech-to-text`, form, {
+    const response = await axios.post(`${SARVAM_BASE_URL}/speech-to-text`, formData, {
       headers: {
         "api-subscription-key": config.apiKey,
-        ...form.getHeaders(),
       },
       timeout: 15000,
     });
@@ -234,10 +240,11 @@ export async function speechToText({
     return {
       success: true,
       transcript: transcript.trim(),
-      languageCode: response.data?.language_code || languageCode,
+      languageCode: response.data?.language_code || "hi-IN",
     };
   } catch (error) {
-    const errorDetails = error.response?.data?.message || error.message;
+    const errorData = error.response?.data;
+    const errorDetails = errorData?.error?.message || errorData?.detail || errorData?.message || error.message;
     console.error("[SarvamService] speechToText error:", errorDetails);
     return {
       success: false,
@@ -254,19 +261,17 @@ export async function testSarvamCredentials(apiKey) {
     return { success: false, message: "API key is required" };
   }
 
+  const startTime = Date.now();
   try {
     const response = await axios.post(
       `${SARVAM_BASE_URL}/text-to-speech`,
       {
-        inputs: ["ClassTech AI Voice Tutor connected successfully."],
-        target_language_code: "hi-IN",
-        speaker: "meera",
-        pitch: 0,
+        text: "ClassTech AI Voice Tutor connected successfully.",
+        language_code: "en-IN",
+        speaker: "shubh",
+        model: "bulbul:v3",
         pace: 1.0,
-        loudness: 1.5,
-        speech_sample_rate: 16000,
-        enable_preprocessing: true,
-        model: "bulbul:v1",
+        speech_sample_rate: 22050,
       },
       {
         headers: {
@@ -277,11 +282,14 @@ export async function testSarvamCredentials(apiKey) {
       }
     );
 
+    const latencyMs = Date.now() - startTime;
+
     if (response.data?.audios && response.data.audios.length > 0) {
       return {
         success: true,
-        message: "Sarvam AI connection verified successfully! Voices and models are operational.",
-        models: ["saarika:v2 (Speech-to-Text)", "bulbul:v1 (Text-to-Speech)"],
+        message: "Sarvam AI connection verified! Bulbul v3 & Indic speech engine operational.",
+        latencyMs,
+        models: ["saaras:v4 (Speech-to-Text)", "bulbul:v3 (Text-to-Speech)"],
       };
     }
 
@@ -290,7 +298,8 @@ export async function testSarvamCredentials(apiKey) {
       message: "Sarvam returned unexpected response format.",
     };
   } catch (error) {
-    const msg = error.response?.data?.message || error.message;
+    const errorData = error.response?.data;
+    const msg = errorData?.error?.message || errorData?.detail || errorData?.message || error.message;
     return {
       success: false,
       message: `Sarvam verification failed: ${msg}`,

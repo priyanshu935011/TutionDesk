@@ -272,6 +272,7 @@ Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentenc
     language,
     initialGreeting,
     initialGreetingAudio,
+    audioBase64: initialGreetingAudio,
     voiceProvider: initialGreetingAudio ? "sarvam" : "native",
     remainingSeconds: dailyLimitSeconds - currentUsage.seconds,
   };
