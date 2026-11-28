@@ -2,6 +2,7 @@ import { supabase } from "../utils/supabase.js";
 import { getOrCreateStudentEntitlement } from "./studentEntitlementService.js";
 import { callGeminiRaw } from "./aiService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
+import sarvamService from "./sarvamService.js";
 import axios from "axios";
 
 // Helper: Harvest logs for future model training
@@ -154,6 +155,8 @@ export async function getTutorConfig(userId, studentId) {
     isLocked: t.subscriptionTier === "premium" && !isPremium,
   }));
 
+  const sarvam = await sarvamService.getSarvamConfig();
+
   return {
     isPremium,
     dailyMinutesLimit,
@@ -163,6 +166,7 @@ export async function getTutorConfig(userId, studentId) {
     remainingMinutesToday: Math.round(remainingSeconds / 60),
     sessionsUsedToday: usage.sessionCount,
     tutors: availableTutors,
+    sarvamEnabled: sarvam.isEnabled,
     teachingModes: [
       { id: "ask_anything", title: "Ask Anything", desc: "Interactive conversational doubt solving" },
       { id: "learn_chapter", title: "Learn a Chapter", desc: "Structured pedagogical chapter walkthrough" },
@@ -236,6 +240,22 @@ Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentenc
     metadata: { sessionId, tutorId, subject, chapter, language },
   });
 
+  // Synthesize Sarvam AI voice audio for greeting
+  let initialGreetingAudio = null;
+  try {
+    const ttsRes = await sarvamService.textToSpeech({
+      text: initialGreeting,
+      tutorId: tutor.id,
+      gender: tutor.gender,
+      language,
+    });
+    if (ttsRes.success && ttsRes.audioBase64) {
+      initialGreetingAudio = ttsRes.audioBase64;
+    }
+  } catch (ttsErr) {
+    console.warn("[AiTutorService] Initial greeting Sarvam TTS error:", ttsErr.message);
+  }
+
   session.messages.push({
     role: "assistant",
     content: initialGreeting,
@@ -251,6 +271,8 @@ Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentenc
     teachingMode,
     language,
     initialGreeting,
+    initialGreetingAudio,
+    voiceProvider: initialGreetingAudio ? "sarvam" : "native",
     remainingSeconds: dailyLimitSeconds - currentUsage.seconds,
   };
 }
@@ -301,6 +323,22 @@ Avoid markdown formatting or bullet points that sound unnatural when spoken alou
     metadata: { sessionId, isInterruption, tutorId: tutor.id, subject: session.subject },
   });
 
+  // Synthesize Sarvam AI voice audio for reply
+  let audioBase64 = null;
+  try {
+    const ttsRes = await sarvamService.textToSpeech({
+      text: reply,
+      tutorId: tutor.id,
+      gender: tutor.gender,
+      language: session.language,
+    });
+    if (ttsRes.success && ttsRes.audioBase64) {
+      audioBase64 = ttsRes.audioBase64;
+    }
+  } catch (ttsErr) {
+    console.warn("[AiTutorService] Reply Sarvam TTS error:", ttsErr.message);
+  }
+
   session.messages.push({
     role: "assistant",
     content: reply,
@@ -310,6 +348,8 @@ Avoid markdown formatting or bullet points that sound unnatural when spoken alou
   return {
     sessionId,
     reply,
+    audioBase64,
+    voiceProvider: audioBase64 ? "sarvam" : "native",
     isInterruption,
     tutorName: tutor.name,
   };

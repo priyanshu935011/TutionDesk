@@ -1,5 +1,7 @@
 import "dotenv/config";
 import path from "path";
+import http from "http";
+import { Server as SocketIOServer } from "socket.io";
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
@@ -37,6 +39,7 @@ import aiTutorRoutes from "./routes/aiTutorRoutes.js";
 import mistakeBookRoutes from "./routes/mistakeBookRoutes.js";
 import doubtRoutes from "./routes/doubtRoutes.js";
 import agentRoutes from "./routes/agentRoutes.js";
+import { registerVoiceTutorSocket } from "./sockets/voiceTutorSocket.js";
 import SystemSetting from "./models/SystemSetting.js";
 import { initializeSupabaseStorage } from "./utils/supabaseModel.js";
 import { startAttendanceReminderScheduler } from "./services/attendanceReminderService.js";
@@ -50,6 +53,20 @@ connectDB();
 initTelemetry();
 
 const app = express();
+const server = http.createServer(app);
+
+// Ultra-Low Latency WebSocket Server for Voice Tutor & Realtime Streaming
+const io = new SocketIOServer(server, {
+  cors: {
+    origin: "*",
+    methods: ["GET", "POST"],
+  },
+  path: "/socket.io",
+  transports: ["websocket", "polling"],
+});
+
+registerVoiceTutorSocket(io);
+
 app.set("trust proxy", 1); // Trust first-hop proxy (e.g. Render, Nginx, Heroku)
 
 const allowedOrigins = [
@@ -204,7 +221,7 @@ app.use(globalErrorHandler);
 const PORT = process.env.PORT || 8080;
 
 initializeSupabaseStorage().then(() => {
-  app.listen(PORT, () => {
+  server.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
     flushMemoryCache();
     clearCachePattern("*").catch(() => {});
@@ -213,7 +230,7 @@ initializeSupabaseStorage().then(() => {
   });
 }).catch(err => {
   console.error("Failed to initialize Supabase storage sync:", err);
-  app.listen(PORT, () => {
+  server.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
     startAttendanceReminderScheduler();
     startDpdpRetentionScheduler();

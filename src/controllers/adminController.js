@@ -33,6 +33,7 @@ import { inMemoryLogs } from "../utils/systemLogger.js";
 import { isSubscriptionExpired, resolveSubscriptionEnd } from "../utils/subscription.js";
 import redisClient from "../config/redis.js";
 import { clearCachePattern } from "../utils/cache.js";
+import sarvamService from "../services/sarvamService.js";
 import { logActivity } from "../utils/activityLogger.js";
 import ActivityLog from "../models/ActivityLog.js";
 import AiHarvestLog from "../models/AiHarvestLog.js";
@@ -2968,6 +2969,12 @@ export const getAdminAiSettings = async (req, res) => {
     const current = {
       geminiApiKey: val.geminiApiKey || process.env.GEMINI_API_KEY || "",
       openaiApiKey: val.openaiApiKey || process.env.OPENAI_API_KEY || "",
+      sarvamApiKey: val.sarvamApiKey || process.env.SARVAM_API_KEY || "",
+      sarvamEnabled: val.sarvamEnabled !== undefined ? Boolean(val.sarvamEnabled) : Boolean(process.env.SARVAM_API_KEY),
+      sarvamTtsVoice: val.sarvamTtsVoice || "meera",
+      sarvamSttModel: val.sarvamSttModel || "saarika:v2",
+      sarvamTtsModel: val.sarvamTtsModel || "bulbul:v1",
+      sarvamPace: Number(val.sarvamPace || 1.0),
       provider: val.provider || "gemini",
       model: chosenModel,
       defaultModel: chosenModel,
@@ -2998,6 +3005,12 @@ export const updateAdminAiSettings = async (req, res) => {
     const {
       geminiApiKey,
       openaiApiKey,
+      sarvamApiKey,
+      sarvamEnabled,
+      sarvamTtsVoice,
+      sarvamSttModel,
+      sarvamTtsModel,
+      sarvamPace,
       provider,
       model,
       defaultModel,
@@ -3026,6 +3039,12 @@ export const updateAdminAiSettings = async (req, res) => {
     const updatedValue = {
       geminiApiKey: geminiApiKey !== undefined ? String(geminiApiKey).trim() : (setting?.value?.geminiApiKey || ""),
       openaiApiKey: openaiApiKey !== undefined ? String(openaiApiKey).trim() : (setting?.value?.openaiApiKey || ""),
+      sarvamApiKey: sarvamApiKey !== undefined ? String(sarvamApiKey).trim() : (setting?.value?.sarvamApiKey || ""),
+      sarvamEnabled: sarvamEnabled !== undefined ? Boolean(sarvamEnabled) : (setting?.value?.sarvamEnabled ?? false),
+      sarvamTtsVoice: sarvamTtsVoice || setting?.value?.sarvamTtsVoice || "meera",
+      sarvamSttModel: sarvamSttModel || setting?.value?.sarvamSttModel || "saarika:v2",
+      sarvamTtsModel: sarvamTtsModel || setting?.value?.sarvamTtsModel || "bulbul:v1",
+      sarvamPace: sarvamPace !== undefined ? Number(sarvamPace) : (setting?.value?.sarvamPace ?? 1.0),
       provider: provider || setting?.value?.provider || "gemini",
       model: chosenModel,
       defaultModel: chosenModel,
@@ -3063,6 +3082,17 @@ export const updateAdminAiSettings = async (req, res) => {
   } catch (error) {
     console.error("updateAdminAiSettings error:", error);
     return res.status(500).json({ message: "Could not update AI settings" });
+  }
+};
+
+export const testSarvamCredentials = async (req, res) => {
+  try {
+    const { apiKey } = req.body;
+    const result = await sarvamService.testSarvamCredentials(apiKey);
+    return res.json(result);
+  } catch (error) {
+    console.error("testSarvamCredentials error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Failed to test Sarvam AI credentials" });
   }
 };
 
