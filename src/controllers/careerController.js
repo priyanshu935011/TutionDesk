@@ -6,6 +6,7 @@ import {
   getOrGenerateCareerRoadmap,
   toggleRoadmapMilestone,
   askCareerCounsellor,
+  getMonthlyCareerUsage,
   compareTwoCareers,
   getCatalog,
   getCareerById,
@@ -46,11 +47,20 @@ async function getStudentCareerQuota(userId) {
     const canTakeAssessment =
       isPremium || attemptsLimit === -1 || attemptsCount < attemptsLimit;
 
+    const counsellorLimit = isPremium ? -1 : 3;
+    const counsellorUsed = await getMonthlyCareerUsage(userId, "ai_counsellor");
+    const counsellorRemaining = isPremium
+      ? 9999
+      : Math.max(0, counsellorLimit - counsellorUsed);
+
     return {
       isPremium,
       attemptsLimit,
       attemptsCount,
       canTakeAssessment,
+      counsellorUsed,
+      counsellorLimit,
+      counsellorRemaining,
       entitlement,
     };
   } catch (err) {
@@ -60,6 +70,9 @@ async function getStudentCareerQuota(userId) {
       attemptsLimit: 1,
       attemptsCount: 0,
       canTakeAssessment: true,
+      counsellorUsed: 0,
+      counsellorLimit: 3,
+      counsellorRemaining: 3,
       entitlement: null,
     };
   }
@@ -89,6 +102,15 @@ export const getAssessment = async (req, res) => {
       attemptsLimit: quota.attemptsLimit,
       canTakeAssessment: quota.canTakeAssessment,
       isPremium: quota.isPremium,
+      counsellorUsed: quota.counsellorUsed,
+      counsellorLimit: quota.counsellorLimit,
+      counsellorRemaining: quota.counsellorRemaining,
+      usage: {
+        aiCounsellorCount: quota.counsellorUsed,
+        limit: quota.counsellorLimit,
+        remaining: quota.counsellorRemaining,
+        isPremium: quota.isPremium,
+      },
     });
   } catch (error) {
     console.error("[CareerController] getAssessment error:", error);

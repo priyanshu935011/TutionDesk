@@ -975,15 +975,18 @@ export async function getMonthlyCareerUsage(userId, feature = "ai_counsellor") {
   const currentMonth = new Date().toISOString().slice(0, 7); // e.g. '2026-11'
 
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("career_monthly_usage")
-      .select("count")
+      .select("id, count")
       .eq("user_id", uid)
       .eq("feature", feature)
-      .eq("usage_month", currentMonth)
-      .maybeSingle();
+      .eq("usage_month", currentMonth);
 
-    if (data && typeof data.count === "number") return data.count;
+    if (!error && Array.isArray(data) && data.length > 0) {
+      // Sum or take max across rows safely in case duplicate rows existed before unique index
+      const total = data.reduce((sum, r) => sum + (Number(r.count) || 0), 0);
+      return total;
+    }
   } catch (_) {}
 
   const store = getFallbackStore();
@@ -992,7 +995,7 @@ export async function getMonthlyCareerUsage(userId, feature = "ai_counsellor") {
 }
 
 /**
- * Increment monthly usage count
+ * Increment monthly usage count (persisted reliably in Supabase career_monthly_usage)
  */
 export async function incrementMonthlyCareerUsage(userId, feature = "ai_counsellor", amount = 1) {
   const uid = String(userId);
@@ -1003,14 +1006,40 @@ export async function incrementMonthlyCareerUsage(userId, feature = "ai_counsell
   const newCount = count + amount;
 
   try {
-    await supabase.from("career_monthly_usage").upsert({
-      user_id: uid,
-      feature,
-      usage_month: currentMonth,
-      count: newCount,
-      updated_at: nowIso,
-    });
-  } catch (_) {}
+    const { data: existingRows, error: selErr } = await supabase
+      .from("career_monthly_usage")
+      .select("id, count")
+      .eq("user_id", uid)
+      .eq("feature", feature)
+      .eq("usage_month", currentMonth)
+      .order("updated_at", { ascending: false });
+
+    if (!selErr && Array.isArray(existingRows) && existingRows.length > 0) {
+      const primaryId = existingRows[0].id;
+      await supabase
+        .from("career_monthly_usage")
+        .update({ count: newCount, updated_at: nowIso })
+        .eq("id", primaryId);
+
+      // Clean up any stray duplicate rows for this (user_id, feature, usage_month)
+      if (existingRows.length > 1) {
+        const dupIds = existingRows.slice(1).map((r) => r.id).filter(Boolean);
+        if (dupIds.length > 0) {
+          await supabase.from("career_monthly_usage").delete().in("id", dupIds);
+        }
+      }
+    } else {
+      await supabase.from("career_monthly_usage").insert({
+        user_id: uid,
+        feature,
+        usage_month: currentMonth,
+        count: newCount,
+        updated_at: nowIso,
+      });
+    }
+  } catch (err) {
+    console.warn("[CareerService] incrementMonthlyCareerUsage DB error:", err.message);
+  }
 
   const store = getFallbackStore();
   const key = `${uid}:${feature}:${currentMonth}`;
