@@ -3,7 +3,7 @@ import sarvamService from "../services/sarvamService.js";
 import { recordStudentActivity } from "../services/streakService.js";
 
 /**
- * Socket.IO Handler for Ultra-Low Latency Voice Tutor with Sarvam AI
+ * Socket.IO Handler for Ultra-Low Latency Real-Time Streaming Voice Tutor with Sarvam AI
  */
 export function registerVoiceTutorSocket(io) {
   const voiceNamespace = io.of("/voice-tutor");
@@ -11,15 +11,27 @@ export function registerVoiceTutorSocket(io) {
   voiceNamespace.on("connection", (socket) => {
     let currentSessionId = null;
     let currentStudentId = null;
+    let activeAbortController = null;
+
+    const abortActiveTurn = () => {
+      if (activeAbortController) {
+        try {
+          activeAbortController.abort();
+        } catch (_) {}
+        activeAbortController = null;
+      }
+    };
 
     // 1. Join / Initialize Voice Session
     socket.on("tutor:join", async (data, ack) => {
       try {
-        const { sessionId, studentId, tutorId, subject, chapter, teachingMode, language } = data || {};
+        const { sessionId, studentId } = data || {};
         currentSessionId = sessionId;
         currentStudentId = studentId;
 
-        socket.join(sessionId);
+        if (sessionId) {
+          socket.join(sessionId);
+        }
 
         const sarvam = await sarvamService.getSarvamConfig();
 
@@ -27,8 +39,9 @@ export function registerVoiceTutorSocket(io) {
           success: true,
           sessionId,
           sarvamEnabled: sarvam.isEnabled,
+          streamingEnabled: true,
           message: sarvam.isEnabled
-            ? "Connected to ClassTech Voice Tutor via Sarvam AI Ultra-Low Latency Engine"
+            ? "Connected to ClassTech Voice Tutor (Sarvam AI Streaming Engine)"
             : "Connected to ClassTech Voice Tutor (Standard Engine)",
         };
 
@@ -40,8 +53,14 @@ export function registerVoiceTutorSocket(io) {
       }
     });
 
-    // 2. Real-time Student Spoken Turn / Audio Input
+    // 2. Real-Time Streaming Student Spoken Turn
     socket.on("tutor:speech", async (payload) => {
+      // Immediately cancel any previous in-flight turn
+      abortActiveTurn();
+      const abortController = new AbortController();
+      activeAbortController = abortController;
+      const turnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
       try {
         const {
           sessionId = currentSessionId,
@@ -59,9 +78,9 @@ export function registerVoiceTutorSocket(io) {
 
         let finalSpeech = userSpeech;
 
-        // If client sent raw audio and Sarvam STT is available, transcribe via Saarika
+        // If client sent raw audio and Sarvam STT is available, transcribe via Saaras
         if ((!finalSpeech || !finalSpeech.trim()) && audioBase64) {
-          socket.emit("tutor:status", { status: "transcribing", message: "Transcribing speech with Sarvam AI..." });
+          socket.emit("tutor:status", { status: "transcribing", message: "Transcribing speech..." });
           try {
             const buffer = Buffer.from(audioBase64, "base64");
             const sttRes = await sarvamService.speechToText({
@@ -87,38 +106,65 @@ export function registerVoiceTutorSocket(io) {
           return;
         }
 
-        socket.emit("tutor:status", { status: "thinking", message: "Tutor is reasoning..." });
+        if (abortController.signal.aborted) return;
 
-        // Process interaction through AI Tutor service (Gemini + Sarvam Bulbul TTS)
-        const response = await aiTutorService.interactWithTutor({
+        socket.emit("tutor:status", { status: "thinking", message: "Tutor is responding..." });
+
+        // Stream Gemini -> Sentence Boundary Split -> Parallel Sarvam TTS -> Ordered Chunks
+        const result = await aiTutorService.streamInteractWithTutor({
           sessionId,
           userSpeech: finalSpeech.trim(),
           isInterruption: isInterruption === true,
+          signal: abortController.signal,
+          onChunk: (chunk) => {
+            if (abortController.signal.aborted) return;
+            socket.emit("tutor:chunk", {
+              sessionId,
+              turnId,
+              chunkIndex: chunk.chunkIndex,
+              text: chunk.text,
+              audioBase64: chunk.audioBase64 || null,
+              voiceProvider: chunk.voiceProvider || "native",
+              speaker: chunk.speaker,
+              tutorName: chunk.tutorName,
+              timestamp: new Date().toISOString(),
+            });
+          },
         });
 
-        // Record student daily streak task
+        if (abortController.signal.aborted) return;
+
+        // Record student daily streak task asynchronously
         if (currentStudentId && currentStudentId !== "guest_student") {
           recordStudentActivity(currentStudentId, { voiceTutorInteractions: 1 }).catch(() => {});
         }
 
-        // Emit ultra-low latency response with audio base64
-        socket.emit("tutor:reply", {
+        // Notify client that all chunks for this turn have been streamed
+        socket.emit("tutor:reply_done", {
           sessionId,
-          reply: response.reply,
-          audioBase64: response.audioBase64 || null,
-          voiceProvider: response.voiceProvider || "native",
+          turnId,
+          reply: result.reply,
+          totalChunks: result.totalChunks,
+          voiceProvider: result.voiceProvider || "native",
+          speaker: result.speaker,
           isInterruption,
-          tutorName: response.tutorName,
+          tutorName: result.tutorName,
           timestamp: new Date().toISOString(),
         });
       } catch (err) {
+        if (abortController.signal.aborted) return;
         console.error("[VoiceTutorSocket] tutor:speech error:", err.message);
         socket.emit("tutor:error", { message: err.message || "Failed to process spoken turn" });
+      } finally {
+        if (activeAbortController === abortController) {
+          activeAbortController = null;
+        }
       }
     });
 
-    // 3. User Interruption Signal (Barge-in)
+    // 3. Instant Barge-In Interruption Signal (aborts in-flight LLM & TTS)
     socket.on("tutor:interrupt", (data) => {
+      abortActiveTurn();
       const { sessionId = currentSessionId } = data || {};
       if (sessionId) {
         socket.to(sessionId).emit("tutor:interrupted", { sessionId });
@@ -127,6 +173,7 @@ export function registerVoiceTutorSocket(io) {
 
     // 4. End Session & Generate Structured Learning Report
     socket.on("tutor:end", async (data, ack) => {
+      abortActiveTurn();
       try {
         const { sessionId = currentSessionId, durationSeconds = 60 } = data || {};
         const result = await aiTutorService.endTutorSession({
@@ -143,6 +190,7 @@ export function registerVoiceTutorSocket(io) {
     });
 
     socket.on("disconnect", () => {
+      abortActiveTurn();
       if (currentSessionId) {
         socket.leave(currentSessionId);
       }

@@ -55,8 +55,22 @@ export function extractJsonFromText(text) {
   return null;
 }
 
-// 1. Fetch AI Global Settings
+// 1. Fetch AI Global Settings (with 60s in-memory cache for ultra-low latency)
+let _aiGlobalSettingsCache = null;
+let _aiGlobalSettingsCacheTime = 0;
+const AI_SETTINGS_CACHE_TTL_MS = 60_000;
+
+export function clearAiGlobalSettingsCache() {
+  _aiGlobalSettingsCache = null;
+  _aiGlobalSettingsCacheTime = 0;
+}
+
 export async function getAiGlobalSettings() {
+  const now = Date.now();
+  if (_aiGlobalSettingsCache && now - _aiGlobalSettingsCacheTime < AI_SETTINGS_CACHE_TTL_MS) {
+    return _aiGlobalSettingsCache;
+  }
+
   let setting = null;
   try {
     setting = await SystemSetting.findOne({ key: "ai_global_settings" });
@@ -77,11 +91,13 @@ export async function getAiGlobalSettings() {
   };
 
   if (!setting || !setting.value) {
+    _aiGlobalSettingsCache = defaultSettings;
+    _aiGlobalSettingsCacheTime = now;
     return defaultSettings;
   }
 
   const val = setting.value;
-  return {
+  const resolved = {
     ...defaultSettings,
     ...val,
     geminiApiKey: (val.geminiApiKey || process.env.GEMINI_API_KEY || "").trim(),
@@ -102,6 +118,9 @@ export async function getAiGlobalSettings() {
       ),
     },
   };
+  _aiGlobalSettingsCache = resolved;
+  _aiGlobalSettingsCacheTime = now;
+  return resolved;
 }
 
 // 2. Fetch live Institute AI balance & settings
@@ -652,6 +671,127 @@ export async function callGeminiRaw({
 }
 
 export const callGeminiApi = callGeminiRaw;
+
+/**
+ * 4b. Ultra-Low Latency Streaming Gemini Caller for Real-Time Voice Tutor
+ * Streams tokens via SSE using gemini-flash-lite-latest for sub-500ms first sentence latency.
+ */
+export async function streamGeminiVoice({
+  prompt,
+  systemInstruction = "",
+  temperature = 0.4,
+  maxOutputTokens = 220,
+  onToken,
+  signal,
+}) {
+  const globalSettings = await getAiGlobalSettings();
+  const apiKey = (globalSettings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+
+  if (!apiKey) {
+    const fallback = await callGeminiRaw({ prompt, systemInstruction, temperature, timeout: 15000 });
+    if (fallback && onToken) onToken(fallback);
+    return fallback || "";
+  }
+
+  const voiceModels = [
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+  ];
+
+  const payload = {
+    contents: [{ role: "user", parts: [{ text: prompt || "" }] }],
+    generationConfig: {
+      temperature,
+      maxOutputTokens,
+    },
+  };
+  if (systemInstruction) {
+    payload.systemInstruction = {
+      parts: [{ text: systemInstruction }],
+    };
+  }
+
+  let lastErr = null;
+  for (const modelName of voiceModels) {
+    if (signal?.aborted) return "";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse&key=${apiKey}`;
+
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        lastErr = new Error(`Gemini stream ${modelName} HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+        if (res.status === 404 || res.status === 400 || res.status === 429 || res.status >= 500) {
+          continue;
+        }
+        throw lastErr;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let sseBuffer = "";
+      let fullText = "";
+
+      while (true) {
+        if (signal?.aborted) {
+          try { await reader.cancel(); } catch (_) {}
+          return fullText;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split("\n");
+        sseBuffer = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") continue;
+          try {
+            const parsed = JSON.parse(jsonStr);
+            const parts = parsed?.candidates?.[0]?.content?.parts;
+            if (Array.isArray(parts)) {
+              for (const p of parts) {
+                if (p?.text) {
+                  fullText += p.text;
+                  if (onToken) onToken(p.text);
+                }
+              }
+            }
+          } catch (_) {
+            // Ignore partial JSON frames
+          }
+        }
+      }
+
+      if (fullText.trim().length > 0) {
+        return fullText.trim();
+      }
+    } catch (err) {
+      if (err.name === "AbortError" || signal?.aborted) {
+        return "";
+      }
+      lastErr = err;
+    }
+  }
+
+  // Final fallback to non-streaming callGeminiRaw
+  if (lastErr) {
+    console.warn("[streamGeminiVoice] Fallback to callGeminiRaw:", lastErr.message);
+  }
+  const fallback = await callGeminiRaw({ prompt, systemInstruction, temperature, timeout: 15000 });
+  if (fallback && onToken) onToken(fallback);
+  return fallback || "";
+}
 
 // 5. Task A: Admission Form OCR
 export async function parseAdmissionForm(

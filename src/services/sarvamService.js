@@ -5,20 +5,43 @@ const SARVAM_BASE_URL = "https://api.sarvam.ai";
 
 const VALID_BULBUL_SPEAKERS = [
   "shubh", "aditya", "rahul", "rohan", "amit", "dev", "ratan", "varun", "manan", "sumit", "kabir", "aayan", "ashutosh", "advait", "anand", "tarun", "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham",
-  "ritu", "priya", "neha", "pooja", "simran", "kavya", "ishita", "shreya", "roopa", "tanya", "shruti", "suhani", "kavitha", "rupali"
+  "ritu", "priya", "neha", "pooja", "simran", "kavya", "ishita", "shreya", "roopa", "tanya", "shruti", "suhani", "kavitha", "rupali",
 ];
 
+// Dedicated distinct speaker & pace per AI Tutor persona
+export const TUTOR_VOICE_MAP = {
+  aarav: { speaker: "shubh", pace: 1.02 },      // Friendly, warm young male
+  anaya: { speaker: "ritu", pace: 1.0 },        // Encouraging, expressive female
+  professor: { speaker: "ratan", pace: 0.96 },  // Deep, academic scholarly male
+  coach: { speaker: "dev", pace: 1.08 },        // Energetic, crisp exam coach
+  examiner: { speaker: "amit", pace: 0.98 },    // Firm, authoritative viva examiner
+};
+
+// In-memory 60s config cache to eliminate DB latency on every voice turn
+let _sarvamConfigCache = null;
+let _sarvamConfigCacheTime = 0;
+const CACHE_TTL_MS = 60_000;
+
+export function clearSarvamConfigCache() {
+  _sarvamConfigCache = null;
+  _sarvamConfigCacheTime = 0;
+}
+
 /**
- * Fetch Sarvam AI configuration from SystemSetting or process.env
+ * Fetch Sarvam AI configuration from memory cache, SystemSetting, or process.env
  */
 export async function getSarvamConfig() {
+  const now = Date.now();
+  if (_sarvamConfigCache && now - _sarvamConfigCacheTime < CACHE_TTL_MS) {
+    return _sarvamConfigCache;
+  }
+
   try {
     const setting = await SystemSetting.findOne({ key: "ai_global_settings" });
     const val = setting?.value || {};
     const apiKey = val.sarvamApiKey || process.env.SARVAM_API_KEY || "";
     const isEnabled = val.sarvamEnabled !== undefined ? Boolean(val.sarvamEnabled) : true;
-    
-    // Validate speaker voice
+
     let defaultVoice = (val.sarvamTtsVoice || "shubh").toLowerCase().trim();
     if (!VALID_BULBUL_SPEAKERS.includes(defaultVoice)) {
       defaultVoice = "shubh";
@@ -28,7 +51,7 @@ export async function getSarvamConfig() {
     const ttsModel = (val.sarvamTtsModel === "bulbul:v3" || val.sarvamTtsModel === "bulbul:v4-flash") ? val.sarvamTtsModel : "bulbul:v3";
     const pace = Number(val.sarvamPace ?? 1.0);
 
-    return {
+    const cfg = {
       apiKey: apiKey.trim(),
       isEnabled: isEnabled && Boolean(apiKey.trim()),
       defaultVoice,
@@ -36,6 +59,10 @@ export async function getSarvamConfig() {
       ttsModel,
       pace,
     };
+
+    _sarvamConfigCache = cfg;
+    _sarvamConfigCacheTime = now;
+    return cfg;
   } catch (error) {
     console.warn("[SarvamService] getSarvamConfig fallback error:", error.message);
     const envKey = (process.env.SARVAM_API_KEY || "").trim();
@@ -51,27 +78,27 @@ export async function getSarvamConfig() {
 }
 
 /**
- * Convert tutor personality to Sarvam Bulbul speaker
+ * Resolve distinct Sarvam Bulbul speaker for a given tutor persona.
+ * Persona-specific voices take priority so every tutor sounds genuinely distinct.
  */
-export function getSpeakerForTutor(tutorId, gender = "male", preferredVoice = null) {
-  if (preferredVoice && VALID_BULBUL_SPEAKERS.includes(String(preferredVoice).toLowerCase().trim())) {
-    return String(preferredVoice).toLowerCase().trim();
+export function getSpeakerForTutor(tutorId, gender = "male", fallbackVoice = null) {
+  const key = String(tutorId || "").toLowerCase().trim();
+  if (key && TUTOR_VOICE_MAP[key]) {
+    return TUTOR_VOICE_MAP[key].speaker;
   }
 
-  switch (String(tutorId).toLowerCase()) {
-    case "anaya":
-      return "ritu"; // Warm, friendly female
-    case "aarav":
-      return "shubh"; // Clear, engaging male
-    case "professor":
-      return "ratan"; // Academic, deep male
-    case "coach":
-      return "dev"; // Energetic, dynamic male
-    case "examiner":
-      return "amit"; // Firm, focused male
-    default:
-      return gender === "female" ? "ritu" : "shubh";
+  if (fallbackVoice && VALID_BULBUL_SPEAKERS.includes(String(fallbackVoice).toLowerCase().trim())) {
+    return String(fallbackVoice).toLowerCase().trim();
   }
+
+  return gender === "female" ? "ritu" : "shubh";
+}
+
+export function getPaceForTutor(tutorId, globalPace = 1.0) {
+  const key = String(tutorId || "").toLowerCase().trim();
+  const basePace = TUTOR_VOICE_MAP[key]?.pace ?? 1.0;
+  const combined = Number((basePace * (Number(globalPace) || 1.0)).toFixed(2));
+  return Math.min(1.5, Math.max(0.75, combined));
 }
 
 /**
@@ -121,8 +148,8 @@ export function mapLanguageToCode(language) {
 }
 
 /**
- * Text-to-Speech via Sarvam AI (Bulbul V3 / V4)
- * Ultra-low latency voice synthesis for natural Indic & Hinglish speech
+ * Text-to-Speech via Sarvam AI (Bulbul V3)
+ * Optimized for ultra-low latency sentence-chunked streaming at 16kHz
  */
 export async function textToSpeech({
   text,
@@ -131,18 +158,19 @@ export async function textToSpeech({
   speaker,
   language = "Hinglish",
   pace,
+  signal,
 }) {
   const config = await getSarvamConfig();
-  if (!config.apiKey) {
+  if (!config.apiKey || !config.isEnabled) {
     return {
       success: false,
       reason: "NO_API_KEY",
-      message: "Sarvam AI API key is not configured.",
+      message: "Sarvam AI API key is not configured or disabled.",
     };
   }
 
   const cleanText = (text || "")
-    .replace(/[*#`_~[\]]/g, "") // Strip markdown symbols
+    .replace(/[*#`_~[\]]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -150,12 +178,11 @@ export async function textToSpeech({
     return { success: false, message: "Empty text for speech synthesis" };
   }
 
-  // Maximum characters per chunk for Sarvam TTS is 2500
   const speechText = cleanText.length > 1500 ? cleanText.slice(0, 1500) + "..." : cleanText;
   const targetLanguageCode = mapLanguageToCode(language);
   const selectedSpeaker = speaker || getSpeakerForTutor(tutorId, gender, config.defaultVoice);
-  const speechPace = pace || config.pace || 1.0;
-  const model = config.ttsModel && config.ttsModel.startsWith("bulbul:") ? config.ttsModel : "bulbul:v3";
+  const speechPace = pace || getPaceForTutor(tutorId, config.pace);
+  const model = "bulbul:v3";
 
   try {
     const payload = {
@@ -164,7 +191,7 @@ export async function textToSpeech({
       speaker: selectedSpeaker,
       model,
       pace: Number(speechPace) || 1.0,
-      speech_sample_rate: 22050,
+      speech_sample_rate: 16000, // 16kHz cuts synthesis & transfer size by ~60% for low latency
     };
 
     const response = await axios.post(
@@ -176,6 +203,7 @@ export async function textToSpeech({
           "Content-Type": "application/json",
         },
         timeout: 12000,
+        signal,
       }
     );
 
@@ -196,6 +224,9 @@ export async function textToSpeech({
       message: "No audio generated in Sarvam response",
     };
   } catch (error) {
+    if (error.name === "CanceledError" || error.code === "ERR_CANCELED") {
+      return { success: false, canceled: true, message: "TTS aborted" };
+    }
     const errorData = error.response?.data;
     const errorDetails = errorData?.error?.message || errorData?.detail || errorData?.message || error.message;
     console.error("[SarvamService] textToSpeech error:", errorDetails);
@@ -209,7 +240,6 @@ export async function textToSpeech({
 
 /**
  * Speech-to-Text via Sarvam AI (Saaras V4)
- * High accuracy speech recognition for Indian accents & Hinglish
  */
 export async function speechToText({
   audioBuffer,
@@ -271,7 +301,7 @@ export async function testSarvamCredentials(apiKey) {
         speaker: "shubh",
         model: "bulbul:v3",
         pace: 1.0,
-        speech_sample_rate: 22050,
+        speech_sample_rate: 16000,
       },
       {
         headers: {
@@ -309,9 +339,12 @@ export async function testSarvamCredentials(apiKey) {
 
 export default {
   getSarvamConfig,
+  clearSarvamConfigCache,
   textToSpeech,
   speechToText,
   testSarvamCredentials,
   getSpeakerForTutor,
+  getPaceForTutor,
   mapLanguageToCode,
+  TUTOR_VOICE_MAP,
 };

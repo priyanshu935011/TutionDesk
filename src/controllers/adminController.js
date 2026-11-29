@@ -34,6 +34,7 @@ import { isSubscriptionExpired, resolveSubscriptionEnd } from "../utils/subscrip
 import redisClient from "../config/redis.js";
 import { clearCachePattern } from "../utils/cache.js";
 import sarvamService from "../services/sarvamService.js";
+import { clearAiGlobalSettingsCache } from "../services/aiService.js";
 import { logActivity } from "../utils/activityLogger.js";
 import ActivityLog from "../models/ActivityLog.js";
 import AiHarvestLog from "../models/AiHarvestLog.js";
@@ -3074,6 +3075,9 @@ export const updateAdminAiSettings = async (req, res) => {
         value: updatedValue,
       });
     }
+
+    clearAiGlobalSettingsCache();
+    sarvamService.clearSarvamConfigCache();
 
     return res.json({
       message: "AI global configuration & task rates updated successfully!",

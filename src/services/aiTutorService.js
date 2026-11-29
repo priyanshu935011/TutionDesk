@@ -1,6 +1,6 @@
 import { supabase } from "../utils/supabase.js";
 import { getOrCreateStudentEntitlement } from "./studentEntitlementService.js";
-import { callGeminiRaw } from "./aiService.js";
+import { callGeminiRaw, streamGeminiVoice } from "./aiService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
 import sarvamService from "./sarvamService.js";
 import axios from "axios";
@@ -38,6 +38,8 @@ export const TUTOR_PROFILES = [
     description: "Friendly & patient tutor who explains complex topics step-by-step with simple real-life analogies.",
     personality: "friendly",
     gender: "male",
+    voiceSpeaker: "shubh",
+    voiceLabel: "Shubh • Warm Male",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "free",
     systemPrompt: `You are Aarav Sir, a warm, patient, and deeply encouraging Indian tutor on ClassTech. 
@@ -54,6 +56,8 @@ Never sound robotic or give giant textbook dumps. Keep spoken turns concise (2-4
     description: "Encouraging mentor specializing in biology, chemistry, and foundational sciences.",
     personality: "friendly",
     gender: "female",
+    voiceSpeaker: "ritu",
+    voiceLabel: "Ritu • Expressive Female",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "free",
     systemPrompt: `You are Anaya Ma'am, a brilliant and supportive science teacher on ClassTech.
@@ -67,6 +71,8 @@ Speak naturally in conversational language. Keep spoken turns short and interact
     description: "Rigorous concept master who dives deep into mathematics, physics, and logical derivations.",
     personality: "concept_master",
     gender: "male",
+    voiceSpeaker: "ratan",
+    voiceLabel: "Ratan • Academic Male",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "premium",
     systemPrompt: `You are Professor Ramanujan, a master of mathematical rigor, physics fundamentals, and deep logic.
@@ -80,6 +86,8 @@ Speak with academic warmth and deep clarity.`,
     description: "Energetic exam strategist focused on JEE, NEET high-yield questions & speed-accuracy drills.",
     personality: "exam_expert",
     gender: "male",
+    voiceSpeaker: "dev",
+    voiceLabel: "Dev • Energetic Male",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "premium",
     systemPrompt: `You are Coach Vikram, an energetic and motivational competitive exam mentor on ClassTech.
@@ -93,6 +101,8 @@ Keep energy high, proactive, and focused on score optimization.`,
     description: "Strict viva examiner who challenges your understanding with direct questions & cross-examination.",
     personality: "strict",
     gender: "male",
+    voiceSpeaker: "amit",
+    voiceLabel: "Amit • Strict Examiner",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "premium",
     systemPrompt: `You are Dr. Shastry, an experienced and exacting viva examiner.
@@ -233,24 +243,40 @@ Mode: ${teachingMode}
 Language: ${language}
 Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentences) introducing yourself and inviting the student's first question.`;
 
-  const initialGreeting = await callGemini(greetingPrompt, tutor.systemPrompt, {
-    userId,
-    studentId,
-    taskType: "AI_VOICE_TUTOR_GREETING",
-    metadata: { sessionId, tutorId, subject, chapter, language },
-  });
+  let initialGreeting = "";
+  try {
+    initialGreeting = await streamGeminiVoice({
+      prompt: greetingPrompt,
+      systemInstruction: tutor.systemPrompt,
+      temperature: 0.45,
+      maxOutputTokens: 100,
+    });
+  } catch (_) {}
+  if (!initialGreeting || !initialGreeting.trim()) {
+    initialGreeting = await callGemini(greetingPrompt, tutor.systemPrompt, {
+      userId,
+      studentId,
+      taskType: "AI_VOICE_TUTOR_GREETING",
+      metadata: { sessionId, tutorId, subject, chapter, language },
+    });
+  } else {
+    initialGreeting = formatDisplayMath(initialGreeting.trim());
+  }
 
-  // Synthesize Sarvam AI voice audio for greeting
+  // Synthesize Sarvam AI voice audio for greeting using this tutor's distinct speaker
   let initialGreetingAudio = null;
+  let usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
   try {
     const ttsRes = await sarvamService.textToSpeech({
       text: initialGreeting,
       tutorId: tutor.id,
       gender: tutor.gender,
+      speaker: usedSpeaker,
       language,
     });
     if (ttsRes.success && ttsRes.audioBase64) {
       initialGreetingAudio = ttsRes.audioBase64;
+      usedSpeaker = ttsRes.speaker || usedSpeaker;
     }
   } catch (ttsErr) {
     console.warn("[AiTutorService] Initial greeting Sarvam TTS error:", ttsErr.message);
@@ -264,8 +290,11 @@ Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentenc
 
   return {
     sessionId,
+    tutorId: tutor.id,
     tutorName: tutor.name,
     personality: tutor.personality,
+    speaker: usedSpeaker,
+    voiceLabel: tutor.voiceLabel,
     subject,
     chapter,
     teachingMode,
@@ -324,13 +353,15 @@ Avoid markdown formatting or bullet points that sound unnatural when spoken alou
     metadata: { sessionId, isInterruption, tutorId: tutor.id, subject: session.subject },
   });
 
-  // Synthesize Sarvam AI voice audio for reply
+  // Synthesize Sarvam AI voice audio for reply using this tutor's distinct voice
   let audioBase64 = null;
+  const usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
   try {
     const ttsRes = await sarvamService.textToSpeech({
       text: reply,
       tutorId: tutor.id,
       gender: tutor.gender,
+      speaker: usedSpeaker,
       language: session.language,
     });
     if (ttsRes.success && ttsRes.audioBase64) {
@@ -350,7 +381,196 @@ Avoid markdown formatting or bullet points that sound unnatural when spoken alou
     sessionId,
     reply,
     audioBase64,
+    speaker: usedSpeaker,
     voiceProvider: audioBase64 ? "sarvam" : "native",
+    isInterruption,
+    tutorName: tutor.name,
+  };
+}
+
+/**
+ * 3b. Real-Time Sentence-Streaming Interaction Pipeline (Ultra-Low Latency)
+ * Streams Gemini tokens -> splits on sentence boundaries -> synthesizes each sentence
+ * in parallel via Sarvam Bulbul TTS -> emits chunks in strict playback order.
+ */
+export async function streamInteractWithTutor({
+  sessionId,
+  userSpeech,
+  isInterruption = false,
+  signal,
+  onChunk,
+}) {
+  const session = localSessions.get(sessionId);
+  if (!session) {
+    const err = new Error("Tutor session not found or expired.");
+    err.status = 404;
+    throw err;
+  }
+
+  const tutor = TUTOR_PROFILES.find((t) => t.id === session.tutorId) || TUTOR_PROFILES[0];
+  const usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
+
+  if (isInterruption && session.messages.length > 0) {
+    const lastMsg = session.messages[session.messages.length - 1];
+    if (lastMsg.role === "assistant") {
+      lastMsg.interrupted = true;
+    }
+  }
+
+  session.messages.push({
+    role: "user",
+    content: userSpeech,
+    timestamp: new Date(),
+    isInterruption,
+  });
+
+  const recentTurns = session.messages
+    .slice(-6)
+    .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
+    .join("\n");
+
+  const prompt = `Student says: "${userSpeech}"
+${isInterruption ? "(Note: The student just interrupted your explanation. Acknowledge briefly and answer immediately.)" : ""}
+Recent context:
+${recentTurns}
+
+Respond naturally as ${tutor.name} in ${session.language}.
+Keep your reply crisp, warm, and conversational for spoken audio (2-3 short sentences max).
+Start directly with a clear short first sentence so the student hears you right away.
+Never use markdown, asterisks, bullet points, or emojis.`;
+
+  let sentenceBuffer = "";
+  let nextChunkIndex = 0;
+  let nextEmitIndex = 0;
+  const completedChunks = new Map();
+  const pendingTtsPromises = [];
+  let anySarvamAudio = false;
+
+  const flushOrderedChunks = () => {
+    while (completedChunks.has(nextEmitIndex)) {
+      const chunkPayload = completedChunks.get(nextEmitIndex);
+      completedChunks.delete(nextEmitIndex);
+      nextEmitIndex++;
+      if (!signal?.aborted && onChunk) {
+        onChunk(chunkPayload);
+      }
+    }
+  };
+
+  const dispatchSentence = (rawSentence) => {
+    const cleanSentence = formatDisplayMath(
+      rawSentence.replace(/[*#`_~[\]]/g, "").replace(/\s+/g, " ").trim()
+    );
+    if (!cleanSentence) return;
+
+    const chunkIndex = nextChunkIndex++;
+    const ttsPromise = sarvamService
+      .textToSpeech({
+        text: cleanSentence,
+        tutorId: tutor.id,
+        gender: tutor.gender,
+        speaker: usedSpeaker,
+        language: session.language,
+        signal,
+      })
+      .then((ttsRes) => {
+        if (ttsRes?.success && ttsRes.audioBase64) {
+          anySarvamAudio = true;
+        }
+        completedChunks.set(chunkIndex, {
+          chunkIndex,
+          text: cleanSentence,
+          audioBase64: ttsRes?.success ? ttsRes.audioBase64 : null,
+          voiceProvider: ttsRes?.success && ttsRes.audioBase64 ? "sarvam" : "native",
+          speaker: usedSpeaker,
+          tutorName: tutor.name,
+        });
+        flushOrderedChunks();
+      })
+      .catch(() => {
+        completedChunks.set(chunkIndex, {
+          chunkIndex,
+          text: cleanSentence,
+          audioBase64: null,
+          voiceProvider: "native",
+          speaker: usedSpeaker,
+          tutorName: tutor.name,
+        });
+        flushOrderedChunks();
+      });
+
+    pendingTtsPromises.push(ttsPromise);
+  };
+
+  // Regex matching sentence endings (. ! ? । or newline) followed by space or end
+  const extractReadySentences = () => {
+    while (true) {
+      const match = sentenceBuffer.match(/^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/);
+      if (!match) break;
+      const candidate = match[1].trim();
+      // Avoid splitting tiny abbreviations like "Dr." or "e.g." — wait until >= 16 chars
+      if (candidate.length < 16) {
+        const nextBoundary = sentenceBuffer.slice(match[0].length).match(/^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/);
+        if (!nextBoundary) break;
+        const combined = (match[0] + nextBoundary[1]).trim();
+        sentenceBuffer = sentenceBuffer.slice(match[0].length + nextBoundary[0].length);
+        dispatchSentence(combined);
+      } else {
+        sentenceBuffer = sentenceBuffer.slice(match[0].length);
+        dispatchSentence(candidate);
+      }
+    }
+  };
+
+  const fullRawReply = await streamGeminiVoice({
+    prompt,
+    systemInstruction: tutor.systemPrompt,
+    temperature: 0.4,
+    maxOutputTokens: 200,
+    signal,
+    onToken: (delta) => {
+      if (signal?.aborted) return;
+      sentenceBuffer += delta;
+      extractReadySentences();
+    },
+  });
+
+  // Flush any remaining trailing text as final sentence chunk
+  if (!signal?.aborted && sentenceBuffer.trim().length > 0) {
+    dispatchSentence(sentenceBuffer.trim());
+    sentenceBuffer = "";
+  }
+
+  // Wait for all in-flight sentence TTS chunks to complete & emit in order
+  await Promise.allSettled(pendingTtsPromises);
+  flushOrderedChunks();
+
+  const finalReply = formatDisplayMath((fullRawReply || "").trim());
+
+  if (finalReply && !signal?.aborted) {
+    session.messages.push({
+      role: "assistant",
+      content: finalReply,
+      timestamp: new Date(),
+    });
+
+    // Non-blocking harvest log
+    harvestAiLog({
+      userId: session.userId,
+      studentId: session.studentId,
+      taskType: "AI_VOICE_TUTOR_INTERACT",
+      prompt,
+      response: finalReply,
+      metadata: { sessionId, isInterruption, tutorId: tutor.id, subject: session.subject, speaker: usedSpeaker },
+    }).catch(() => {});
+  }
+
+  return {
+    sessionId,
+    reply: finalReply,
+    totalChunks: nextChunkIndex,
+    voiceProvider: anySarvamAudio ? "sarvam" : "native",
+    speaker: usedSpeaker,
     isInterruption,
     tutorName: tutor.name,
   };
@@ -431,6 +651,7 @@ export default {
   getTutorConfig,
   startTutorSession,
   interactWithTutor,
+  streamInteractWithTutor,
   endTutorSession,
   TUTOR_PROFILES,
 };
