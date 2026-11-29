@@ -11,6 +11,7 @@ import Batch from "../models/Batch.js";
 import User from "../models/User.js";
 import Order from "../models/Order.js";
 import Product from "../models/Product.js";
+import StudentPass from "../models/StudentPass.js";
 import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
 import { isTeacherOfBatch } from "./teacherController.js";
 import { logTeacherActivity } from "../utils/teacherActivityLogger.js";
@@ -1478,7 +1479,10 @@ export const getStudentTests = async (req, res) => {
     // Also include test series directly purchased by this student from the store (sorted latest first)
     const purchasedTestIds = new Set();
     const purchasedOrderedTestIds = [];
+    const directlyPurchasedTestIds = new Set();
+    const passClaimedTestIds = new Set();
     const productMetadataByTestId = new Map();
+    let hasActivePass = false;
     try {
       const studentIdCandidates = [
         student._id,
@@ -1496,12 +1500,26 @@ export const getStudentTests = async (req, res) => {
       }
       const uniqueStudentIds = [...new Set(studentIdCandidates)];
 
+      // Check if student currently holds an active, non-expired ClassTech Pass
+      try {
+        const activePassDoc = await StudentPass.findOne({
+          studentId: { $in: uniqueStudentIds },
+          status: "active",
+          validUntil: { $gt: new Date() },
+        });
+        hasActivePass = Boolean(activePassDoc);
+      } catch (_) {}
+
       const studentOrders = await Order.find({
         studentId: { $in: uniqueStudentIds },
         paymentStatus: { $in: ["paid", "completed", "success"] },
       }).sort({ createdAt: -1 });
 
       for (const ord of (studentOrders || [])) {
+        const isPassOrder =
+          ord.paymentMethod === "classtech_pass" ||
+          String(ord.orderNumber || "").toUpperCase().startsWith("PASS-");
+
         for (const item of (ord.items || [])) {
           let itemTestIds = [];
           if (Array.isArray(item.testSeriesIds) && item.testSeriesIds.length > 0) {
@@ -1522,6 +1540,11 @@ export const getStudentTests = async (req, res) => {
             if (tId) {
               const sId = String(tId);
               purchasedTestIds.add(sId);
+              if (isPassOrder) {
+                passClaimedTestIds.add(sId);
+              } else {
+                directlyPurchasedTestIds.add(sId);
+              }
               if (!purchasedOrderedTestIds.includes(sId)) {
                 purchasedOrderedTestIds.push(sId);
               }
@@ -1591,6 +1614,8 @@ export const getStudentTests = async (req, res) => {
         .map((acc) => acc.testSeries);
     }
 
+    const instituteAssignedTestIds = new Set(matchingTestIds.map((id) => String(id)));
+
     // Put purchased test IDs at the front of matchingTestIds
     purchasedOrderedTestIds.forEach((pId) => {
       if (!matchingTestIds.some((existing) => String(existing) === String(pId))) {
@@ -1622,6 +1647,9 @@ export const getStudentTests = async (req, res) => {
       const att = attemptMap.get(tIdStr);
       const hasAtt = Boolean(att);
       const isPurchased = Boolean(purchasedTestIds.has(tIdStr));
+      const unlockedViaPass = passClaimedTestIds.has(tIdStr);
+      const hasIndependentAccess = directlyPurchasedTestIds.has(tIdStr) || instituteAssignedTestIds.has(tIdStr);
+      const isPassLocked = unlockedViaPass && !hasIndependentAccess && !hasActivePass;
       const meta = productMetadataByTestId.get(tIdStr);
       const resolvedGoal = meta?.goal || (t.category && t.category.toLowerCase() !== "class 10" ? t.category : (student?.goal || "NEET"));
       const resolvedSubject = meta?.subject || t.subject || "All Subjects";
@@ -1641,6 +1669,9 @@ export const getStudentTests = async (req, res) => {
         questionsCount: t.questions?.length || 0,
         instructions: t.instructions,
         isPurchased,
+        unlockedViaPass,
+        isPassLocked,
+        passExpired: isPassLocked,
         hasAttempted: hasAtt,
         attempted: hasAtt,
         latestAttempt: att

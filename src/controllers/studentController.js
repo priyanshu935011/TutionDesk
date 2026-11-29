@@ -14,6 +14,8 @@ import VideoRelease from "../models/VideoRelease.js";
 import VideoReleaseStudent from "../models/VideoReleaseStudent.js";
 import TestSeriesAttempt from "../models/TestSeriesAttempt.js";
 import StudentStreak from "../models/StudentStreak.js";
+import StudentPass from "../models/StudentPass.js";
+import Order from "../models/Order.js";
 import { supabase, readFallbackData, toValidUUID } from "../utils/supabaseModel.js";
 import { isTeacherOfBatch, getTeacherAssignedBatchIds } from "../utils/batchTeacherHelper.js";
 import bcrypt from "bcryptjs";
@@ -2643,7 +2645,42 @@ export const getStudentNotes = async (req, res) => {
         return cleanNoteBatchIds.some((bId) => activeBatchIdsSet.has(bId));
       };
 
-      const filteredNotes = (studentNotes || []).filter(isNoteForStudent);
+      // Check ClassTech Pass status & pass-claimed orders for this student
+      let hasActivePass = false;
+      const passOrderNumbers = [];
+      try {
+        const sIdCandidates = [student._id, student.id, stIdStr].filter(Boolean);
+        const activePassDoc = await StudentPass.findOne({
+          studentId: { $in: sIdCandidates },
+          status: "active",
+          validUntil: { $gt: new Date() },
+        });
+        hasActivePass = Boolean(activePassDoc);
+
+        const passOrders = await Order.find({
+          studentId: { $in: sIdCandidates },
+          paymentMethod: "classtech_pass",
+        }).select("orderNumber");
+        (passOrders || []).forEach((o) => {
+          if (o?.orderNumber) passOrderNumbers.push(String(o.orderNumber));
+        });
+      } catch (_) {}
+
+      const filteredNotes = (studentNotes || []).filter(isNoteForStudent).map((n) => {
+        const nObj = typeof n.toObject === "function" ? n.toObject() : { ...n };
+        const pubId = String(nObj.pdfPublicId || nObj.pdf_public_id || "");
+        const unlockedViaPass =
+          pubId.startsWith("store_pass_") ||
+          pubId.includes("PASS-") ||
+          passOrderNumbers.some((oNum) => oNum && pubId.includes(oNum));
+        const isPassLocked = unlockedViaPass && !hasActivePass;
+        return {
+          ...nObj,
+          unlockedViaPass,
+          isPassLocked,
+          passExpired: isPassLocked,
+        };
+      });
       notesMap[stIdStr] = filteredNotes;
     }
 
