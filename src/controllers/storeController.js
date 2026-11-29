@@ -148,6 +148,7 @@ export const createAdminProduct = async (req, res) => {
       testSeriesIds,
       notesPdfUrl,
       notesTitle,
+      notesType,
       digitalFileUrl,
       bundleItems,
       stockQuantity,
@@ -230,6 +231,7 @@ export const createAdminProduct = async (req, res) => {
       testSeriesIds: parsedTestSeriesIds,
       notesPdfUrl: resolvedPdfUrl,
       notesTitle: notesTitle || title.trim(),
+      notesType: (notesType && String(notesType).trim()) || "Chapter Notes",
       digitalFileUrl: digitalFileUrl || "",
       bundleItems: parsedBundleItems,
       stockQuantity: Number(stockQuantity || 100),
@@ -1125,6 +1127,9 @@ export const storeCheckout = async (req, res) => {
         testSeriesIds: (product.testSeriesIds || []).map(String),
         notesPdfUrl: product.notesPdfUrl || "",
         notesTitle: product.notesTitle || product.title,
+        notesType: product.notesType || product.notes_type || "Chapter Notes",
+        subject: product.subject || "",
+        topic: product.topic || "",
         digitalFileUrl: product.digitalFileUrl || "",
         bundleItems: product.bundleItems || [],
       });
@@ -1177,7 +1182,10 @@ export const storeCheckout = async (req, res) => {
               targetType: "student",
               students: [order.studentId],
               category: "Store Notes",
-              type: "Chapter Notes",
+              type: item.notesType || "Chapter Notes",
+              notesType: item.notesType || "Chapter Notes",
+              subject: item.subject || "",
+              topic: item.topic || "",
               isPurchased: true,
             });
           } catch (nErr) {
@@ -1400,7 +1408,10 @@ export const verifyStorePayment = async (req, res) => {
               targetType: "student",
               students: [order.studentId],
               category: "Store Notes",
-              type: "Chapter Notes",
+              type: item.notesType || "Chapter Notes",
+              notesType: item.notesType || "Chapter Notes",
+              subject: item.subject || "",
+              topic: item.topic || "",
               isPurchased: true,
             });
           } catch (nErr) {
@@ -1634,6 +1645,9 @@ export const claimProductWithPass = async (req, res) => {
       testSeriesIds: (product.testSeriesIds || []).map(String),
       notesPdfUrl: product.notesPdfUrl || "",
       notesTitle: product.notesTitle || product.title,
+      notesType: product.notesType || product.notes_type || "Chapter Notes",
+      subject: product.subject || "",
+      topic: product.topic || "",
       digitalFileUrl: product.digitalFileUrl || "",
       bundleItems: product.bundleItems || [],
     };
@@ -1668,7 +1682,10 @@ export const claimProductWithPass = async (req, res) => {
           targetType: "student",
           students: [order.studentId],
           category: "Store Notes",
-          type: "Chapter Notes",
+          type: product.notesType || product.notes_type || "Chapter Notes",
+          notesType: product.notesType || product.notes_type || "Chapter Notes",
+          subject: product.subject || "",
+          topic: product.topic || "",
           isPurchased: true,
         });
       } catch (nErr) {

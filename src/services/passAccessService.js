@@ -31,6 +31,8 @@ export const getStudentPassAccessState = async (studentIds, studentFallbackGoal 
     passClaimedNoteUrls: new Set(),
     directlyPurchasedNoteUrls: new Set(),
     productMetadataByTestId: new Map(),
+    noteMetadataByOrderNumber: new Map(),
+    noteMetadataByUrl: new Map(),
   };
 
   if (uniqueIds.length === 0) return state;
@@ -152,6 +154,28 @@ export const getStudentPassAccessState = async (studentIds, studentFallbackGoal 
         item,
         prod
       );
+
+      // Record Store Note metadata (subject, topic, notesType, goal) for Notes screen hierarchy
+      const noteMeta = {
+        subject: prod?.subject || item?.subject || "",
+        topic: prod?.topic || item?.topic || "",
+        notesType: prod?.notesType || prod?.notes_type || item?.notesType || item?.notes_type || "Chapter Notes",
+        goal: prod?.category || item?.category || prod?.goal || item?.goal || studentFallbackGoal || "NEET",
+      };
+      if (orderNum && !state.noteMetadataByOrderNumber.has(orderNum)) {
+        state.noteMetadataByOrderNumber.set(orderNum, noteMeta);
+      }
+      const noteUrlCandidates = [
+        item?.notesPdfUrl,
+        item?.digitalFileUrl,
+        prod?.notesPdfUrl,
+        prod?.digitalFileUrl,
+      ].filter((u) => u && typeof u === "string" && u.trim());
+      for (const nu of noteUrlCandidates) {
+        if (!state.noteMetadataByUrl.has(nu.trim())) {
+          state.noteMetadataByUrl.set(nu.trim(), noteMeta);
+        }
+      }
 
       // Track Test Series IDs
       let itemTestIds = [];

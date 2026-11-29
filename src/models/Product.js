@@ -81,6 +81,11 @@ const productSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    notesType: {
+      type: String,
+      default: "Chapter Notes",
+      trim: true,
+    },
     digitalFileUrl: {
       type: String,
       default: "",

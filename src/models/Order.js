@@ -37,6 +37,18 @@ const orderItemSchema = new mongoose.Schema({
     type: String,
     default: "",
   },
+  notesType: {
+    type: String,
+    default: "",
+  },
+  subject: {
+    type: String,
+    default: "",
+  },
+  topic: {
+    type: String,
+    default: "",
+  },
   digitalFileUrl: {
     type: String,
     default: "",

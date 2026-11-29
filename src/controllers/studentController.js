@@ -2657,15 +2657,54 @@ export const getStudentNotes = async (req, res) => {
       const filteredNotes = (studentNotes || []).filter(isNoteForStudent).map((n) => {
         const nObj = typeof n.toObject === "function" ? n.toObject() : { ...n };
         const isPassLocked = isNotePassLocked(passAccess, nObj);
-        const pubId = String(nObj.pdfPublicId || nObj.pdf_public_id || "");
+        const pubId = String(nObj.pdfPublicId || nObj.pdf_public_id || "").trim();
         const url = String(nObj.pdfUrl || nObj.pdf_url || nObj.file_url || "").trim();
         const unlockedViaPass =
           pubId.startsWith("store_pass_") ||
           pubId.includes("PASS-") ||
           passAccess.passClaimedNoteOrderNumbers.some((oNum) => oNum && pubId.includes(oNum)) ||
           (Boolean(url) && passAccess.passClaimedNoteUrls.has(url));
+
+        // Resolve Store metadata (subject, topic, notesType, goal) from Note columns or linked Order/Product
+        let matchedMeta = null;
+        if (url && passAccess.noteMetadataByUrl.has(url)) {
+          matchedMeta = passAccess.noteMetadataByUrl.get(url);
+        }
+        if (!matchedMeta && pubId) {
+          for (const [oNum, meta] of passAccess.noteMetadataByOrderNumber.entries()) {
+            if (oNum && pubId.includes(oNum)) {
+              matchedMeta = meta;
+              break;
+            }
+          }
+        }
+
+        const isStoreNote =
+          pubId.startsWith("store_") ||
+          pubId.includes("PASS-") ||
+          pubId.includes("ORD-") ||
+          nObj.isPurchased === true ||
+          nObj.is_purchased === true ||
+          unlockedViaPass ||
+          Boolean(matchedMeta);
+
+        const isInstituteNote = !isStoreNote;
+        const resolvedSubject = String(nObj.subject || matchedMeta?.subject || (isInstituteNote ? "Institute Notes" : "General")).trim() || "General";
+        const resolvedTopic = String(nObj.topic || nObj.chapter || matchedMeta?.topic || "").trim();
+        const resolvedNotesType = String(
+          nObj.notesType || nObj.notes_type || matchedMeta?.notesType || nObj.type || "Chapter Notes"
+        ).trim() || "Chapter Notes";
+        const resolvedGoal = String(nObj.goal || matchedMeta?.goal || nObj.category || "").trim();
+
         return {
           ...nObj,
+          subject: resolvedSubject,
+          topic: resolvedTopic,
+          chapter: resolvedTopic,
+          notesType: resolvedNotesType,
+          materialType: resolvedNotesType,
+          goal: resolvedGoal,
+          isInstituteNote,
           unlockedViaPass,
           isPassLocked,
           passExpired: isPassLocked,

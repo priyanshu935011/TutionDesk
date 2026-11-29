@@ -59,6 +59,21 @@ const noteSchema = new mongoose.Schema(
       default: "Chapter Notes",
       trim: true,
     },
+    notesType: {
+      type: String,
+      default: "Chapter Notes",
+      trim: true,
+    },
+    subject: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    topic: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     fileSizeBytes: {
       type: Number,
       default: 0,
