@@ -20,6 +20,11 @@ import { getCache, setCache, deleteCache, clearCachePattern } from "../utils/cac
 import { sendStudentNotification } from "../services/notificationService.js";
 import { autoIngestFromTestAttempt } from "../services/mistakeBookService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
+import {
+  getStudentPassAccessState,
+  isTestSeriesPassLocked,
+  normalizeStudentIds,
+} from "../services/passAccessService.js";
 
 const DEFAULT_CATEGORIES = [
   { name: "Class 10", icon: "🎓" },
@@ -1437,6 +1442,63 @@ const resolveStudentContext = async (req) => {
   return student;
 };
 
+const collectStudentIdsForRequest = (req, student) => {
+  const ids = [
+    student?._id,
+    student?.id,
+    student?.studentId,
+  ];
+  if (Array.isArray(req?.students)) {
+    req.students.forEach((s) => {
+      if (s?._id) ids.push(s._id);
+      if (s?.id) ids.push(s.id);
+    });
+  }
+  return normalizeStudentIds(ids);
+};
+
+const isTestLockedForStudentRequest = async (req, student, testSeriesId) => {
+  if (!student || !testSeriesId) return false;
+  const uniqueIds = collectStudentIdsForRequest(req, student);
+  if (uniqueIds.length === 0) return false;
+  const accessState = await getStudentPassAccessState(uniqueIds, student?.goal || "NEET");
+  if (accessState.hasActivePass) return false;
+  if (!accessState.passClaimedTestIds.has(String(testSeriesId))) return false;
+  if (accessState.directlyPurchasedTestIds.has(String(testSeriesId))) return false;
+
+  // Check if institute explicitly assigned this test series to the student's batch
+  let instituteAssignedSet = null;
+  try {
+    const instId = student.user || student.institute;
+    if (instId) {
+      const institute = await Institute.findById(instId);
+      const isFeatureEnabled = Boolean(
+        institute?.testSeriesFeatureEnabled === true ||
+          (Array.isArray(institute?.allowedFeatures) && institute.allowedFeatures.includes("test_series"))
+      );
+      if (isFeatureEnabled) {
+        const studentBatchIds = [];
+        if (student.batch) studentBatchIds.push(String(student.batch._id || student.batch));
+        if (Array.isArray(student.batches)) student.batches.forEach((b) => studentBatchIds.push(String(b._id || b)));
+        if (Array.isArray(student.enrolledBatchIds)) student.enrolledBatchIds.forEach((b) => studentBatchIds.push(String(b)));
+        const accessRecords = await InstituteTestSeriesAccess.find({
+          institute: instId,
+          isEnabled: true,
+        });
+        const assigned = (accessRecords || [])
+          .filter((acc) => {
+            if (!acc.assignedBatches || acc.assignedBatches.length === 0) return true;
+            return acc.assignedBatches.some((bId) => studentBatchIds.includes(String(bId)));
+          })
+          .map((acc) => String(acc.testSeries));
+        instituteAssignedSet = new Set(assigned);
+      }
+    }
+  } catch (_) {}
+
+  return isTestSeriesPassLocked(accessState, testSeriesId, instituteAssignedSet);
+};
+
 export const getStudentTests = async (req, res) => {
   try {
     const student = await resolveStudentContext(req);
@@ -1476,102 +1538,17 @@ export const getStudentTests = async (req, res) => {
         (Array.isArray(institute?.allowedFeatures) && institute.allowedFeatures.includes("test_series"))
       );
 
-    // Also include test series directly purchased by this student from the store (sorted latest first)
-    const purchasedTestIds = new Set();
-    const purchasedOrderedTestIds = [];
-    const directlyPurchasedTestIds = new Set();
-    const passClaimedTestIds = new Set();
-    const productMetadataByTestId = new Map();
-    let hasActivePass = false;
-    try {
-      const studentIdCandidates = [
-        student._id,
-        student.id,
-        student.studentId,
-        student._id ? String(student._id) : null,
-        student.id ? String(student.id) : null,
-      ].filter(Boolean);
-
-      if (Array.isArray(req.students)) {
-        req.students.forEach((s) => {
-          if (s._id) studentIdCandidates.push(s._id, String(s._id));
-          if (s.id) studentIdCandidates.push(s.id, String(s.id));
-        });
-      }
-      const uniqueStudentIds = [...new Set(studentIdCandidates)];
-
-      // Check active pass + collect any claimedProducts across all student passes (including expired/cancelled)
-      const passClaimedProductIds = new Set();
-      try {
-        const allPasses = await StudentPass.find({
-          studentId: { $in: uniqueStudentIds },
-        });
-        const now = new Date();
-        for (const p of (allPasses || [])) {
-          if (p.status === "active" && p.validUntil && new Date(p.validUntil) > now) {
-            hasActivePass = true;
-          }
-          if (Array.isArray(p.claimedProducts)) {
-            p.claimedProducts.forEach((pid) => {
-              if (pid) passClaimedProductIds.add(String(pid));
-            });
-          }
-        }
-      } catch (_) {}
-
-      const studentOrders = await Order.find({
-        studentId: { $in: uniqueStudentIds },
-        paymentStatus: { $in: ["paid", "completed", "success"] },
-      }).sort({ createdAt: -1 });
-
-      for (const ord of (studentOrders || [])) {
-        const isPassOrder = ord.paymentMethod === "classtech_pass";
-
-        for (const item of (ord.items || [])) {
-          if (item.productType === "classtech_pass") continue;
-          const itemProdIdStr = item.productId ? String(item.productId) : "";
-          const isPassItem = isPassOrder || (itemProdIdStr && passClaimedProductIds.has(itemProdIdStr) && ord.totalAmount === 0);
-
-          let itemTestIds = [];
-          if (Array.isArray(item.testSeriesIds) && item.testSeriesIds.length > 0) {
-            itemTestIds = item.testSeriesIds;
-          }
-          let prod = null;
-          if (item.productId) {
-            try {
-              prod = await Product.findById(item.productId);
-              if (prod && Array.isArray(prod.testSeriesIds) && prod.testSeriesIds.length > 0) {
-                itemTestIds = [...new Set([...itemTestIds, ...prod.testSeriesIds])];
-              }
-            } catch (_) {}
-          }
-          const itemGoal = prod?.category || item?.category || prod?.goal || item?.goal || student?.goal || "NEET";
-          const itemSubject = prod?.subject || item?.subject || "";
-          itemTestIds.forEach((tId) => {
-            if (tId) {
-              const sId = String(tId);
-              purchasedTestIds.add(sId);
-              if (isPassItem) {
-                passClaimedTestIds.add(sId);
-              } else {
-                directlyPurchasedTestIds.add(sId);
-              }
-              if (!purchasedOrderedTestIds.includes(sId)) {
-                purchasedOrderedTestIds.push(sId);
-              }
-              if (!productMetadataByTestId.has(sId)) {
-                productMetadataByTestId.set(sId, {
-                  goal: itemGoal,
-                  subject: itemSubject,
-                });
-              }
-            }
-          });
-        }
-      }
-    } catch (orderErr) {
-      console.warn("Could not check student store orders:", orderErr.message);
-    }
+    // Resolve ClassTech Pass + directly purchased store test series via shared passAccessService
+    const uniqueStudentIds = collectStudentIdsForRequest(req, student);
+    const passAccess = await getStudentPassAccessState(uniqueStudentIds, student?.goal || "NEET");
+    const {
+      hasActivePass,
+      purchasedTestIds,
+      purchasedOrderedTestIds,
+      directlyPurchasedTestIds,
+      passClaimedTestIds,
+      productMetadataByTestId,
+    } = passAccess;
 
     // Fetch all student's prior attempts across all potential ID candidates
     const studentCandidateIds = [
@@ -1742,6 +1719,14 @@ export const startStudentTest = async (req, res) => {
       return res.status(404).json({ message: "Test series not found or unavailable" });
     }
 
+    if (await isTestLockedForStudentRequest(req, student, test._id || test.id || id)) {
+      return res.status(403).json({
+        success: false,
+        passLocked: true,
+        message: "Your ClassTech Pass has expired or been cancelled. Renew your Pass to take this test.",
+      });
+    }
+
     // Sanitize questions: strip answers & explanations
     const safeQuestions = sanitizeQuestionsForStudent(test.questions);
 
@@ -1783,6 +1768,14 @@ export const submitStudentTest = async (req, res) => {
     const test = await TestSeries.findById(id);
     if (!test) {
       return res.status(404).json({ message: "Test series not found" });
+    }
+
+    if (await isTestLockedForStudentRequest(req, student, test._id || test.id || id)) {
+      return res.status(403).json({
+        success: false,
+        passLocked: true,
+        message: "Your ClassTech Pass has expired or been cancelled. Renew your Pass to submit this test.",
+      });
     }
 
     const instId = student.user || student.institute || student.institute_id || test.institute || test.created_by || "00000000-0000-0000-0000-000000000000";
@@ -1994,6 +1987,15 @@ export const getStudentAttemptResult = async (req, res) => {
       return res.status(404).json({ message: "Test series not found" });
     }
 
+    const reqStudent = await resolveStudentContext(req);
+    if (reqStudent && (await isTestLockedForStudentRequest(req, reqStudent, test._id || test.id || attempt.testSeries))) {
+      return res.status(403).json({
+        success: false,
+        passLocked: true,
+        message: "Your ClassTech Pass has expired or been cancelled. Renew your Pass to view test results.",
+      });
+    }
+
     const questionMap = new Map();
     test.questions.forEach((q) => questionMap.set(String(q.id), q));
 
@@ -2064,6 +2066,19 @@ export const analyzeStudentTestAttempt = async (req, res) => {
       req.user?.role !== "admin"
     ) {
       return res.status(403).json({ message: "Unauthorized to view this attempt analysis" });
+    }
+
+    if (
+      student &&
+      req.user?.role !== "superadmin" &&
+      req.user?.role !== "admin" &&
+      (await isTestLockedForStudentRequest(req, student, attempt.testSeries || attempt.test_series_id))
+    ) {
+      return res.status(403).json({
+        success: false,
+        passLocked: true,
+        message: "Your ClassTech Pass has expired or been cancelled. Renew your Pass to view test analysis.",
+      });
     }
 
     // 1. If analysis already exists in the database, return it immediately without re-calling AI!

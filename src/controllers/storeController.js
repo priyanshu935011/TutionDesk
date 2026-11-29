@@ -14,6 +14,11 @@ import cloudinary from "../utils/cloudinary.js";
 import { getCashfreeConfig, checkCashfreeOrderStatus } from "./paymentController.js";
 import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
 import { clearCachePattern, deleteCache } from "../utils/cache.js";
+import {
+  getStudentPassAccessState,
+  getEffectivePurchasedProductIds,
+  invalidateStudentPassCaches,
+} from "../services/passAccessService.js";
 
 const getBaseUrl = (environment) => {
   return environment === "production"
@@ -776,34 +781,15 @@ export const getStudentPurchasedProductIds = async (req) => {
     const candidateIds = [studentId, String(studentId)];
     if (req.student?._id) candidateIds.push(req.student._id, String(req.student._id));
     if (req.student?.id) candidateIds.push(req.student.id, String(req.student.id));
-    const uniqueStudentIds = [...new Set(candidateIds.filter(Boolean))];
+    if (Array.isArray(req.students)) {
+      req.students.forEach((s) => {
+        if (s?._id) candidateIds.push(s._id, String(s._id));
+        if (s?.id) candidateIds.push(s.id, String(s.id));
+      });
+    }
 
-    const paidOrders = await Order.find({
-      studentId: { $in: uniqueStudentIds },
-      paymentStatus: "paid",
-    }).select("items");
-
-    const purchasedSet = new Set();
-    (paidOrders || []).forEach((ord) => {
-      if (Array.isArray(ord.items)) {
-        ord.items.forEach((item) => {
-          const pId = String(item.productId || item.id || item._id || "");
-          if (pId) purchasedSet.add(pId);
-        });
-      }
-    });
-
-    // Also check claimedProducts on active StudentPass
-    try {
-      const activePass = await getStudentActivePass(studentId);
-      if (activePass && Array.isArray(activePass.claimedProducts)) {
-        activePass.claimedProducts.forEach((pId) => {
-          if (pId) purchasedSet.add(String(pId));
-        });
-      }
-    } catch (_) {}
-
-    return purchasedSet;
+    const accessState = await getStudentPassAccessState(candidateIds);
+    return getEffectivePurchasedProductIds(accessState);
   } catch (err) {
     console.warn("getStudentPurchasedProductIds error:", err.message);
     return new Set();
@@ -1700,7 +1686,7 @@ export const claimProductWithPass = async (req, res) => {
               createdBy: student._id || student.id,
               title: bItem.title || "Bundle Notes",
               pdfUrl: bItem.url,
-              pdfPublicId: `store_bundle_${order.orderNumber}`,
+              pdfPublicId: `store_pass_${order.orderNumber}`,
               targetType: "student",
               students: [order.studentId],
               category: "Store Notes",

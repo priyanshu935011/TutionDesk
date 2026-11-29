@@ -5,6 +5,7 @@ import Student from "../models/Student.js";
 import Order from "../models/Order.js";
 import { supabase } from "../utils/supabase.js";
 import { deleteCache, clearCachePattern } from "../utils/cache.js";
+import { invalidateStudentPassCaches } from "../services/passAccessService.js";
 import { logActivity } from "../utils/activityLogger.js";
 
 /**
@@ -383,14 +384,7 @@ export const cancelAdminStudentSubscription = async (req, res) => {
         } catch (_) {}
 
         cancelledType = "classtech_pass";
-        try {
-          if (targetStudentId) {
-            await deleteCache(`student:test_series:${targetStudentId}`);
-            await deleteCache(`student:notes:${targetStudentId}`);
-          }
-          await clearCachePattern("student:test_series:*");
-          await clearCachePattern("student:notes:*");
-        } catch (_) {}
+        await invalidateStudentPassCaches(targetStudentId);
       }
     }
 
@@ -558,6 +552,7 @@ export const grantAdminStudentSubscription = async (req, res) => {
         validUntil,
         claimedProducts: [],
       });
+      await invalidateStudentPassCaches(sId);
     } else {
       // Find Premium package
       let premiumPkg = await StudentPackage.findOne({

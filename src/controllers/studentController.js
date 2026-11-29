@@ -16,6 +16,11 @@ import TestSeriesAttempt from "../models/TestSeriesAttempt.js";
 import StudentStreak from "../models/StudentStreak.js";
 import StudentPass from "../models/StudentPass.js";
 import Order from "../models/Order.js";
+import {
+  getStudentPassAccessState,
+  isNotePassLocked,
+  normalizeStudentIds,
+} from "../services/passAccessService.js";
 import { supabase, readFallbackData, toValidUUID } from "../utils/supabaseModel.js";
 import { isTeacherOfBatch, getTeacherAssignedBatchIds } from "../utils/batchTeacherHelper.js";
 import bcrypt from "bcryptjs";
@@ -2645,35 +2650,20 @@ export const getStudentNotes = async (req, res) => {
         return cleanNoteBatchIds.some((bId) => activeBatchIdsSet.has(bId));
       };
 
-      // Check ClassTech Pass status & pass-claimed orders for this student
-      let hasActivePass = false;
-      const passOrderNumbers = [];
-      try {
-        const sIdCandidates = [student._id, student.id, stIdStr].filter(Boolean);
-        const activePassDoc = await StudentPass.findOne({
-          studentId: { $in: sIdCandidates },
-          status: "active",
-          validUntil: { $gt: new Date() },
-        });
-        hasActivePass = Boolean(activePassDoc);
-
-        const passOrders = await Order.find({
-          studentId: { $in: sIdCandidates },
-          paymentMethod: "classtech_pass",
-        }).select("orderNumber");
-        (passOrders || []).forEach((o) => {
-          if (o?.orderNumber) passOrderNumbers.push(String(o.orderNumber));
-        });
-      } catch (_) {}
+      // Check ClassTech Pass status & pass-claimed orders via shared passAccessService
+      const sIdCandidates = normalizeStudentIds([student._id, student.id, stIdStr]);
+      const passAccess = await getStudentPassAccessState(sIdCandidates);
 
       const filteredNotes = (studentNotes || []).filter(isNoteForStudent).map((n) => {
         const nObj = typeof n.toObject === "function" ? n.toObject() : { ...n };
+        const isPassLocked = isNotePassLocked(passAccess, nObj);
         const pubId = String(nObj.pdfPublicId || nObj.pdf_public_id || "");
+        const url = String(nObj.pdfUrl || nObj.pdf_url || nObj.file_url || "").trim();
         const unlockedViaPass =
           pubId.startsWith("store_pass_") ||
           pubId.includes("PASS-") ||
-          passOrderNumbers.some((oNum) => oNum && pubId.includes(oNum));
-        const isPassLocked = unlockedViaPass && !hasActivePass;
+          passAccess.passClaimedNoteOrderNumbers.some((oNum) => oNum && pubId.includes(oNum)) ||
+          (Boolean(url) && passAccess.passClaimedNoteUrls.has(url));
         return {
           ...nObj,
           unlockedViaPass,
@@ -3883,6 +3873,25 @@ export const downloadStudentNote = async (req, res) => {
     if (!note) {
       return res.status(404).json({ message: "Note document not found" });
     }
+
+    // Enforce ClassTech Pass lock on direct note downloads/views
+    try {
+      const reqStudentIds = normalizeStudentIds([
+        req.student?._id,
+        req.student?.id,
+        ...(Array.isArray(req.students) ? req.students.flatMap((s) => [s?._id, s?.id]) : []),
+      ]);
+      if (reqStudentIds.length > 0) {
+        const passAccess = await getStudentPassAccessState(reqStudentIds);
+        if (isNotePassLocked(passAccess, note)) {
+          return res.status(403).json({
+            success: false,
+            passLocked: true,
+            message: "Your ClassTech Pass has expired or been cancelled. Renew your Pass to access these notes.",
+          });
+        }
+      }
+    } catch (_) {}
 
     const fileUrl = note.pdf_url || note.file_url || note.pdfUrl;
     const publicId = note.pdf_public_id || note.pdfPublicId;
