@@ -1500,14 +1500,23 @@ export const getStudentTests = async (req, res) => {
       }
       const uniqueStudentIds = [...new Set(studentIdCandidates)];
 
-      // Check if student currently holds an active, non-expired ClassTech Pass
+      // Check active pass + collect any claimedProducts across all student passes (including expired/cancelled)
+      const passClaimedProductIds = new Set();
       try {
-        const activePassDoc = await StudentPass.findOne({
+        const allPasses = await StudentPass.find({
           studentId: { $in: uniqueStudentIds },
-          status: "active",
-          validUntil: { $gt: new Date() },
         });
-        hasActivePass = Boolean(activePassDoc);
+        const now = new Date();
+        for (const p of (allPasses || [])) {
+          if (p.status === "active" && p.validUntil && new Date(p.validUntil) > now) {
+            hasActivePass = true;
+          }
+          if (Array.isArray(p.claimedProducts)) {
+            p.claimedProducts.forEach((pid) => {
+              if (pid) passClaimedProductIds.add(String(pid));
+            });
+          }
+        }
       } catch (_) {}
 
       const studentOrders = await Order.find({
@@ -1516,11 +1525,13 @@ export const getStudentTests = async (req, res) => {
       }).sort({ createdAt: -1 });
 
       for (const ord of (studentOrders || [])) {
-        const isPassOrder =
-          ord.paymentMethod === "classtech_pass" ||
-          String(ord.orderNumber || "").toUpperCase().startsWith("PASS-");
+        const isPassOrder = ord.paymentMethod === "classtech_pass";
 
         for (const item of (ord.items || [])) {
+          if (item.productType === "classtech_pass") continue;
+          const itemProdIdStr = item.productId ? String(item.productId) : "";
+          const isPassItem = isPassOrder || (itemProdIdStr && passClaimedProductIds.has(itemProdIdStr) && ord.totalAmount === 0);
+
           let itemTestIds = [];
           if (Array.isArray(item.testSeriesIds) && item.testSeriesIds.length > 0) {
             itemTestIds = item.testSeriesIds;
@@ -1540,7 +1551,7 @@ export const getStudentTests = async (req, res) => {
             if (tId) {
               const sId = String(tId);
               purchasedTestIds.add(sId);
-              if (isPassOrder) {
+              if (isPassItem) {
                 passClaimedTestIds.add(sId);
               } else {
                 directlyPurchasedTestIds.add(sId);
