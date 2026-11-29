@@ -87,9 +87,21 @@ export async function endSession(req, res) {
   }
 }
 
+export async function voicePreview(req, res) {
+  try {
+    const tutorId = req.body?.tutorId || req.query?.tutorId || "aarav";
+    const language = req.body?.language || req.query?.language || "Hinglish";
+    const result = await aiTutorService.getTutorVoicePreview({ tutorId, language });
+    return res.json(result);
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+}
+
 export default {
   getConfig,
   startSession,
   interact,
   endSession,
+  voicePreview,
 };

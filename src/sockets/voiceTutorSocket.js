@@ -40,9 +40,7 @@ export function registerVoiceTutorSocket(io) {
           sessionId,
           sarvamEnabled: sarvam.isEnabled,
           streamingEnabled: true,
-          message: sarvam.isEnabled
-            ? "Connected to ClassTech Voice Tutor (Sarvam AI Streaming Engine)"
-            : "Connected to ClassTech Voice Tutor (Standard Engine)",
+          message: "Connected to ClassTech AI Voice Tutor",
         };
 
         if (typeof ack === "function") ack(responsePayload);

@@ -630,15 +630,30 @@ Return ONLY valid JSON.`;
     ],
   };
 
-  try {
-    const rawReport = await callGemini(reportPrompt);
-    const jsonMatch = rawReport.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      report = JSON.parse(jsonMatch[0]);
-    }
-  } catch (_) {}
+  // Only call LLM for custom report if student actually interacted; otherwise return instant summary
+  const studentTurns = session.messages.filter((m) => m.role === "user").length;
+  if (studentTurns > 0) {
+    try {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 7000);
+      const rawReport = await streamGeminiVoice({
+        prompt: reportPrompt,
+        temperature: 0.25,
+        maxOutputTokens: 350,
+        signal: ac.signal,
+      }).finally(() => clearTimeout(timer));
+      const jsonMatch = (rawReport || "").match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (parsed && typeof parsed === "object") {
+          report = { ...report, ...parsed };
+        }
+      }
+    } catch (_) {}
+  }
 
   return {
+    success: true,
     sessionId,
     subject: session.subject,
     chapter: session.chapter,
@@ -647,11 +662,80 @@ Return ONLY valid JSON.`;
   };
 }
 
+// 5. Generate & Cache a Short Dummy Voice Preview Clip for Any Tutor
+const voicePreviewCache = new Map();
+
+const TUTOR_PREVIEW_LINES = {
+  aarav: {
+    hinglish: "Namaste! Main hoon Aarav Sir, aur aaj hum har concept ko bilkul aasaan aur mazedaar tarike se samjhenge.",
+    hindi: "नमस्ते! मैं हूँ आरव सर, और आज हम हर कॉन्सेप्ट को बिल्कुल आसान तरीके से समझेंगे।",
+    english: "Hello! I am Aarav Sir, and together we will break down every concept with simple real-life examples.",
+  },
+  anaya: {
+    hinglish: "Hello! Main hoon Anaya Ma'am, aur main aapke science concepts ko bilkul crystal clear karne mein madad karungi.",
+    hindi: "नमस्ते! मैं हूँ अनया मैम, और मैं आपके विज्ञान के कॉन्सेप्ट्स को एकदम स्पष्ट करने में मदद करूँगी।",
+    english: "Hello! I am Anaya Ma'am, and I will help you understand biology and chemistry clearly step by step.",
+  },
+  professor: {
+    hinglish: "Namaste! Main hoon Professor Ramanujan. Aaiye har formula aur logic ko bilkul gehrai se samajhte hain.",
+    hindi: "नमस्ते! मैं हूँ प्रोफेसर रामानुजन। आइए हर सूत्र और सिद्धांत को गहराई से समझते हैं।",
+    english: "Greetings! I am Professor Ramanujan. Let us explore the deep logic and first principles behind every concept.",
+  },
+  coach: {
+    hinglish: "Hey champion! Main hoon Coach Vikram. Taiyaar ho jao high-yield exam tricks aur top rank ke liye!",
+    hindi: "हे चैंपियन! मैं हूँ कोच विक्रम। तैयार हो जाओ एग्जाम ट्रिक्स और टॉप रैंक के लिए!",
+    english: "Hey champion! I am Coach Vikram. Get ready for high-yield exam shortcuts and speed-accuracy drills!",
+  },
+  examiner: {
+    hinglish: "Good day. Main hoon Dr. Shastry. Apne viva ke liye sharp aur precise answers dene ke liye taiyaar rahiye.",
+    hindi: "शुभ दिन। मैं हूँ डॉ. शास्त्री। अपने मौखिक परीक्षण में सटीक और स्पष्ट उत्तर देने के लिए तैयार रहिए।",
+    english: "Good day. I am Dr. Shastry. Be precise and thorough with your fundamentals during our viva session.",
+  },
+};
+
+export async function getTutorVoicePreview({ tutorId = "aarav", language = "Hinglish" }) {
+  const tutor = TUTOR_PROFILES.find((t) => t.id === tutorId) || TUTOR_PROFILES[0];
+  const langKey = String(language || "hinglish").toLowerCase().trim();
+  const normalizedLang = langKey.includes("hindi") ? "hindi" : (langKey.includes("eng") && !langKey.includes("hing") ? "english" : "hinglish");
+  const cacheKey = `${tutor.id}_${normalizedLang}`;
+
+  if (voicePreviewCache.has(cacheKey)) {
+    return voicePreviewCache.get(cacheKey);
+  }
+
+  const lines = TUTOR_PREVIEW_LINES[tutor.id] || TUTOR_PREVIEW_LINES.aarav;
+  const sampleText = lines[normalizedLang] || lines.hinglish;
+  const speaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
+
+  const ttsRes = await sarvamService.textToSpeech({
+    text: sampleText,
+    tutorId: tutor.id,
+    gender: tutor.gender,
+    speaker,
+    language: normalizedLang === "english" ? "English" : (normalizedLang === "hindi" ? "Hindi" : "Hinglish"),
+  });
+
+  const payload = {
+    success: true,
+    tutorId: tutor.id,
+    tutorName: tutor.name,
+    sampleText,
+    audioBase64: ttsRes?.success ? ttsRes.audioBase64 : null,
+  };
+
+  if (payload.audioBase64) {
+    voicePreviewCache.set(cacheKey, payload);
+  }
+
+  return payload;
+}
+
 export default {
   getTutorConfig,
   startTutorSession,
   interactWithTutor,
   streamInteractWithTutor,
   endTutorSession,
+  getTutorVoicePreview,
   TUTOR_PROFILES,
 };
