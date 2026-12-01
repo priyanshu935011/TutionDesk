@@ -23,6 +23,7 @@ import {
   getTierFlashcardLimit,
   updateTierFlashcardLimits,
   addStudentPremiumFlashcards,
+  normalizePackageQuotas,
 } from "../services/studentEntitlementService.js";
 import { sendSMSOTP } from "../utils/smsHelper.js";
 import { sendOTPEmail } from "../utils/mailer.js";
@@ -804,16 +805,81 @@ export const getStorePackages = async (req, res) => {
 export const getPremiumPackageDetails = async (req, res) => {
   try {
     await ensureDefaultPackages();
-    let packages = await StudentPackage.find({ isActive: true });
-    let premiumPkg = packages.find(
-      (p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium")
-    );
-    if (!premiumPkg) {
-      premiumPkg = packages.find((p) => (Number(p.price) || 0) > 0) || packages[0];
-    }
+    const allPackages = (await StudentPackage.find()) || [];
 
-    const freeLimit = await getTierFlashcardLimit("free");
-    const premiumLimit = await getTierFlashcardLimit("premium");
+    const serializePlan = (p) => {
+      const q = normalizePackageQuotas(p);
+      const rawPrice = Number(p.price ?? 0);
+      const rawDiscounted = Number(p.discountedPrice ?? p.discounted_price ?? 0);
+      const effectivePrice = rawDiscounted > 0 ? rawDiscounted : rawPrice;
+      const mrp = rawPrice > effectivePrice ? rawPrice : effectivePrice;
+      const cycle = String(p.billingCycle || p.billing_cycle || "monthly").toLowerCase();
+      return {
+        id: String(p._id || p.id),
+        title: p.title || p.name || "ClassTech Premium",
+        name: p.name || p.title || "ClassTech Premium",
+        slug: p.slug || "",
+        tier: String(p.tier || (cycle === "free" ? "free" : "premium")).toLowerCase(),
+        description: p.description || "",
+        price: effectivePrice,
+        originalPrice: mrp,
+        discountedPrice: effectivePrice,
+        currency: p.currency || "INR",
+        billingCycle: cycle,
+        badgeText: p.badgeText || p.badge_text || p.badge || (cycle === "yearly" ? "BEST VALUE" : "POPULAR"),
+        isActive: p.isActive !== false && p.is_active !== false,
+        priority: Number(p.priority || 1),
+        quotas: q,
+        aiTutorLimit: q.aiTutorLimit,
+        aiTutorPeriod: q.aiTutorPeriod,
+        aiDoubtLimit: q.aiDoubtLimit,
+        aiDoubtPeriod: q.aiDoubtPeriod,
+        aiDoubtDailyLimit: q.aiDoubtLimit,
+        aiFlashcardsLimit: q.aiFlashcardsLimit,
+        aiFlashcardsPeriod: q.aiFlashcardsPeriod,
+        focusModeDailyLimitMinutes: q.focusModeMaxDailyMinutes ?? 480,
+      };
+    };
+
+    const freePkgDoc = allPackages.find(
+      (p) =>
+        String(p.tier || "").toLowerCase() === "free" ||
+        String(p.slug || "").toLowerCase() === "classtech-free" ||
+        String(p.billingCycle || p.billing_cycle || "").toLowerCase() === "free"
+    );
+    const freePlan = serializePlan(freePkgDoc || { tier: "free", billingCycle: "free", price: 0, name: "ClassTech Free" });
+
+    // Active Monthly & Yearly ClassTech Premium plans
+    const activePremiumPlans = allPackages
+      .filter((p) => {
+        const isPrem =
+          String(p.tier || "").toLowerCase() === "premium" ||
+          String(p.slug || "").toLowerCase().includes("premium");
+        const active = p.isActive !== false && p.is_active !== false;
+        const cycle = String(p.billingCycle || p.billing_cycle || "monthly").toLowerCase();
+        return isPrem && active && cycle !== "free";
+      })
+      .map(serializePlan)
+      .sort((a, b) => {
+        const rank = (c) => (c === "monthly" ? 1 : c === "yearly" ? 2 : 3);
+        return rank(a.billingCycle) - rank(b.billingCycle) || a.priority - b.priority;
+      });
+
+    const primaryPlan =
+      activePremiumPlans[0] ||
+      serializePlan(
+        allPackages.find((p) => (Number(p.price) || 0) > 0) || {
+          id: "classtech-premium-monthly",
+          title: "ClassTech Premium",
+          tier: "premium",
+          price: 299,
+          discountedPrice: 299,
+          billingCycle: "monthly",
+        }
+      );
+
+    const freeLimit = freePlan.aiFlashcardsLimit;
+    const premiumLimit = primaryPlan.aiFlashcardsLimit;
 
     const studentId = req.user?.studentId || req.user?.id || req.query.studentId;
     let isCurrentStudentPremium = false;
@@ -834,85 +900,66 @@ export const getPremiumPackageDetails = async (req, res) => {
       } catch (_) {}
     }
 
+    const fmtQuota = (limit, unit, period) => {
+      if (Number(limit) < 0) return `Unlimited ${unit}`;
+      const pLabel = period === "yearly" ? "Year" : period === "monthly" ? "Month" : "Day";
+      return `${limit} ${unit} / ${pLabel}`;
+    };
+
     const featureHighlights = [
       {
-        icon: "flashcards",
-        title: "500 AI Flashcards / Month",
-        subtitle: "Generate smart active-recall cards from PDFs, notes & syllabus chapters with SM-2 spaced repetition.",
-        badge: "Smart Revision",
-      },
-      {
         icon: "ai_tutor",
-        title: "24/7 AI Master Tutor & Step-by-Step Solver",
-        subtitle: "Instant solutions with diagrams & key takeaways for Boards, JEE, NEET, and school exams.",
-        badge: "Unlimited",
-      },
-      {
-        icon: "test_series",
-        title: "Full All-Access Test Series Pass",
-        subtitle: "Unlimited access to all chapter tests, mock exams, and real-time performance analytics.",
-        badge: "VIP Pass",
-      },
-      {
-        icon: "digital_notes",
-        title: "Complete Digital & Handwritten Notes Library",
-        subtitle: "Curated high-scoring formula cheat sheets, revision summaries, and expert notes.",
-        badge: "All Subjects",
+        title: `AI Voice Tutor — ${fmtQuota(primaryPlan.aiTutorLimit, "Mins", primaryPlan.aiTutorPeriod)}`,
+        subtitle: "Interactive voice conversations with personal AI teachers for Boards, JEE, and NEET.",
+        badge: primaryPlan.aiTutorLimit < 0 ? "Unlimited" : primaryPlan.aiTutorPeriod.toUpperCase(),
       },
       {
         icon: "mistake_book",
-        title: "AI Mistake Book & Automated Concept Retests",
-        subtitle: "Identifies weak concepts and creates targeted auto-generated practice retests.",
-        badge: "Deep Retention",
+        title: `AI Doubt Solver — ${fmtQuota(primaryPlan.aiDoubtLimit, "Doubts", primaryPlan.aiDoubtPeriod)}`,
+        subtitle: "Instant step-by-step solutions with formulas and diagrams from text or camera photos.",
+        badge: primaryPlan.aiDoubtLimit < 0 ? "Unlimited" : primaryPlan.aiDoubtPeriod.toUpperCase(),
+      },
+      {
+        icon: "flashcards",
+        title: `Revision Cards — ${fmtQuota(primaryPlan.aiFlashcardsLimit, "Cards", primaryPlan.aiFlashcardsPeriod)}`,
+        subtitle: "Generate smart active-recall flashcards from notes & chapters with spaced repetition.",
+        badge: "Smart Revision",
       },
       {
         icon: "career_roadmap",
-        title: "AI Career Guidance & Goal Planner",
-        subtitle: "Target exam milestone roadmap, stream selection, and percentile predictor.",
-        badge: "Exclusive",
-      },
-      {
-        icon: "focus_rooms",
-        title: "Unlimited Focus Sessions & Study Streak Shields",
-        subtitle: "Ad-free lo-fi study rooms, coin multipliers, and streak freezes.",
-        badge: "Productivity",
+        title: "AI Career Guidance & Mistake Retests",
+        subtitle: "Automated weak-topic mistake notebook retests and personalized exam roadmaps.",
+        badge: "Included",
       },
     ];
 
     const faqs = [
       {
-        q: "How many AI flashcards can I create with Premium?",
-        a: "You get 500 AI flashcards every month! Whenever you upload study notes or PDFs, ClassTech AI formats them into high-retention spaced repetition flashcards.",
+        q: "What is included in ClassTech Premium?",
+        a: "ClassTech Premium unlocks higher AI Voice Tutor, AI Doubt Solver, and Revision Flashcards quotas along with Mistake Book retests and Career Guidance.",
       },
       {
-        q: "Does this include all Store Test Series and Notes?",
-        a: "Yes! ClassTech Premium includes full access to all Test Series and Digital Notes available in the ClassTech Store without extra purchase.",
+        q: "Can I choose between Monthly and Yearly plans?",
+        a: "Yes. Whenever both Monthly and Yearly plans are active, you can compare their limits and pricing and pick the billing cycle that suits you best.",
       },
       {
         q: "Can I cancel my subscription anytime?",
-        a: "Yes, you can cancel at any time directly from the app. You will retain access until the end of your billing period.",
+        a: "Yes, you can manage your subscription from My Plan in the app. You keep access until the end of your current billing period.",
       },
       {
         q: "What payment modes are accepted?",
-        a: "We accept all major UPI apps (Google Pay, PhonePe, Paytm, BHIM), Credit/Debit cards, and Netbanking via secure Cashfree payment gateway.",
+        a: "We accept UPI (Google Pay, PhonePe, Paytm, BHIM), Credit/Debit cards, and Netbanking via Cashfree.",
       },
     ];
 
     return res.json({
       success: true,
+      plans: activePremiumPlans,
+      freePlan,
       package: {
-        id: String(premiumPkg._id || premiumPkg.id),
-        title: premiumPkg.title || premiumPkg.name || "ClassTech Premium",
-        tier: "premium",
-        price: Number(premiumPkg.price || 299),
-        originalPrice: Number(premiumPkg.price || 299) >= 299 ? 999 : 499,
-        discountedPrice: Number(premiumPkg.discountedPrice || premiumPkg.discounted_price || premiumPkg.price || 299),
-        currency: premiumPkg.currency || "INR",
-        billingCycle: premiumPkg.billingCycle || premiumPkg.billing_cycle || "monthly",
-        badgeText: premiumPkg.badgeText || premiumPkg.badge_text || "ALL-ACCESS VIP",
-        aiFlashcardsLimit: premiumLimit,
-        aiDoubtDailyLimit: premiumPkg.aiDoubtDailyLimit || premiumPkg.ai_doubt_daily_limit || 200,
-        focusModeDailyLimitMinutes: premiumPkg.focusModeDailyLimitMinutes || premiumPkg.focus_mode_daily_limit_minutes || 480,
+        ...primaryPlan,
+        plans: activePremiumPlans,
+        freePlan,
         featureHighlights,
         faqs,
         freeLimit,
@@ -1254,11 +1301,39 @@ export const getAdminStudentPackages = async (req, res) => {
 export const createOrUpdateStudentPackage = async (req, res) => {
   try {
     const { id } = req.params;
-    const payload = req.body;
+    const raw = req.body || {};
 
-    if (!payload.name || !payload.slug) {
+    if (!raw.name || !raw.slug) {
       return res.status(400).json({ success: false, message: "Package name and slug are required." });
     }
+
+    const cycle = String(raw.billingCycle || raw.billing_cycle || "monthly").toLowerCase();
+    const tier = raw.tier || (cycle === "free" || raw.slug === "classtech-free" ? "free" : "premium");
+    const normalizedQuotas = normalizePackageQuotas({
+      tier,
+      slug: raw.slug,
+      price: raw.price,
+      quotas: raw.quotas || {},
+    });
+
+    const payload = {
+      ...raw,
+      title: raw.title || raw.name,
+      name: raw.name,
+      slug: raw.slug,
+      tier,
+      billingCycle: cycle,
+      billing_cycle: cycle,
+      badge: raw.badge || raw.badge_text || "Popular",
+      badge_text: raw.badge_text || raw.badge || "Popular",
+      price: Number(raw.price || 0),
+      discountedPrice: Number(raw.discountedPrice ?? raw.discounted_price ?? raw.price ?? 0),
+      discounted_price: Number(raw.discountedPrice ?? raw.discounted_price ?? raw.price ?? 0),
+      isActive: raw.isActive !== false,
+      is_active: raw.isActive !== false,
+      ai_flashcards_limit: normalizedQuotas.aiFlashcardsLimit,
+      quotas: normalizedQuotas,
+    };
 
     let pkg;
     if (id && id !== "new") {

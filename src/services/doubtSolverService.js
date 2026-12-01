@@ -3,6 +3,7 @@ import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
 import { logAiHarvest } from "../utils/aiHarvestLogger.js";
 import { ingestMistake } from "./mistakeBookService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
+import { getStudentActiveQuotaConfig, getPeriodStartDate } from "./studentEntitlementService.js";
 import fs from "fs";
 import path from "path";
 
@@ -54,31 +55,44 @@ export async function checkDailyDoubtQuota(userId) {
       .maybeSingle();
 
     if (subData) isPremium = true;
+  } catch (_) {}
 
-    // Count doubts solved today
+  const quotaConfig = await getStudentActiveQuotaConfig(uid);
+  if (quotaConfig.isPremium) isPremium = true;
+  const doubtLimit = Number(quotaConfig.aiDoubt.limit);
+  const doubtPeriod = quotaConfig.aiDoubt.period || "daily";
+  const isUnlimited = doubtLimit < 0;
+  const periodStart = getPeriodStartDate(doubtPeriod);
+
+  try {
+    // Count doubts solved within configured daily/monthly/yearly window
     const { count } = await supabase
       .from("student_doubts")
       .select("id", { count: "exact", head: true })
       .eq("user_id", uid)
-      .gte("created_at", todayStart.toISOString());
+      .gte("created_at", periodStart.toISOString());
 
     todayCount = count || 0;
   } catch (_) {
     const store = getFallbackStore();
     const userDoubts = Object.values(store.doubts || {}).filter(
-      (d) => String(d.user_id) === uid && new Date(d.created_at) >= todayStart
+      (d) => String(d.user_id) === uid && new Date(d.created_at) >= periodStart
     );
     todayCount = userDoubts.length;
   }
 
-  const freeLimit = 5;
-  const remaining = isPremium ? 9999 : Math.max(0, freeLimit - todayCount);
-  const canSolve = isPremium || todayCount < freeLimit;
+  const effectiveLimit = isUnlimited ? 9999 : doubtLimit;
+  const remaining = isUnlimited ? 9999 : Math.max(0, effectiveLimit - todayCount);
+  const canSolve = isUnlimited || todayCount < effectiveLimit;
 
   return {
     isPremium,
+    isUnlimited,
+    limit: doubtLimit,
+    period: doubtPeriod,
+    usedCount: todayCount,
     todayCount,
-    freeLimit,
+    freeLimit: effectiveLimit,
     remaining,
     canSolve,
   };
@@ -106,8 +120,9 @@ export async function solveDoubtWithAi({
   // Quota check
   const quota = await checkDailyDoubtQuota(uid);
   if (!quota.canSolve) {
+    const pWord = quota.period === "yearly" ? "Yearly" : quota.period === "monthly" ? "Monthly" : "Daily";
     throw new Error(
-      `Daily free doubt limit (${quota.freeLimit} doubts) reached. Upgrade to ClassTech Premium for unlimited doubt solving.`
+      `${pWord} doubt limit (${quota.limit} doubts) reached. Upgrade to ClassTech Premium for higher doubt solving limits.`
     );
   }
 

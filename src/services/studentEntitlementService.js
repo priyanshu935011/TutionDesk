@@ -76,45 +76,256 @@ export const DEFAULT_PACKAGES = [
 ];
 
 /**
- * Seed Default Packages if collection is empty or legacy
+ * Seed Default Packages ONLY when missing — never overwrite Super Admin edits
+ * to prices, quotas, or active/inactive status of Monthly & Yearly plans.
  */
 export async function ensureDefaultPackages() {
   try {
-    const { supabase } = await import("../utils/supabase.js");
-    // 1. Ensure ClassTech Free
-    await supabase
-      .from("student_packages")
-      .update({
+    const existing = await StudentPackage.find();
+    const list = Array.isArray(existing) ? existing : [];
+
+    const hasFree = list.some(
+      (p) => (p.tier || "").toLowerCase() === "free" || (p.slug || "") === "classtech-free"
+    );
+    if (!hasFree) {
+      await StudentPackage.create({
         title: "ClassTech Free",
         name: "ClassTech Free",
+        slug: "classtech-free",
+        tier: "free",
         badge_text: "FREE",
         badge: "Free Tier",
+        description: "Essential self-study starter pack with AI flashcards, doubt solver, and voice tutor.",
         price: 0,
-        is_active: true,
-      })
-      .eq("tier", "free");
+        discountedPrice: 0,
+        billingCycle: "free",
+        ai_flashcards_limit: 25,
+        quotas: {
+          aiTutorLimit: 5,
+          aiTutorPeriod: "daily",
+          aiDoubtLimit: 5,
+          aiDoubtPeriod: "daily",
+          aiDoubtsDailyLimit: 5,
+          aiFlashcardsLimit: 25,
+          aiFlashcardsPeriod: "monthly",
+          mistakeBookMaxEntries: 30,
+          focusModeMaxDailyMinutes: 60,
+          testSeriesAccess: "preview",
+          digitalNotesAccess: "preview",
+          maxFreeMockTests: 3,
+          careerAssessmentAttemptsLimit: 1,
+        },
+        priority: 1,
+        isActive: true,
+      }).catch(() => {});
+    }
 
-    // 2. Ensure ClassTech Premium
-    await supabase
-      .from("student_packages")
-      .update({
-        title: "ClassTech Premium",
-        name: "ClassTech Premium",
-        badge_text: "ALL ACCESS",
-        badge: "All Access",
-        price: 299,
-        is_active: true,
-      })
-      .eq("tier", "premium");
-
-    // 3. Deactivate obsolete tiers (e.g. 'pro') so ONLY Free and ClassTech Premium exist
-    await supabase
-      .from("student_packages")
-      .update({ is_active: false })
-      .not("tier", "in", '("free","premium")');
+    const hasPremium = list.some(
+      (p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium")
+    );
+    if (!hasPremium) {
+      await StudentPackage.create({
+        title: "ClassTech Premium Monthly",
+        name: "ClassTech Premium Monthly",
+        slug: "classtech-premium-monthly",
+        tier: "premium",
+        badge_text: "POPULAR",
+        badge: "Popular",
+        description: "Full AI suite: extended AI Voice Tutor, Doubt Solver & Revision Cards.",
+        price: 499,
+        discountedPrice: 299,
+        billingCycle: "monthly",
+        ai_flashcards_limit: 500,
+        quotas: {
+          aiTutorLimit: 45,
+          aiTutorPeriod: "daily",
+          aiDoubtLimit: 200,
+          aiDoubtPeriod: "daily",
+          aiDoubtsDailyLimit: 200,
+          aiFlashcardsLimit: 500,
+          aiFlashcardsPeriod: "monthly",
+          mistakeBookMaxEntries: 2000,
+          focusModeMaxDailyMinutes: -1,
+          testSeriesAccess: "all",
+          digitalNotesAccess: "all",
+          maxFreeMockTests: 100,
+          careerAssessmentAttemptsLimit: -1,
+        },
+        priority: 2,
+        isActive: true,
+      }).catch(() => {});
+    }
   } catch (err) {
     console.warn("[studentEntitlementService] Error checking/seeding packages:", err.message);
   }
+}
+
+export function normalizeQuotaPeriod(period, fallback = "daily") {
+  const p = String(period || fallback).toLowerCase().trim();
+  if (p === "daily" || p === "monthly" || p === "yearly") return p;
+  return fallback;
+}
+
+export function normalizePackageQuotas(pkg = {}) {
+  const q = pkg?.quotas || {};
+  const isPremium =
+    String(pkg?.tier || "").toLowerCase() === "premium" ||
+    String(pkg?.slug || "").toLowerCase().includes("premium") ||
+    Number(pkg?.price || 0) > 0;
+
+  const aiTutorLimit =
+    q.aiTutorLimit !== undefined && q.aiTutorLimit !== null
+      ? Number(q.aiTutorLimit)
+      : isPremium
+      ? 45
+      : 5;
+  const aiTutorPeriod = normalizeQuotaPeriod(q.aiTutorPeriod, "daily");
+
+  const aiDoubtLimit =
+    q.aiDoubtLimit !== undefined && q.aiDoubtLimit !== null
+      ? Number(q.aiDoubtLimit)
+      : q.aiDoubtsDailyLimit !== undefined && q.aiDoubtsDailyLimit !== null
+      ? Number(q.aiDoubtsDailyLimit)
+      : isPremium
+      ? 200
+      : 5;
+  const aiDoubtPeriod = normalizeQuotaPeriod(q.aiDoubtPeriod, "daily");
+
+  const aiFlashcardsLimit =
+    q.aiFlashcardsLimit !== undefined && q.aiFlashcardsLimit !== null
+      ? Number(q.aiFlashcardsLimit)
+      : pkg?.ai_flashcards_limit !== undefined && pkg?.ai_flashcards_limit !== null
+      ? Number(pkg.ai_flashcards_limit)
+      : isPremium
+      ? 500
+      : 25;
+  const aiFlashcardsPeriod = normalizeQuotaPeriod(q.aiFlashcardsPeriod, "monthly");
+
+  return {
+    ...q,
+    aiTutorLimit,
+    aiTutorPeriod,
+    aiDoubtLimit,
+    aiDoubtPeriod,
+    aiDoubtsDailyLimit: aiDoubtLimit,
+    aiFlashcardsLimit,
+    aiFlashcardsPeriod,
+  };
+}
+
+export function getPeriodStartDate(period = "daily") {
+  const now = new Date();
+  const p = normalizeQuotaPeriod(period, "daily");
+  if (p === "yearly") {
+    return new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
+  }
+  if (p === "monthly") {
+    return new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+  }
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+}
+
+export function getPeriodKeySuffix(period = "daily") {
+  const now = new Date();
+  const p = normalizeQuotaPeriod(period, "daily");
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  if (p === "yearly") return `${yyyy}`;
+  if (p === "monthly") return `${yyyy}-${mm}`;
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export async function getPeriodUsage(studentId, metricKey, period = "daily") {
+  const suffix = getPeriodKeySuffix(period);
+  const key = `student_quota:${studentId}:${metricKey}:${period}:${suffix}`;
+  try {
+    if (redisClient && redisClient.isOpen) {
+      const val = await redisClient.get(key);
+      return Number(val || 0);
+    }
+  } catch (_) {}
+  return Number(memoryLedger.get(key) || 0);
+}
+
+export async function incrementPeriodUsage(studentId, metricKey, period = "daily", amount = 1) {
+  const suffix = getPeriodKeySuffix(period);
+  const key = `student_quota:${studentId}:${metricKey}:${period}:${suffix}`;
+  const ttlSeconds = period === "yearly" ? 366 * 86400 : period === "monthly" ? 32 * 86400 : 86400;
+  try {
+    if (redisClient && redisClient.isOpen) {
+      const newVal = await redisClient.incrBy(key, Math.round(amount));
+      await redisClient.expire(key, ttlSeconds);
+      return Number(newVal);
+    }
+  } catch (_) {}
+  const nextVal = Number(memoryLedger.get(key) || 0) + amount;
+  memoryLedger.set(key, nextVal);
+  return nextVal;
+}
+
+/**
+ * Resolves the student's active subscription package & normalized AI quotas
+ * (AI Tutor, Doubt Solver, Revision Cards) with their configured period.
+ */
+export async function getStudentActiveQuotaConfig(studentId) {
+  let isPremium = false;
+  let activePkg = null;
+
+  try {
+    if (studentId) {
+      const ent = await getOrCreateStudentEntitlement(studentId);
+      isPremium = String(ent?.tier || "").toLowerCase() === "premium";
+      if (ent?.activePackage && typeof ent.activePackage === "object") {
+        activePkg = ent.activePackage;
+      } else if (ent?.activePackage) {
+        activePkg = await StudentPackage.findById(ent.activePackage).catch(() => null);
+      }
+    }
+  } catch (_) {}
+
+  if (!activePkg) {
+    try {
+      const allPkgs = await StudentPackage.find();
+      const list = Array.isArray(allPkgs) ? allPkgs : [];
+      if (isPremium) {
+        activePkg =
+          list.find(
+            (p) =>
+              (String(p.tier || "").toLowerCase() === "premium" ||
+                String(p.slug || "").toLowerCase().includes("premium")) &&
+              p.isActive !== false
+          ) ||
+          list.find(
+            (p) =>
+              String(p.tier || "").toLowerCase() === "premium" ||
+              String(p.slug || "").toLowerCase().includes("premium")
+          );
+      } else {
+        activePkg = list.find(
+          (p) =>
+            String(p.tier || "").toLowerCase() === "free" ||
+            String(p.slug || "").toLowerCase() === "classtech-free"
+        );
+      }
+    } catch (_) {}
+  }
+
+  const q = normalizePackageQuotas(
+    activePkg || { tier: isPremium ? "premium" : "free" }
+  );
+
+  return {
+    isPremium,
+    planTier: isPremium ? "premium" : "free",
+    billingCycle: activePkg?.billingCycle || activePkg?.billing_cycle || (isPremium ? "monthly" : "free"),
+    packageId: activePkg ? String(activePkg._id || activePkg.id || "") : null,
+    packageTitle: activePkg?.title || activePkg?.name || (isPremium ? "ClassTech Premium" : "ClassTech Free"),
+    aiTutor: { limit: q.aiTutorLimit, period: q.aiTutorPeriod },
+    aiDoubt: { limit: q.aiDoubtLimit, period: q.aiDoubtPeriod },
+    aiFlashcards: { limit: q.aiFlashcardsLimit, period: q.aiFlashcardsPeriod },
+    quotas: q,
+  };
 }
 
 /**

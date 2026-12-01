@@ -1,6 +1,7 @@
 import { supabase } from "../utils/supabase.js";
 import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
 import { autoIngestFromFlashcard } from "./mistakeBookService.js";
+import { getStudentActiveQuotaConfig, getPeriodUsage, incrementPeriodUsage } from "./studentEntitlementService.js";
 import fs from "fs";
 import path from "path";
 
@@ -147,80 +148,51 @@ export async function findStudentRow(identifier) {
  * Fetch Flashcards Quota for a student
  */
 export async function getStudentFlashcardQuota(userId) {
-  let limit = 25;
+  const quotaConfig = await getStudentActiveQuotaConfig(userId);
+  const configLimit = Number(quotaConfig.aiFlashcards.limit);
+  const period = quotaConfig.aiFlashcards.period || "monthly";
+  const isUnlimited = configLimit < 0;
+  let limit = isUnlimited ? 99999 : configLimit;
   let created = 0;
-  let planTier = "free";
+  let planTier = quotaConfig.planTier || "free";
 
   if (!userId || userId === "guest_student") {
     const store = getFallbackStore();
-    const guestQuota = (store.quotas && store.quotas["guest_student"]) || { limit: 25, created: 0, planTier: "free" };
+    const guestQuota = (store.quotas && store.quotas["guest_student"]) || { limit, created: 0, planTier: "free" };
     return {
-      limit: guestQuota.limit,
+      limit,
       created: guestQuota.created,
-      remaining: Math.max(0, guestQuota.limit - guestQuota.created),
+      remaining: isUnlimited ? 99999 : Math.max(0, limit - guestQuota.created),
       planTier: guestQuota.planTier,
+      period,
+      isUnlimited,
     };
   }
 
-  // 1. Try Supabase students table
+  // Check period-scoped usage first
+  const periodUsed = await getPeriodUsage(String(userId), "ai_flashcards_created", period);
+  created = periodUsed;
+
+  // Also check Supabase student row for plan_tier & legacy created count
   try {
     const studentRow = await findStudentRow(userId);
     if (studentRow) {
-      planTier = studentRow.plan_tier || "free";
-      const defaultLimit = planTier.toLowerCase().includes("premium") ? 500 : 25;
-      limit = Number(studentRow.flashcards_limit != null ? studentRow.flashcards_limit : defaultLimit);
-      created = Number(studentRow.flashcards_created != null ? studentRow.flashcards_created : 0);
-      return {
-        limit,
-        created,
-        remaining: Math.max(0, limit - created),
-        planTier,
-      };
+      if (studentRow.plan_tier) planTier = studentRow.plan_tier;
+      if (periodUsed === 0 && studentRow.flashcards_created != null && period === "monthly") {
+        created = Number(studentRow.flashcards_created || 0);
+      }
     }
   } catch (err) {
     console.warn("[Flashcards] getStudentFlashcardQuota Supabase query error:", err.message);
   }
 
-  // 2. Try fallback store
-  try {
-    const store = getFallbackStore();
-    if (store.quotas && store.quotas[String(userId)]) {
-      const q = store.quotas[String(userId)];
-      return {
-        limit: q.limit || 25,
-        created: q.created || 0,
-        remaining: Math.max(0, (q.limit || 25) - (q.created || 0)),
-        planTier: q.planTier || "free",
-      };
-    }
-  } catch (_) {}
-
-  // 3. Try Mongoose Student model
-  try {
-    const mongoose = (await import("mongoose")).default;
-    const Student = (await import("../models/Student.js")).default;
-    let stu = null;
-    if (mongoose.Types.ObjectId.isValid(userId)) {
-      stu = await Student.findById(userId).lean().catch(() => null);
-    }
-    if (!stu) {
-      stu = await Student.findOne({
-        $or: [{ _id: userId }, { phone: userId }, { email: userId }],
-      }).lean().catch(() => null);
-    }
-    if (stu) {
-      planTier = stu.plan_tier || stu.planTier || "free";
-      const defaultLimit = planTier.toLowerCase().includes("premium") ? 500 : 25;
-      limit = Number(stu.flashcards_limit ?? stu.flashcardsLimit ?? defaultLimit);
-      created = Number(stu.flashcards_created ?? stu.flashcardsCreated ?? 0);
-    }
-  } catch (_) {}
-
   return {
     limit,
     created,
-    remaining: Math.max(0, limit - created),
+    remaining: isUnlimited ? 99999 : Math.max(0, limit - created),
     planTier,
+    period,
+    isUnlimited,
   };
 }
 
@@ -231,6 +203,13 @@ export async function incrementStudentFlashcardUsage(userId, count) {
   if (!count || count <= 0 || !userId) return;
 
   const numCount = Number(count) || 1;
+
+  // 0. Record period-scoped usage (daily / monthly / yearly)
+  try {
+    const quotaConfig = await getStudentActiveQuotaConfig(userId);
+    const period = quotaConfig.aiFlashcards.period || "monthly";
+    await incrementPeriodUsage(String(userId), "ai_flashcards_created", period, numCount);
+  } catch (_) {}
 
   // 1. Supabase direct student row update
   try {

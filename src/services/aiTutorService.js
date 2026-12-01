@@ -1,5 +1,11 @@
 import { supabase } from "../utils/supabase.js";
-import { getOrCreateStudentEntitlement } from "./studentEntitlementService.js";
+import {
+  getOrCreateStudentEntitlement,
+  getStudentActiveQuotaConfig,
+  getPeriodUsage,
+  incrementPeriodUsage,
+  getPeriodKeySuffix,
+} from "./studentEntitlementService.js";
 import { callGeminiRaw, streamGeminiVoice } from "./aiService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
 import sarvamService from "./sarvamService.js";
@@ -145,20 +151,24 @@ async function callGemini(prompt, systemInstruction = "", harvestMeta = null) {
 
 // 1. Get Tutor Configuration & Profiles
 export async function getTutorConfig(userId, studentId) {
-  let isPremium = false;
-  if (studentId || userId) {
-    try {
-      const ent = await getOrCreateStudentEntitlement(studentId || userId);
-      isPremium = ent && ent.tier === "premium";
-    } catch (_) {}
-  }
+  const effectiveId = String(studentId || userId || "guest");
+  const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId);
+  const isPremium = quotaConfig.isPremium;
+  const tutorLimitMinutes = Number(quotaConfig.aiTutor.limit);
+  const tutorPeriod = quotaConfig.aiTutor.period || "daily";
+  const isUnlimited = tutorLimitMinutes < 0;
 
-  const usageKey = `${userId || "guest"}_${new Date().toISOString().slice(0, 10)}`;
-  const usage = localUsage.get(usageKey) || { seconds: 0, sessionCount: 0 };
+  const periodSuffix = getPeriodKeySuffix(tutorPeriod);
+  const usageKey = `${userId || "guest"}_${tutorPeriod}_${periodSuffix}`;
+  const localRec = localUsage.get(usageKey) || { seconds: 0, sessionCount: 0 };
+  const storedSeconds = await getPeriodUsage(effectiveId, "ai_tutor_seconds", tutorPeriod);
+  const usedSeconds = Math.max(localRec.seconds, storedSeconds);
 
-  const dailyMinutesLimit = isPremium ? 45 : 5;
-  const dailySessionsLimit = isPremium ? 10 : 2;
-  const remainingSeconds = Math.max(0, dailyMinutesLimit * 60 - usage.seconds);
+  const effectiveLimitMinutes = isUnlimited ? 99999 : tutorLimitMinutes;
+  const remainingSeconds = isUnlimited
+    ? 99999 * 60
+    : Math.max(0, effectiveLimitMinutes * 60 - usedSeconds);
+  const dailySessionsLimit = isPremium ? 20 : 5;
 
   const availableTutors = TUTOR_PROFILES.map((t) => ({
     ...t,
@@ -169,12 +179,15 @@ export async function getTutorConfig(userId, studentId) {
 
   return {
     isPremium,
-    dailyMinutesLimit,
+    isUnlimited,
+    quotaLimit: tutorLimitMinutes,
+    quotaPeriod: tutorPeriod,
+    dailyMinutesLimit: effectiveLimitMinutes,
     dailySessionsLimit,
-    secondsUsedToday: usage.seconds,
+    secondsUsedToday: usedSeconds,
     remainingSecondsToday: remainingSeconds,
-    remainingMinutesToday: Math.round(remainingSeconds / 60),
-    sessionsUsedToday: usage.sessionCount,
+    remainingMinutesToday: isUnlimited ? 9999 : Math.round(remainingSeconds / 60),
+    sessionsUsedToday: localRec.sessionCount,
     tutors: availableTutors,
     sarvamEnabled: sarvam.isEnabled,
     teachingModes: [
@@ -188,11 +201,12 @@ export async function getTutorConfig(userId, studentId) {
 
 // 2. Start a Voice Tutor Session
 export async function startTutorSession({ userId, studentId, tutorId = "aarav", subject = "Physics", chapter = "", teachingMode = "ask_anything", language = "Hinglish" }) {
-  let isPremium = false;
-  try {
-    const ent = await getOrCreateStudentEntitlement(studentId || userId);
-    isPremium = ent && ent.tier === "premium";
-  } catch (_) {}
+  const effectiveId = String(studentId || userId || "guest");
+  const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId);
+  const isPremium = quotaConfig.isPremium;
+  const tutorLimitMinutes = Number(quotaConfig.aiTutor.limit);
+  const tutorPeriod = quotaConfig.aiTutor.period || "daily";
+  const isUnlimited = tutorLimitMinutes < 0;
 
   const tutor = TUTOR_PROFILES.find((t) => t.id === tutorId) || TUTOR_PROFILES[0];
   if (tutor.subscriptionTier === "premium" && !isPremium) {
@@ -201,15 +215,19 @@ export async function startTutorSession({ userId, studentId, tutorId = "aarav", 
     throw err;
   }
 
-  const usageKey = `${userId || "guest"}_${new Date().toISOString().slice(0, 10)}`;
+  const periodSuffix = getPeriodKeySuffix(tutorPeriod);
+  const usageKey = `${userId || "guest"}_${tutorPeriod}_${periodSuffix}`;
   const currentUsage = localUsage.get(usageKey) || { seconds: 0, sessionCount: 0 };
-  const dailyLimitSeconds = (isPremium ? 45 : 5) * 60;
+  const storedSeconds = await getPeriodUsage(effectiveId, "ai_tutor_seconds", tutorPeriod);
+  const usedSeconds = Math.max(currentUsage.seconds, storedSeconds);
+  const dailyLimitSeconds = isUnlimited ? 99999 * 60 : tutorLimitMinutes * 60;
 
-  if (currentUsage.seconds >= dailyLimitSeconds) {
+  if (!isUnlimited && usedSeconds >= dailyLimitSeconds) {
+    const periodWord = tutorPeriod === "yearly" ? "yearly" : tutorPeriod === "monthly" ? "monthly" : "daily";
     const err = new Error(
       isPremium
-        ? "You have reached your daily 45-minute AI Voice Tutor limit. Your quota will reset tomorrow."
-        : "You have used your 5-minute daily free AI Voice Tutor allowance. Upgrade to ClassTech Premium for 45 minutes daily."
+        ? `You have reached your ${periodWord} ${tutorLimitMinutes}-minute AI Voice Tutor limit.`
+        : `You have used your ${tutorLimitMinutes}-minute ${periodWord} free AI Voice Tutor allowance. Upgrade to ClassTech Premium for more time.`
     );
     err.status = 403;
     err.quotaExhausted = true;
@@ -595,10 +613,19 @@ export async function endTutorSession({ sessionId, durationSeconds = 60 }) {
   session.durationSeconds = durationSeconds;
 
   const usageKey = `${session.userId || "guest"}_${new Date().toISOString().slice(0, 10)}`;
-  const current = localUsage.get(usageKey) || { seconds: 0, sessionCount: 0 };
+  const quotaConfig = await getStudentActiveQuotaConfig(session.studentId || session.userId);
+  const tutorPeriod = quotaConfig.aiTutor.period || "daily";
+  const periodUsageKey = `${session.userId || "guest"}_${tutorPeriod}_${getPeriodKeySuffix(tutorPeriod)}`;
+  const current = localUsage.get(periodUsageKey) || { seconds: 0, sessionCount: 0 };
   current.seconds += durationSeconds;
   current.sessionCount += 1;
-  localUsage.set(usageKey, current);
+  localUsage.set(periodUsageKey, current);
+  await incrementPeriodUsage(
+    String(session.studentId || session.userId || "guest"),
+    "ai_tutor_seconds",
+    tutorPeriod,
+    durationSeconds
+  );
 
   const conversationText = session.messages
     .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)

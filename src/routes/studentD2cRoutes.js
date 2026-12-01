@@ -83,6 +83,7 @@ router.post("/archive-transition", transitionArchivedStudent);
 // 12. Super Admin Package & Feature Manager
 router.get("/admin/packages", protect, superAdminOnly, getAdminStudentPackages);
 router.post("/admin/packages", protect, superAdminOnly, createOrUpdateStudentPackage);
+router.post("/admin/packages/:id", protect, superAdminOnly, createOrUpdateStudentPackage);
 router.put("/admin/packages/:id", protect, superAdminOnly, createOrUpdateStudentPackage);
 router.get("/admin/premium-package", protect, superAdminOnly, getPremiumPackageDetails);
 router.put("/admin/premium-package", protect, superAdminOnly, updateAdminPremiumPackageDetails);

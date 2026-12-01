@@ -53,9 +53,27 @@ const studentPackageSchema = new mongoose.Schema(
       default: "monthly",
     },
     quotas: {
+      aiTutorLimit: {
+        type: Number,
+        default: 5, // minutes (-1 = unlimited)
+      },
+      aiTutorPeriod: {
+        type: String,
+        enum: ["daily", "monthly", "yearly"],
+        default: "daily",
+      },
+      aiDoubtLimit: {
+        type: Number,
+        default: 5, // doubts (-1 = unlimited)
+      },
+      aiDoubtPeriod: {
+        type: String,
+        enum: ["daily", "monthly", "yearly"],
+        default: "daily",
+      },
       aiDoubtsDailyLimit: {
         type: Number,
-        default: 5, // 5 for free, 100 for pro
+        default: 5, // legacy alias kept synced with aiDoubtLimit
       },
       mistakeBookMaxEntries: {
         type: Number,
@@ -81,7 +99,12 @@ const studentPackageSchema = new mongoose.Schema(
       },
       aiFlashcardsLimit: {
         type: Number,
-        default: 25, // Editable by admin per tier
+        default: 25, // Editable by admin per tier (-1 = unlimited)
+      },
+      aiFlashcardsPeriod: {
+        type: String,
+        enum: ["daily", "monthly", "yearly"],
+        default: "monthly",
       },
       careerAssessmentAttemptsLimit: {
         type: Number,
