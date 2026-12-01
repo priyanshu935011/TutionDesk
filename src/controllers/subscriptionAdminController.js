@@ -352,11 +352,13 @@ export const cancelAdminStudentSubscription = async (req, res) => {
     let targetStudentId = null;
     let cancelledType = type || "classtech_pass";
 
+    const isPassCancel = type === "classtech_pass";
+    const isPremiumCancel = type === "classtech_premium" || (!type && subscriptionId.startsWith("stu_prem_"));
+
     // -------------------------------------------------------------
-    // CASE A: CLASSTECH PASS CANCELLATION
+    // CASE A: CLASSTECH PASS CANCELLATION (Never touches ClassTech Premium)
     // -------------------------------------------------------------
-    if (type === "classtech_pass" || !subscriptionId.startsWith("stu_prem_")) {
-      // 1. Try finding StudentPass
+    if (isPassCancel || (!isPremiumCancel && !subscriptionId.startsWith("stu_prem_"))) {
       let pass = null;
       try {
         pass = await StudentPass.findById(subscriptionId);
@@ -385,16 +387,20 @@ export const cancelAdminStudentSubscription = async (req, res) => {
 
         cancelledType = "classtech_pass";
         await invalidateStudentPassCaches(targetStudentId);
+      } else if (isPassCancel) {
+        return res.status(404).json({
+          success: false,
+          message: "ClassTech Pass record not found",
+        });
       }
     }
 
     // -------------------------------------------------------------
-    // CASE B: CLASSTECH PREMIUM CANCELLATION
+    // CASE B: CLASSTECH PREMIUM CANCELLATION (Never touches ClassTech Pass)
     // -------------------------------------------------------------
-    if (type === "classtech_premium" || subscriptionId.startsWith("stu_prem_") || !targetStudentId) {
-      let entId = subscriptionId.replace("stu_prem_", "");
+    if (isPremiumCancel || (!isPassCancel && !targetStudentId)) {
+      const entId = subscriptionId.replace("stu_prem_", "");
 
-      // 1. Try finding StudentEntitlement
       let ent = null;
       try {
         ent = await StudentEntitlement.findById(entId);
@@ -434,64 +440,57 @@ export const cancelAdminStudentSubscription = async (req, res) => {
         cancelledType = "classtech_premium";
       } else {
         targetStudentId = entId;
+        cancelledType = "classtech_premium";
       }
-    }
 
-    // -------------------------------------------------------------
-    // DOWNGRADE STUDENT MODEL IF NO OTHER ACTIVE PASS/PREMIUM
-    // -------------------------------------------------------------
-    if (targetStudentId) {
-      // Check if student still holds an active pass
-      const otherActivePass = await StudentPass.findOne({
-        studentId: String(targetStudentId),
-        status: "active",
-        validUntil: { $gt: new Date() },
-      });
+      // Downgrade Student.plan_tier ONLY when cancelling ClassTech Premium
+      if (targetStudentId) {
+        const otherActiveEnt = await StudentEntitlement.findOne({
+          studentId: String(targetStudentId),
+          $or: [{ tier: "premium" }, { current_tier: "premium" }],
+          $and: [
+            {
+              $or: [
+                { packageExpiresAt: { $gt: new Date() } },
+                { tier_expires_at: { $gt: new Date() } },
+              ],
+            },
+          ],
+        });
 
-      // Check if student still holds an active entitlement
-      const otherActiveEnt = await StudentEntitlement.findOne({
-        studentId: String(targetStudentId),
-        $or: [{ tier: "premium" }, { current_tier: "premium" }],
-        packageExpiresAt: { $gt: new Date() },
-      });
+        if (!otherActiveEnt) {
+          try {
+            const stu = await Student.findOne({
+              $or: [{ _id: targetStudentId }, { id: targetStudentId }, { user: targetStudentId }],
+            });
 
-      if (!otherActivePass && !otherActiveEnt) {
-        // Safe to revert student to free tier
-        try {
-          let stu = await Student.findOne({
-            $or: [{ _id: targetStudentId }, { id: targetStudentId }, { user: targetStudentId }],
-          });
+            if (stu) {
+              stu.plan_tier = "free";
+              stu.planTier = "free";
+              stu.flashcards_limit = 25;
+              stu.flashcardsLimit = 25;
+              await stu.save();
+            }
 
-          if (stu) {
-            stu.plan_tier = "free";
-            stu.planTier = "free";
-            stu.flashcards_limit = 25;
-            stu.flashcardsLimit = 25;
-            await stu.save();
+            if (supabase) {
+              await supabase
+                .from("students")
+                .update({
+                  plan_tier: "free",
+                  flashcards_limit: 25,
+                  updated_at: new Date().toISOString(),
+                })
+                .or(`id.eq.${targetStudentId},user_id.eq.${targetStudentId}`);
+            }
+          } catch (downgradeErr) {
+            console.warn("[cancelAdminStudentSubscription] Student downgrade warning:", downgradeErr.message);
           }
-
-          if (supabase) {
-            await supabase
-              .from("students")
-              .update({
-                plan_tier: "free",
-                flashcards_limit: 25,
-                updated_at: new Date().toISOString(),
-              })
-              .or(`id.eq.${targetStudentId},user_id.eq.${targetStudentId}`);
-          }
-        } catch (downgradeErr) {
-          console.warn("[cancelAdminStudentSubscription] Student downgrade warning:", downgradeErr.message);
         }
-      }
 
-      // Clear cached data
-      try {
-        await deleteCache(`student:test_series:${targetStudentId}`);
-        await deleteCache(`student:notes:${targetStudentId}`);
-        await deleteCache(`student:purchased_product_ids:${targetStudentId}`);
-        await deleteCache(`student:entitlement:${targetStudentId}`);
-      } catch (_) {}
+        try {
+          await deleteCache(`student:entitlement:${targetStudentId}`);
+        } catch (_) {}
+      }
     }
 
     // Audit log
@@ -579,31 +578,33 @@ export const grantAdminStudentSubscription = async (req, res) => {
       grantedSub = ent;
     }
 
-    // Upgrade student model
-    try {
-      let stu = await Student.findOne({
-        $or: [{ _id: sId }, { id: sId }, { user: sId }],
-      });
-      if (stu) {
-        stu.plan_tier = "premium";
-        stu.planTier = "premium";
-        stu.flashcards_limit = Math.max(Number(stu.flashcards_limit || 25), 500);
-        stu.flashcardsLimit = stu.flashcards_limit;
-        await stu.save();
-      }
+    // Upgrade Student.plan_tier ONLY when granting ClassTech Premium (NOT ClassTech Pass)
+    if (type !== "classtech_pass") {
+      try {
+        const stu = await Student.findOne({
+          $or: [{ _id: sId }, { id: sId }, { user: sId }],
+        });
+        if (stu) {
+          stu.plan_tier = "premium";
+          stu.planTier = "premium";
+          stu.flashcards_limit = Math.max(Number(stu.flashcards_limit || 25), 500);
+          stu.flashcardsLimit = stu.flashcards_limit;
+          await stu.save();
+        }
 
-      if (supabase) {
-        await supabase
-          .from("students")
-          .update({
-            plan_tier: "premium",
-            flashcards_limit: 500,
-            updated_at: new Date().toISOString(),
-          })
-          .or(`id.eq.${sId},user_id.eq.${sId}`);
+        if (supabase) {
+          await supabase
+            .from("students")
+            .update({
+              plan_tier: "premium",
+              flashcards_limit: 500,
+              updated_at: new Date().toISOString(),
+            })
+            .or(`id.eq.${sId},user_id.eq.${sId}`);
+        }
+      } catch (stuErr) {
+        console.warn("[grantAdminStudentSubscription] Student update warning:", stuErr.message);
       }
-    } catch (stuErr) {
-      console.warn("[grantAdminStudentSubscription] Student update warning:", stuErr.message);
     }
 
     // Invalidate caches
@@ -616,7 +617,7 @@ export const grantAdminStudentSubscription = async (req, res) => {
 
     return res.json({
       success: true,
-      message: `🎉 Successfully granted ${type === "classtech_pass" ? "ClassTech All-Access Pass" : "ClassTech Premium"} (${grantReason}).`,
+      message: `Granted ${type === "classtech_pass" ? "ClassTech All-Access Pass" : "ClassTech Premium"} (${grantReason}).`,
       subscription: grantedSub,
     });
   } catch (error) {

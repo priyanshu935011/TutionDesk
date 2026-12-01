@@ -2058,20 +2058,8 @@ export const verifyPassPayment = async (req, res) => {
         claimedProducts: [],
       });
 
-      // Upgrade student to premium tier & add flashcards quota
-      try {
-        const { addStudentPremiumFlashcards } = await import("../services/studentEntitlementService.js");
-        await addStudentPremiumFlashcards(sId);
-      } catch (tierErr) {
-        console.warn("[storeController] addStudentPremiumFlashcards warning:", tierErr.message);
-      }
-
-      // Clear student caches
-      try {
-        await deleteCache(`student:test_series:${sId}`);
-        await deleteCache(`student:notes:${sId}`);
-        await deleteCache(`student:purchased_product_ids:${sId}`);
-      } catch (_) {}
+      // Invalidate pass & store ownership caches (Pass is independent of ClassTech Premium AI tier)
+      await invalidateStudentPassCaches(sId);
 
       return res.json({
         success: true,
