@@ -8,6 +8,7 @@ import {
   getDueRetestQuiz,
 } from "../services/mistakeBookService.js";
 import { supabase } from "../utils/supabase.js";
+import Student from "../models/Student.js";
 
 function getUserIdFromReq(req) {
   return (
@@ -25,6 +26,46 @@ function getUserIdFromReq(req) {
   ).toString();
 }
 
+async function getCandidateUserIds(req) {
+  const ids = new Set();
+  const addId = (v) => {
+    if (v && String(v).trim() && String(v).trim() !== "guest_student") {
+      ids.add(String(v).trim());
+    }
+  };
+  addId(req.student?._id);
+  addId(req.student?.id);
+  addId(req.studentId);
+  addId(req.user?.studentId);
+  addId(req.user?._id);
+  addId(req.user?.id);
+  addId(req.headers["x-student-id"]);
+  addId(req.headers["x-user-id"]);
+  addId(req.query?.studentId);
+  addId(req.body?.studentId);
+
+  // Also resolve linked Student._id if user logged in via phone/email
+  try {
+    const email = (req.user?.email || "").toString().trim().toLowerCase();
+    const rawPhone = (req.user?.phone || "").toString().replace(/\D/g, "");
+    const last10 = rawPhone.length >= 10 ? rawPhone.slice(-10) : "";
+    const orConds = [];
+    if (email) orConds.push({ email });
+    if (last10) {
+      orConds.push({ phone: last10 }, { phone: `+91${last10}` }, { parentPhone: last10 });
+    }
+    if (orConds.length > 0) {
+      const matchedStudents = await Student.find({ $or: orConds }).select("_id").limit(5);
+      for (const s of matchedStudents) {
+        addId(s._id || s.id);
+      }
+    }
+  } catch (_) {}
+
+  if (ids.size === 0) ids.add(getUserIdFromReq(req));
+  return Array.from(ids);
+}
+
 function getInstituteIdFromReq(req) {
   return req.user?.institute || req.user?.instituteId || null;
 }
@@ -35,11 +76,13 @@ function getInstituteIdFromReq(req) {
 export const getDashboard = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
+    const userIds = await getCandidateUserIds(req);
     const instituteId = getInstituteIdFromReq(req);
     const { subject, reasonTag, status, isDueOnly, isStarredOnly, search, page, limit } = req.query;
 
     const data = await getMistakeDashboardOverview({
       userId,
+      userIds,
       instituteId,
       subject,
       reasonTag,

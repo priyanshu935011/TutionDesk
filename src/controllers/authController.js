@@ -8,7 +8,7 @@ import Student from "../models/Student.js";
 import ContactMessage from "../models/ContactMessage.js";
 import redisClient from "../config/redis.js";
 import { sendResetEmail, sendDemoRequestEmail, sendOTPEmail } from "../utils/mailer.js";
-import { sendSMSOTP } from "../utils/smsHelper.js";
+import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { signSessionToken } from "../utils/jwtHelper.js";
 import ConsentRecord from "../models/ConsentRecord.js";
 import { DPDP_NOTICE_VERSION } from "../utils/dpdpConfig.js";
@@ -972,6 +972,9 @@ export const sendLoginOtp = async (req, res) => {
     const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
     if (!isEmail && last10.length < 10) {
       return res.status(400).json({ success: false, message: "Please enter a valid 10-digit mobile number." });
+    }
+    if (!isEmail && isDummyPhoneNumber(last10)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid personal mobile number." });
     }
 
     // 2. Cooldown per identifier: 60 seconds interval

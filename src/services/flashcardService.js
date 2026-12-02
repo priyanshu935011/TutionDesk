@@ -278,8 +278,8 @@ export async function generateFlashcardsFromAi({
   pdfBase64,
   imageBase64,
   fileMimeType = "application/pdf",
-  deckTitle = "AI Flashcard Deck",
-  subject = "General",
+  deckTitle = "",
+  subject = "",
   chapter = "",
   topic = "",
   sourceType = "ai_generated",
@@ -308,9 +308,13 @@ export async function generateFlashcardsFromAi({
   let systemInstruction = `You are a world-class cognitive learning specialist and master teacher creating active-recall flashcards for student revision using spaced repetition.
 Your goal is to extract high-yield, conceptually sound flashcards that maximize retention, active recall, and deep conceptual understanding.`;
 
+  const hasCustomTitle = Boolean(deckTitle && String(deckTitle).trim());
+  const hasCustomSubject = Boolean(subject && String(subject).trim());
+  const hasCustomChapter = Boolean(chapter && String(chapter).trim());
+
   let userPrompt = `Generate exactly ${count} active recall flashcards from the provided study material.
-Subject: ${subject}
-${chapter ? `Chapter: ${chapter}` : ""}
+${hasCustomSubject ? `Subject: ${subject}` : "Subject: Automatically detect the most accurate academic subject (e.g. Physics, Chemistry, Biology, Mathematics, Computer Science, History, Economics, English, General Science) from the content."}
+${hasCustomChapter ? `Chapter: ${chapter}` : "Chapter: Automatically detect a concise chapter or unit name from the content."}
 ${topic ? `Topic: ${topic}` : ""}
 Difficulty preference: ${difficulty}
 Target card types: ${Array.isArray(cardTypes) ? cardTypes.join(", ") : cardTypes}
@@ -327,12 +331,13 @@ RULES FOR FLASHCARDS:
 5. Provide a relevant subtopic tag for each card.
 6. Provide a card_type for each card: "conceptual", "definition", "factual", "formula", "true_false", "fill_blank", or "qa".
 7. Provide difficulty: "easy", "medium", or "hard".
+8. ${hasCustomTitle ? `Use "${deckTitle}" as the deckTitle.` : "Generate a crisp, engaging 2-5 word deckTitle that clearly summarizes the material (e.g. 'Photosynthesis & Light Reactions' or 'Laws of Motion Mastery')."}
 
 Respond strictly with valid JSON in this exact structure:
 {
-  "deckTitle": "${deckTitle}",
-  "subject": "${subject}",
-  "chapter": "${chapter}",
+  "deckTitle": "${hasCustomTitle ? deckTitle : "Auto-detected concise 2-5 word deck title"}",
+  "subject": "${hasCustomSubject ? subject : "Auto-detected academic subject"}",
+  "chapter": "${hasCustomChapter ? chapter : "Auto-detected chapter or unit name"}",
   "cards": [
     {
       "question": "Clear question testing recall",
@@ -340,7 +345,7 @@ Respond strictly with valid JSON in this exact structure:
       "explanation": "Detailed conceptual explanation or step-by-step breakdown",
       "card_type": "conceptual",
       "difficulty": "medium",
-      "topic": "${topic || subject}",
+      "topic": "${topic || (hasCustomSubject ? subject : "Auto-detected topic")}",
       "source_page": 1,
       "source_excerpt": "Key context citation"
     }
@@ -366,9 +371,11 @@ Respond strictly with valid JSON in this exact structure:
     throw new Error("AI could not generate flashcards from the provided material. Please try with clearer text or a different file.");
   }
 
-  const cleanDeckTitle = parsed.deckTitle || deckTitle || `${subject} Revision`;
-  const cleanSubject = parsed.subject || subject || "General";
-  const cleanChapter = parsed.chapter || chapter || "";
+  const cleanSubject = (parsed.subject && String(parsed.subject).trim()) || (hasCustomSubject ? String(subject).trim() : "General");
+  const cleanChapter = (parsed.chapter && String(parsed.chapter).trim()) || (hasCustomChapter ? String(chapter).trim() : "");
+  const cleanDeckTitle =
+    (parsed.deckTitle && String(parsed.deckTitle).trim()) ||
+    (hasCustomTitle ? String(deckTitle).trim() : (cleanChapter ? `${cleanChapter} Revision` : `${cleanSubject} Revision`));
   const rawCards = parsed.cards;
 
   // Persist to Supabase

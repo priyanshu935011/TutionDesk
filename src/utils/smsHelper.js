@@ -15,6 +15,29 @@ const logSmsOtpSent = (phone, provider = "textbee") => {
 const DEFAULT_BASE_URL = "https://api.textbee.dev/api/v1";
 const DEFAULT_OTP_TEMPLATE = "Your ClassTech verification code is {otp}. Valid for 5 minutes.";
 
+const BLOCKED_DUMMY_PHONES = new Set([
+  "9876543210",
+  "1234567890",
+  "0123456789",
+  "9876543211",
+  "1122334455",
+  "9988776655",
+]);
+
+/**
+ * Returns true if the phone number is a known dummy/placeholder number
+ * (e.g. 9876543210, 1234567890, 9999999999) that must NEVER receive real SMS/OTPs.
+ */
+export const isDummyPhoneNumber = (phone) => {
+  if (!phone) return false;
+  const digits = String(phone).replace(/\D/g, "");
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  if (last10.length !== 10) return false;
+  if (BLOCKED_DUMMY_PHONES.has(last10)) return true;
+  if (/^(\d)\1{9}$/.test(last10)) return true; // 0000000000 .. 9999999999
+  return false;
+};
+
 /**
  * Format any phone number into standard E.164 international format (+[country_code][number])
  * Defaults to India (+91) for 10-digit mobile numbers.
@@ -134,6 +157,17 @@ export const sendCustomSMS = async (phoneNumber, message, options = {}) => {
     throw new Error(`Invalid mobile number format: "${phoneNumber}". Please provide a valid 10-digit phone number.`);
   }
 
+  if (isDummyPhoneNumber(phoneNumber)) {
+    console.warn(`[TextBee] Blocked SMS to dummy/placeholder number ${formattedRecipient}.`);
+    return {
+      success: false,
+      skipped: true,
+      provider: "blocked_dummy",
+      recipient: formattedRecipient,
+      message: "SMS blocked for dummy/placeholder phone number.",
+    };
+  }
+
   const payload = {
     recipients: [formattedRecipient],
     message: String(message || "").trim(),
@@ -187,6 +221,17 @@ export const sendSMSOTP = async (phoneNumber, otp, optionsOrTemplate = {}) => {
 
   if (!mobileNumber || mobileNumber.length < 10) {
     throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+
+  if (isDummyPhoneNumber(mobileNumber)) {
+    console.warn(`[sendSMSOTP] Blocked OTP SMS to dummy/placeholder number ${mobileNumber}.`);
+    return {
+      success: false,
+      skipped: true,
+      provider: "blocked_dummy",
+      recipient: formatToE164(mobileNumber),
+      message: "OTP SMS blocked for dummy/placeholder phone number.",
+    };
   }
 
   const config = await getTextBeeConfig();

@@ -1852,6 +1852,9 @@ export const submitStudentTest = async (req, res) => {
         options: q.options,
         correctAnswers: q.correctAnswers,
         explanation: q.explanation,
+        subject: q.subject || test.subject || "General",
+        chapter: q.chapter || test.chapter || "",
+        topic: q.topic || test.topic || "",
         marks: q.marks,
         negativeMarks: q.negativeMarks,
       };
@@ -1935,16 +1938,25 @@ export const submitStudentTest = async (req, res) => {
       console.warn("submitStudentTest notification error:", nErr.message);
     }
 
-    // Auto-ingest wrong and skipped questions into AI Mistake Notebook asynchronously
+    // Auto-ingest wrong answers from every test & retest into AI Mistake Notebook immediately
     try {
-      autoIngestFromTestAttempt({
-        userId: studentId,
+      const canonicalMistakeUserId = String(
+        req.student?._id ||
+          req.student?.id ||
+          req.user?._id ||
+          req.user?.id ||
+          studentId
+      );
+      await autoIngestFromTestAttempt({
+        userId: canonicalMistakeUserId,
         instituteId: instId,
         testTitle: test.title,
         attemptId: attempt._id,
         evaluatedAnswers,
-      }).catch((e) => console.warn("[MistakeBook] autoIngest async error:", e.message));
-    } catch (_) {}
+      });
+    } catch (e) {
+      console.warn("[MistakeBook] autoIngest error:", e.message);
+    }
 
     res.json({
       message: "Test submitted successfully",

@@ -49,6 +49,7 @@ function toArray(val) {
  */
 export async function getMistakeDashboardOverview({
   userId,
+  userIds = [],
   instituteId = null,
   subject = "all",
   reasonTag = "all",
@@ -60,6 +61,9 @@ export async function getMistakeDashboardOverview({
   limit = 50,
 }) {
   const uid = String(userId);
+  const candidateIds = Array.from(
+    new Set([uid, ...(Array.isArray(userIds) ? userIds.map((id) => String(id)) : [])].filter(Boolean))
+  );
   let allUserMistakes = [];
 
   // Try Supabase first
@@ -67,13 +71,9 @@ export async function getMistakeDashboardOverview({
     let query = supabase
       .from("student_mistakes")
       .select("*")
-      .eq("user_id", uid)
+      .in("user_id", candidateIds)
       .eq("is_archived", false)
       .order("created_at", { ascending: false });
-
-    if (instituteId) {
-      query = query.eq("institute_id", instituteId);
-    }
 
     const { data, error } = await query;
     if (!error && Array.isArray(data)) {
@@ -85,7 +85,7 @@ export async function getMistakeDashboardOverview({
     // Fallback local store
     const store = getFallbackStore();
     allUserMistakes = Object.values(store.mistakes || {}).filter(
-      (m) => String(m.user_id) === uid && !m.is_archived
+      (m) => candidateIds.includes(String(m.user_id)) && !m.is_archived
     );
   }
 
@@ -238,6 +238,7 @@ export async function ingestMistake({
   mistakeReasonTag = "conceptual",
   studentNotes = "",
   isStarred = false,
+  skipAiDiagnosis = false,
 }) {
   const uid = String(userId);
   if (!questionText || !questionText.trim()) {
@@ -283,7 +284,7 @@ export async function ingestMistake({
   let finalRootCause = aiRootCause;
   let finalMicroConcept = aiMicroConcept;
 
-  if (!finalRootCause && (correctAnswer.length > 0 || explanation)) {
+  if (!skipAiDiagnosis && !finalRootCause && (correctAnswer.length > 0 || explanation)) {
     try {
       const aiDiag = await generateAiRootCauseAnalysis({
         questionText,
@@ -726,7 +727,7 @@ export async function getDueRetestQuiz({
 }
 
 /**
- * 8. Hook: Auto-Ingest from Test Series Submission
+ * 8. Hook: Auto-Ingest Wrong Answers from Test Series Submission (Initial Test & Retests)
  */
 export async function autoIngestFromTestAttempt({
   userId,
@@ -735,15 +736,18 @@ export async function autoIngestFromTestAttempt({
   attemptId = "",
   evaluatedAnswers = [],
 }) {
-  if (!Array.isArray(evaluatedAnswers)) return;
+  if (!Array.isArray(evaluatedAnswers) || evaluatedAnswers.length === 0) return;
 
-  const wrongOrSkipped = evaluatedAnswers.filter(
-    (ans) => !ans.isCorrect || (ans.selectedAnswers || []).length === 0
+  // Strictly ingest wrongly answered questions (attempted & incorrect)
+  const wrongAnswers = evaluatedAnswers.filter(
+    (ans) => !ans.isCorrect && Array.isArray(ans.selectedAnswers) && ans.selectedAnswers.length > 0
   );
 
-  for (const q of wrongOrSkipped) {
-    try {
-      await ingestMistake({
+  if (wrongAnswers.length === 0) return;
+
+  await Promise.all(
+    wrongAnswers.map((q) =>
+      ingestMistake({
         userId,
         instituteId,
         questionId: String(q.questionId || ""),
@@ -760,12 +764,13 @@ export async function autoIngestFromTestAttempt({
         sourceChannel: "test_series",
         sourceReferenceId: String(attemptId || ""),
         sourceTitle: testTitle || "Mock Test",
-        mistakeReasonTag: (q.selectedAnswers || []).length === 0 ? "time_pressure" : "conceptual",
-      });
-    } catch (err) {
-      console.warn("[MistakeBook] Auto-ingest test question error:", err.message);
-    }
-  }
+        mistakeReasonTag: "conceptual",
+        skipAiDiagnosis: true,
+      }).catch((err) => {
+        console.warn("[MistakeBook] Auto-ingest test question error:", err.message);
+      })
+    )
+  );
 }
 
 /**

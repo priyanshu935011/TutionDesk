@@ -25,7 +25,7 @@ import {
   addStudentPremiumFlashcards,
   normalizePackageQuotas,
 } from "../services/studentEntitlementService.js";
-import { sendSMSOTP } from "../utils/smsHelper.js";
+import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { sendOTPEmail } from "../utils/mailer.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "classtech_secret_key_jwt_2026";
@@ -44,6 +44,9 @@ export const sendDirectStudentOtp = async (req, res) => {
     const cleanInput = identifier.trim();
     const isEmail = cleanInput.includes("@");
     const cleanPhone = cleanInput.replace(/\D/g, "");
+    if (!isEmail && isDummyPhoneNumber(cleanPhone)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid personal mobile number." });
+    }
 
     // Generate 6-digit OTP
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
