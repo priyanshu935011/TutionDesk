@@ -853,51 +853,94 @@ async function createTrialEducatorDirect(cleanPhone, name = "Educator") {
   return { user, instPayload };
 }
 
-// Helper to create independent D2C student
+// In-flight lock to prevent duplicate student creation from concurrent OTP verifies
+const _d2cCreateLocks = new Map();
+
+async function findExistingStudentDoc(phone, email) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  const cleanEmail = email ? String(email).toLowerCase().trim() : "";
+  const orClauses = [];
+  if (last10.length >= 7) {
+    orClauses.push(
+      { phone: last10 },
+      { phone: `+91${last10}` },
+      { phone: `91${last10}` },
+      { phone: { $regex: `${last10}$`, $options: "i" } },
+      { parentPhone: last10 },
+      { parentPhone: `+91${last10}` },
+      { parentPhone: { $regex: `${last10}$`, $options: "i" } }
+    );
+  }
+  if (cleanEmail) {
+    orClauses.push({ email: cleanEmail });
+  }
+  if (orClauses.length === 0) return null;
+  return Student.findOne({ $or: orClauses }).sort({ createdAt: 1 });
+}
+
+// Helper to create independent D2C student (idempotent & concurrency-safe)
 async function createIndependentStudentDirect(cleanPhone, name = "Self-Study Student") {
-  const email = `direct_${cleanPhone}@classtech.selfstudy`;
+  const digits = String(cleanPhone || "").replace(/\D/g, "");
+  const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+  const lockKey = last10 || cleanPhone;
 
-  let user = await User.findOne({ $or: [{ phone: cleanPhone }, { email }] });
-  if (!user) {
-    user = await User.create({
-      name,
-      email,
-      phone: cleanPhone,
-      role: "student",
-      student_type: "independent_direct",
-      password: crypto.randomBytes(16).toString("hex"),
-    });
-  } else {
-    user.student_type = "independent_direct";
-    await user.save().catch(() => {});
+  if (_d2cCreateLocks.has(lockKey)) {
+    return _d2cCreateLocks.get(lockKey);
   }
 
-  let student = await Student.findOne({
-    $or: [
-      { phone: cleanPhone },
-      { email: user.email || email },
-      ...(cleanPhone.length >= 7 ? [{ phone: cleanPhone.slice(-10) }] : []),
-    ],
-  });
-  if (!student) {
-    student = await Student.create({
-      user: null,
-      name: user.name || name,
-      phone: cleanPhone,
-      email: user.email || email,
-      parentName: "Parent",
-      parentPhone: cleanPhone,
-      parent_name: "Parent",
-      parent_phone: cleanPhone,
-      enrollmentNumber: `STU-D2C-${Date.now().toString().slice(-6)}`,
-      targetExam: "Boards / JEE / NEET",
+  const run = (async () => {
+    const email = `direct_${last10}@classtech.selfstudy`;
+
+    let user = await User.findOne({
+      $or: [
+        { phone: last10 },
+        { phone: `+91${last10}` },
+        { phone: `91${last10}` },
+        ...(last10.length >= 7 ? [{ phone: { $regex: `${last10}$`, $options: "i" } }] : []),
+        { email },
+      ],
     });
-  }
+    if (!user) {
+      user = await User.create({
+        name,
+        email,
+        phone: last10,
+        role: "student",
+        student_type: "independent_direct",
+        password: crypto.randomBytes(16).toString("hex"),
+      });
+    } else {
+      if (!user.student_type) {
+        user.student_type = "independent_direct";
+        await user.save().catch(() => {});
+      }
+    }
 
-  const studentId = String(student._id || user._id);
-  const entitlement = await getOrCreateStudentEntitlement(studentId, "independent_direct");
+    let student = await findExistingStudentDoc(last10, user.email || email);
+    if (!student) {
+      student = await Student.create({
+        user: null,
+        name: user.name || name,
+        phone: last10,
+        email: user.email || email,
+        parentName: "Parent",
+        parentPhone: last10,
+        parent_name: "Parent",
+        parent_phone: last10,
+        enrollmentNumber: `STU-D2C-${Date.now().toString().slice(-6)}`,
+        targetExam: "Boards / JEE / NEET",
+      });
+    }
 
-  return { user, student, entitlement };
+    const studentId = String(student._id || user._id);
+    const entitlement = await getOrCreateStudentEntitlement(studentId, "independent_direct");
+
+    return { user, student, entitlement };
+  })().finally(() => _d2cCreateLocks.delete(lockKey));
+
+  _d2cCreateLocks.set(lockKey, run);
+  return run;
 }
 
 export const sendLoginOtp = async (req, res) => {
@@ -1214,25 +1257,20 @@ export const verifyLoginOtp = async (req, res) => {
       // Student Account in Users
       if (role === "student") {
         const cleanP = (user.phone || phone || "").replace(/\D/g, "");
-        let studentDoc = await Student.findOne({
-          $or: [
-            ...(user.email ? [{ email: user.email }] : []),
-            ...(phone ? [{ phone }] : []),
-            ...(cleanP ? [{ phone: cleanP }, { phone: cleanP.slice(-10) }] : []),
-          ],
-        });
+        const last10 = cleanP.length >= 10 ? cleanP.slice(-10) : cleanP;
+        let studentDoc = await findExistingStudentDoc(last10 || phone, user.email);
 
         if (!studentDoc) {
           try {
             studentDoc = await Student.create({
               user: null,
               name: user.name || "Self-Study Student",
-              phone: user.phone || phone || cleanP,
-              email: user.email || `direct_${cleanP}@classtech.selfstudy`,
+              phone: last10 || user.phone || phone || cleanP,
+              email: user.email || `direct_${last10 || cleanP}@classtech.selfstudy`,
               parentName: "Parent",
-              parentPhone: user.phone || phone || cleanP,
+              parentPhone: last10 || user.phone || phone || cleanP,
               parent_name: "Parent",
-              parent_phone: user.phone || phone || cleanP,
+              parent_phone: last10 || user.phone || phone || cleanP,
               enrollmentNumber: `STU-D2C-${Date.now().toString().slice(-6)}`,
             });
           } catch (createErr) {
@@ -1314,18 +1352,7 @@ export const verifyLoginOtp = async (req, res) => {
     // CASE 3: EXISTING STUDENT IN STUDENT COLLECTION
     // =========================================================================
     if (phone || decoded.email) {
-      const studentDoc = await Student.findOne(
-        phone
-          ? {
-              $or: [
-                { phone },
-                { parentPhone: phone },
-                { phone: `+91${phone}` },
-                { parentPhone: `+91${phone}` },
-              ],
-            }
-          : { email: decoded.email.toLowerCase() }
-      );
+      const studentDoc = await findExistingStudentDoc(phone, decoded.email);
 
       if (studentDoc) {
         const studentType = studentDoc.user ? "institute_enrolled" : "independent_direct";
@@ -1346,6 +1373,8 @@ export const verifyLoginOtp = async (req, res) => {
           id: studentUser?._id || studentDoc._id,
           studentId: studentDoc._id,
           email: studentDoc.email,
+          phone: studentDoc.phone || phone,
+          enrollmentNumber: studentDoc.enrollmentNumber || "",
           name: studentDoc.name,
           role: "student",
           student_type: studentType,

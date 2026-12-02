@@ -5,6 +5,9 @@ import User from "../models/User.js";
 import { updateConcurrentPeak } from "../utils/activityTracker.js";
 import redisClient from "../config/redis.js";
 
+// Prevent parallel API calls on first login from racing to create duplicate Student rows
+const _studentRecoverLocks = new Map();
+
 const protectStudent = async (req, res, next) => {
   const authHeader = req.headers.authorization;
 
@@ -86,30 +89,67 @@ const protectStudent = async (req, res, next) => {
     // Auto-recover/heal: If student row is missing in students table for this user
     if (!students || students.length === 0) {
       if (decoded.id || decoded.phone || decoded.email) {
-        try {
+        const lockKey =
+          (cleanPhone.length >= 7 ? cleanPhone.slice(-10) : "") ||
+          String(decoded.enrollmentNumber || decoded.email || decoded.id);
+
+        const recoverStudent = async () => {
+          // Re-check inside lock so concurrent requests never create duplicates
+          const existing = await Student.find(query);
+          if (existing && existing.length > 0) return existing;
+
           const userDoc = await User.findOne({
             $or: [
               ...(decoded.id ? [{ _id: decoded.id }] : []),
               ...(decoded.phone ? [{ phone: decoded.phone }] : []),
+              ...(cleanPhone.length >= 7
+                ? [{ phone: { $regex: cleanPhone.slice(-10) + "$", $options: "i" } }]
+                : []),
               ...(decoded.email ? [{ email: decoded.email }] : []),
             ],
           });
           if (userDoc && (userDoc.role === "student" || userDoc.student_type === "independent_direct")) {
             const cleanP = (userDoc.phone || decoded.phone || "").replace(/\D/g, "");
+            const last10 = cleanP.length >= 7 ? cleanP.slice(-10) : cleanP;
+            const existingByUser = await Student.findOne({
+              $or: [
+                ...(decoded.enrollmentNumber ? [{ enrollmentNumber: String(decoded.enrollmentNumber).trim() }] : []),
+                ...(last10 ? [
+                  { phone: last10 },
+                  { phone: { $regex: last10 + "$", $options: "i" } },
+                  { parentPhone: { $regex: last10 + "$", $options: "i" } },
+                ] : []),
+                ...(userDoc.email ? [{ email: String(userDoc.email).toLowerCase().trim() }] : []),
+              ],
+            });
+            if (existingByUser) return [existingByUser];
+
             const newStudent = await Student.create({
               user: null,
               name: userDoc.name || decoded.name || "Self-Study Student",
-              phone: userDoc.phone || decoded.phone || cleanP,
-              email: userDoc.email || decoded.email || `direct_${cleanP}@classtech.selfstudy`,
+              phone: last10 || userDoc.phone || decoded.phone || cleanP,
+              email: userDoc.email || decoded.email || `direct_${last10 || cleanP}@classtech.selfstudy`,
               parentName: "Parent",
-              parentPhone: userDoc.phone || decoded.phone || cleanP,
+              parentPhone: last10 || userDoc.phone || decoded.phone || cleanP,
               parent_name: "Parent",
-              parent_phone: userDoc.phone || decoded.phone || cleanP,
+              parent_phone: last10 || userDoc.phone || decoded.phone || cleanP,
               enrollmentNumber: decoded.enrollmentNumber || `STU-D2C-${Date.now().toString().slice(-6)}`,
             });
-            if (newStudent) {
-              students = [newStudent];
-            }
+            if (newStudent) return [newStudent];
+          }
+          return [];
+        };
+
+        try {
+          if (!_studentRecoverLocks.has(lockKey)) {
+            _studentRecoverLocks.set(
+              lockKey,
+              recoverStudent().finally(() => _studentRecoverLocks.delete(lockKey))
+            );
+          }
+          const recovered = await _studentRecoverLocks.get(lockKey);
+          if (recovered && recovered.length > 0) {
+            students = recovered;
           }
         } catch (recoverErr) {
           console.warn("[protectStudent] Auto-recover student error:", recoverErr.message);
