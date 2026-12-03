@@ -507,6 +507,17 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
 
     if (!todayEntry.taskMetrics) todayEntry.taskMetrics = {};
 
+    // Enforce 00:00 AM IST streak reset: if student missed yesterday in IST and hasn't marked today yet, reset currentStreak to 0
+    const yesterdayStrIST = getYesterdayInIST(todayStrIST);
+    if (
+      !todayEntry.isStreakMarked &&
+      streakDoc.lastActiveDateIST &&
+      streakDoc.lastActiveDateIST !== todayStrIST &&
+      streakDoc.lastActiveDateIST !== yesterdayStrIST
+    ) {
+      streakDoc.currentStreak = 0;
+    }
+
     const prevCompletedSet = new Set((todayEntry.completedTasks || []).map((id) => String(id)));
     const previousStreak = Number(streakDoc.currentStreak || 0);
 
@@ -868,10 +879,79 @@ export const getStudentStreaksAndBadges = async (studentId) => {
     longestStreak: streakDoc.longestStreak || 0,
     todayIndex,
     todayDateIST: todayStrIST,
+    resetsAtIST: "00:00 AM IST",
     weekDays,
     tasks: taskPayload,
     completedTasksCount: taskPayload.filter((t) => t.isCompleted).length,
     requiredTasksCount: activeTasks.length,
     badges: badgePayload,
   };
+};
+
+/**
+ * Reset all expired streaks in DB strictly at 00:00 AM IST.
+ * Any student whose lastActiveDateIST is neither today (IST) nor yesterday (IST)
+ * gets currentStreak reset to 0.
+ */
+export const resetExpiredStreaksAtMidnightIST = async () => {
+  try {
+    const todayStrIST = getDateInIST();
+    const yesterdayStrIST = getYesterdayInIST(todayStrIST);
+    const activeStreaks = await StudentStreak.find({ currentStreak: { $gt: 0 } }).lean();
+    let resetCount = 0;
+
+    for (const doc of activeStreaks || []) {
+      const lastDate = String(doc.lastActiveDateIST || "").trim();
+      if (!lastDate || (lastDate !== todayStrIST && lastDate !== yesterdayStrIST)) {
+        await StudentStreak.updateOne(
+          { _id: doc._id },
+          { $set: { currentStreak: 0 } }
+        ).catch(() => {});
+        resetCount++;
+      }
+    }
+    if (resetCount > 0) {
+      console.log(`[StreakService] 00:00 AM IST reset cleared ${resetCount} expired streak(s) (${todayStrIST})`);
+    }
+  } catch (err) {
+    console.warn("[StreakService] midnight IST streak reset warning:", err.message);
+  }
+};
+
+let _midnightResetTimer = null;
+
+/**
+ * Compute milliseconds until next 00:00:05 AM IST (Asia/Kolkata).
+ */
+const getMsUntilNextMidnightIST = () => {
+  const now = new Date();
+  const todayStrIST = getDateInIST(now);
+  const [y, m, d] = todayStrIST.split("-").map(Number);
+  // Next day 00:00:05 IST in UTC = Date.UTC(y, m-1, d+1, 0, 0, 5) - 5.5h
+  const nextMidnightUTC = Date.UTC(y, m - 1, d + 1, 0, 0, 5) - 5.5 * 3600 * 1000;
+  return Math.max(1000, nextMidnightUTC - now.getTime());
+};
+
+/**
+ * Start daily scheduler that resets expired streaks strictly at 00:00 AM IST.
+ */
+export const startStreakMidnightResetScheduler = () => {
+  if (_midnightResetTimer) return;
+
+  // Sweep once on startup for any streaks expired before server boot
+  resetExpiredStreaksAtMidnightIST();
+
+  const scheduleNext = () => {
+    const delayMs = getMsUntilNextMidnightIST();
+    _midnightResetTimer = setTimeout(async () => {
+      await resetExpiredStreaksAtMidnightIST();
+      scheduleNext();
+    }, delayMs);
+    if (typeof _midnightResetTimer.unref === "function") {
+      _midnightResetTimer.unref();
+    }
+  };
+
+  scheduleNext();
+  console.log("[StreakService] 00:00 AM IST daily streak reset scheduler started");
 };

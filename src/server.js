@@ -43,6 +43,7 @@ import { registerVoiceTutorSocket } from "./sockets/voiceTutorSocket.js";
 import SystemSetting from "./models/SystemSetting.js";
 import { initializeSupabaseStorage } from "./utils/supabaseModel.js";
 import { startAttendanceReminderScheduler } from "./services/attendanceReminderService.js";
+import { startStreakMidnightResetScheduler } from "./services/streakService.js";
 import { startDpdpRetentionScheduler } from "./services/dpdpRetentionService.js";
 import { flushMemoryCache, clearCachePattern } from "./utils/cache.js";
 
@@ -227,6 +228,7 @@ initializeSupabaseStorage().then(() => {
     clearCachePattern("*").catch(() => {});
     startAttendanceReminderScheduler();
     startDpdpRetentionScheduler();
+    startStreakMidnightResetScheduler();
   });
 }).catch(err => {
   console.error("Failed to initialize Supabase storage sync:", err);
@@ -234,6 +236,7 @@ initializeSupabaseStorage().then(() => {
     console.log(`Server running on port ${PORT}`);
     startAttendanceReminderScheduler();
     startDpdpRetentionScheduler();
+    startStreakMidnightResetScheduler();
   });
 });
 

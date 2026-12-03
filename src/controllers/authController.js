@@ -1295,8 +1295,8 @@ export const verifyLoginOtp = async (req, res) => {
           sessionId,
         });
 
-        const isSelfStudyPlaceholder = (studentDoc?.name === "Self-Study Student" || user.name === "Self-Study Student" || !studentDoc?.targetExam);
-        const needsOnboardingDetails = studentType === "independent_direct" && isSelfStudyPlaceholder;
+        // Already registered student — never show first-time student onboarding again
+        const needsOnboardingDetails = false;
 
         return res.json({
           success: true,
@@ -1304,6 +1304,7 @@ export const verifyLoginOtp = async (req, res) => {
           role: "student",
           userType: "student",
           studentType,
+          isNewUser: false,
           needsOnboardingDetails,
           student: studentDoc || { id: user._id, name: user.name, phone },
           user: {
@@ -1385,8 +1386,8 @@ export const verifyLoginOtp = async (req, res) => {
           sessionId,
         });
 
-        const isSelfStudyPlaceholder = (studentDoc?.name === "Self-Study Student" || !studentDoc?.targetExam);
-        const needsOnboardingDetails = studentType === "independent_direct" && isSelfStudyPlaceholder;
+        // Already registered student — never show first-time student onboarding again
+        const needsOnboardingDetails = false;
 
         return res.json({
           success: true,
@@ -1394,6 +1395,7 @@ export const verifyLoginOtp = async (req, res) => {
           role: "student",
           userType: "student",
           studentType,
+          isNewUser: false,
           needsOnboardingDetails,
           student: studentDoc,
           user: {
