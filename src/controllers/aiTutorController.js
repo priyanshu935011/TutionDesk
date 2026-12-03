@@ -16,16 +16,26 @@ export async function startSession(req, res) {
   try {
     const userId = req.user?.id || req.body.userId || req.headers["x-user-id"] || "guest_student";
     const studentId = req.body.studentId || req.user?.studentId;
-    const { tutorId, subject, chapter, teachingMode, language } = req.body;
-
-    const session = await aiTutorService.startTutorSession({
-      userId,
-      studentId,
+    const {
       tutorId,
       subject,
       chapter,
       teachingMode,
       language,
+      resumeMessages,
+      previousDurationSeconds,
+    } = req.body;
+
+    const session = await aiTutorService.startTutorSession({
+      userId,
+      studentId,
+      tutorId,
+      subject: subject || "Auto-detect",
+      chapter,
+      teachingMode,
+      language,
+      resumeMessages,
+      previousDurationSeconds,
     });
 
     // Credit student streak task for voice tutor activity

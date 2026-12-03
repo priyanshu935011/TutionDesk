@@ -199,8 +199,18 @@ export async function getTutorConfig(userId, studentId) {
   };
 }
 
-// 2. Start a Voice Tutor Session
-export async function startTutorSession({ userId, studentId, tutorId = "aarav", subject = "Physics", chapter = "", teachingMode = "ask_anything", language = "Hinglish" }) {
+// 2. Start a Voice Tutor Session (supports auto-subject detection & resuming past sessions)
+export async function startTutorSession({
+  userId,
+  studentId,
+  tutorId = "aarav",
+  subject = "Auto-detect",
+  chapter = "",
+  teachingMode = "ask_anything",
+  language = "Hinglish",
+  resumeMessages = [],
+  previousDurationSeconds = 0,
+}) {
   const effectiveId = String(studentId || userId || "guest");
   const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId);
   const isPremium = quotaConfig.isPremium;
@@ -234,6 +244,18 @@ export async function startTutorSession({ userId, studentId, tutorId = "aarav", 
     throw err;
   }
 
+  const normalizedHistory = Array.isArray(resumeMessages)
+    ? resumeMessages
+        .slice(-10)
+        .filter((m) => m && (m.text || m.content))
+        .map((m) => ({
+          role: m.role === "student" || m.role === "user" ? "user" : "assistant",
+          content: String(m.text || m.content || "").trim(),
+          timestamp: new Date(),
+        }))
+    : [];
+  const isResuming = normalizedHistory.length > 0;
+
   const sessionId = "session_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7);
   const session = {
     id: sessionId,
@@ -242,24 +264,49 @@ export async function startTutorSession({ userId, studentId, tutorId = "aarav", 
     tutorId: tutor.id,
     tutorName: tutor.name,
     personality: tutor.personality,
-    subject,
-    chapter,
-    teachingMode,
-    language,
+    subject: subject || "Auto-detect",
+    chapter: (chapter || "").trim(),
+    teachingMode: teachingMode || "ask_anything",
+    language: language || "Hinglish",
     startedAt: new Date(),
     status: "active",
-    messages: [],
-    durationSeconds: 0,
+    messages: normalizedHistory,
+    durationSeconds: Number(previousDurationSeconds) || 0,
   };
 
   localSessions.set(sessionId, session);
 
-  const greetingPrompt = `You are starting an oral teaching session with a student on ClassTech.
-Subject: ${subject}
-Chapter: ${chapter || "General Revision"}
-Mode: ${teachingMode}
-Language: ${language}
-Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentences) introducing yourself and inviting the student's first question.`;
+  const recentResumeContext = isResuming
+    ? normalizedHistory
+        .slice(-6)
+        .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
+        .join("\n")
+    : "";
+
+  const modeOpeningHint =
+    session.teachingMode === "learn_chapter"
+      ? session.chapter
+        ? `You are going to teach the full chapter "${session.chapter}" deeply step-by-step like a dedicated personal tutor. Start with a warm hook and begin Part 1 right away or confirm where to begin.`
+        : `Ask warmly which chapter they want to learn deeply from start to finish today.`
+      : session.teachingMode === "practice_test"
+      ? session.chapter
+        ? `You are starting an interactive oral viva/practice test on "${session.chapter}". Greet warmly and immediately ask Question 1!`
+        : `Greet warmly and ask which chapter or topic they want to take an oral viva on today.`
+      : `Greet warmly and invite the student to ask any doubt or snap a question with the camera.`;
+
+  const greetingPrompt = isResuming
+    ? `You are resuming a previous 1-on-1 tutoring session on ClassTech in ${session.language}.
+Chapter/Topic: ${session.chapter || "Previous topic"}
+Mode: ${session.teachingMode}
+Previous conversation:
+${recentResumeContext}
+
+Warmly welcome the student back in 1-2 short spoken sentences, briefly mention where you left off last time, and invite them to continue right from that point!`
+    : `You are starting a live 1-on-1 oral teaching session on ClassTech in ${session.language}.
+Chapter/Topic: ${session.chapter || "Open / Student will tell you"}
+Mode: ${session.teachingMode}
+${modeOpeningHint}
+Provide a warm, energetic, human opening remark (1-2 short spoken sentences, no markdown).`;
 
   let initialGreeting = "";
   try {
@@ -501,6 +548,16 @@ export async function streamInteractWithTutor({
   onChunk,
 }) {
   const session = ensureTutorSession(sessionId, sessionMeta);
+  if (sessionMeta?.language && String(sessionMeta.language).trim()) {
+    session.language = String(sessionMeta.language).trim();
+  }
+  if (sessionMeta?.teachingMode && String(sessionMeta.teachingMode).trim()) {
+    session.teachingMode = String(sessionMeta.teachingMode).trim();
+  }
+  if (sessionMeta?.chapter && String(sessionMeta.chapter).trim() && !session.chapter) {
+    session.chapter = String(sessionMeta.chapter).trim();
+  }
+
   const tutor = TUTOR_PROFILES.find((t) => t.id === session.tutorId) || TUTOR_PROFILES[0];
   const usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
   const hasImage = Boolean(imageBase64 && String(imageBase64).trim().length > 20);
@@ -525,15 +582,33 @@ export async function streamInteractWithTutor({
   }
 
   const recentTurns = session.messages
-    .slice(-6)
+    .slice(-8)
     .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
     .join("\n");
 
   const useBoard = shouldUseBlackboard(effectiveSpeech, hasImage);
+  const autoSubjectDirective =
+    "Automatically recognize the academic subject (Physics, Chemistry, Mathematics, Biology, CS, English, etc.) from what the student says or shows. If a topic is genuinely ambiguous across two subjects (e.g., 'Equilibrium' in Physics vs Chemistry), warmly confirm in 1 short sentence.";
+
+  const modeDirective =
+    session.teachingMode === "learn_chapter"
+      ? `TEACHING MODE: DEEP CHAPTER MASTERY (${session.chapter || "student's chosen chapter"}).
+Teach the ENTIRE chapter progressively and deeply like a dedicated human private tutor:
+- Cover one clear subtopic at a time in depth (real-life intuition → core law/formula → worked example).
+- After explaining a subtopic, ask a quick 1-line check-in ("Samajh aaya? Shall we move to the next subtopic, or do a quick numerical?").
+- Track everything already covered in recent context and NEVER repeat what was already mastered; smoothly advance to the next subtopic of the chapter.`
+      : session.teachingMode === "practice_test"
+      ? `TEACHING MODE: INTERACTIVE ORAL VIVA & PRACTICE TEST (${session.chapter || "student's topic"}).
+- Evaluate the student's previous answer warmly (praise what's right, gently fix any misconception in 1 sentence).
+- Then ask ONE crisp, exam-relevant follow-up question and wait for their spoken answer.
+- Gradually raise difficulty as they answer correctly.`
+      : `TEACHING MODE: ASK ANYTHING — warm, crystal-clear 1-on-1 doubt solving.`;
 
   const prompt = useBoard
     ? `Student ${hasImage ? "just snapped a photo of a question and " : ""}says: "${effectiveSpeech}"
 ${isInterruption ? "(The student interrupted you—acknowledge warmly and answer right away.)" : ""}
+${autoSubjectDirective}
+${modeDirective}
 Recent context:
 ${recentTurns}
 
@@ -541,23 +616,25 @@ You are ${tutor.name} teaching live in ${session.language} on a digital notebook
 ${hasImage ? "Read the question from the attached image carefully and start solving & explaining it step-by-step immediately." : "Explain the derivation/solution step-by-step while writing each step cleanly on the notebook board."}
 
 STRICT OUTPUT FORMAT — output ONLY valid NDJSON (one compact JSON object per line, NO markdown code fences, NO extra text outside JSON lines):
-{"step":1,"speak":"Natural spoken Hindi/Hinglish/English explanation for this step (1-2 crisp sentences, spoken like a real human tutor — no raw symbols or LaTeX in speak).","boardTitle":"Step 1: Given Data","boardContent":"Clean mathematical/chemical notation for the notebook (use Unicode like ², ³, √, ×, ÷, →, ⇌, H₂SO₄, Δ, θ, π, or clear equations)","boardType":"given"}
+{"step":1,"speak":"Natural spoken ${session.language} explanation for this step (1-2 crisp sentences, spoken like a real human tutor — no raw symbols or LaTeX in speak).","boardTitle":"Step 1: Given Data","boardContent":"Clean mathematical/chemical notation for the notebook (use Unicode like ², ³, √, ×, ÷, →, ⇌, H₂SO₄, Δ, θ, π, or clear equations)","boardType":"given"}
 {"step":2,"speak":"...","boardTitle":"Step 2: Formula / Concept","boardContent":"...","boardType":"formula"}
 {"step":3,"speak":"...","boardTitle":"Step 3: Step-by-Step Working","boardContent":"...","boardType":"step"}
 {"step":4,"speak":"...","boardTitle":"Final Answer","boardContent":"...","boardType":"answer"}
 
 RULES:
 - Keep 3 to 5 clear steps (never overwhelm).
-- Each "speak" must sound like a warm, encouraging real human teacher speaking aloud (e.g. "Chalo isse step-by-step solve karte hain!").
+- Each "speak" must sound like a warm, encouraging real human teacher speaking aloud.
 - Keep "boardContent" crisp, clean, and directly matching what you say in "speak".
 - boardType must be one of: "given", "formula", "step", "reaction", "answer".`
     : `Student says: "${effectiveSpeech}"
 ${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 words and answer immediately.)" : ""}
+${autoSubjectDirective}
+${modeDirective}
 Recent context:
 ${recentTurns}
 
 Respond naturally as ${tutor.name} in ${session.language} like a real, warm human tutor sitting right next to the student.
-Start immediately with a crisp, natural first sentence (6-12 words) so the student hears your voice right away, followed by 1-2 clear sentences.
+Start immediately with a crisp, natural first sentence (6-12 words) so the student hears your voice right away, followed by ${session.teachingMode === "learn_chapter" ? "2-4 clear teaching sentences plus a brief check-in question" : "1-2 clear sentences"}.
 Never use markdown, asterisks, bullet points, or emojis.`;
 
   let sentenceBuffer = "";
