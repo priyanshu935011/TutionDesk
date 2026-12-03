@@ -96,47 +96,62 @@ export const getYesterdayInIST = (todayStrIST = getDateInIST()) => {
 };
 
 /**
- * Returns Monday to Sunday dates and metadata for the current week in IST.
+ * Returns a 7-day rolling calendar starting from Day 1 of the current streak (in IST).
+ * Example: If today is Day 4 of the current streak, the 7-day strip starts on Day 1
+ * so the previous 3 days + today all display the active fire/streak symbol.
  */
 export const getWeekDaysInIST = (currentStreakDoc = null) => {
   const todayStr = getDateInIST();
   const [year, month, day] = todayStr.split("-").map(Number);
-  // Construct date in UTC corresponding to IST day
   const todayDate = new Date(Date.UTC(year, month - 1, day));
-  
-  // getDay(): 0 is Sun, 1 is Mon, ..., 6 is Sat.
-  const dayOfWeek = todayDate.getUTCDay();
-  // We want Mon = 0, Tue = 1, ..., Sun = 6
-  const monOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
 
-  const weekLabels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-  const days = [];
-
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const activityMap = new Map();
   if (currentStreakDoc?.activityHistory) {
     for (const item of currentStreakDoc.activityHistory) {
-      if (item.dateIST) {
-        activityMap.set(item.dateIST, item.isStreakMarked);
+      if (item?.dateIST) {
+        activityMap.set(item.dateIST, Boolean(item.isStreakMarked));
       }
     }
   }
 
-  let todayIndex = 0;
+  const streak = Math.max(0, Number(currentStreakDoc?.currentStreak || 0));
+  const todayMarked =
+    activityMap.get(todayStr) === true ||
+    currentStreakDoc?.lastActiveDateIST === todayStr;
+
+  // Start from Day 1 of the current streak (clamped so today is always inside the 7-day window)
+  let daysBeforeToday = 0;
+  if (streak > 0) {
+    daysBeforeToday = todayMarked
+      ? Math.min(6, Math.max(0, streak - 1))
+      : Math.min(6, streak);
+  }
+
+  const days = [];
+  let todayIndex = daysBeforeToday;
 
   for (let i = 0; i < 7; i++) {
+    const offsetFromToday = i - daysBeforeToday;
     const d = new Date(todayDate);
-    d.setUTCDate(todayDate.getUTCDate() + monOffset + i);
+    d.setUTCDate(todayDate.getUTCDate() + offsetFromToday);
     const dateStr = d.toISOString().split("T")[0];
-    const isToday = dateStr === todayStr;
+    const label = dayNames[d.getUTCDay()];
+    const isToday = offsetFromToday === 0;
+    const isPast = offsetFromToday < 0;
     if (isToday) todayIndex = i;
 
-    // Check if streak was marked for this date
-    const isCompleted = activityMap.get(dateStr) || false;
+    // Mark completed for all previous days in the active streak + today if marked
+    const inActiveStreakWindow =
+      streak > 0 &&
+      (isPast || (isToday && todayMarked));
+    const isCompleted = Boolean(activityMap.get(dateStr) || inActiveStreakWindow);
 
     days.push({
-      day: weekLabels[i],
-      name: weekLabels[i],
+      day: label,
+      name: label,
       date: dateStr,
+      isPast,
       isToday,
       isCompleted,
     });
