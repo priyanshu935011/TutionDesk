@@ -3,8 +3,8 @@ import { recordStudentActivity } from "../services/streakService.js";
 
 export async function getConfig(req, res) {
   try {
-    const userId = req.user?.id || req.query.userId || req.headers["x-user-id"];
-    const studentId = req.query.studentId || req.user?.studentId;
+    const userId = req.user?._id || req.user?.id || req.query.userId || req.headers["x-user-id"];
+    const studentId = req.query.studentId || req.user?.studentId || req.student?._id || req.student?.id;
     const config = await aiTutorService.getTutorConfig(userId, studentId);
     return res.json({ success: true, ...config });
   } catch (error) {
@@ -14,8 +14,8 @@ export async function getConfig(req, res) {
 
 export async function startSession(req, res) {
   try {
-    const userId = req.user?.id || req.body.userId || req.headers["x-user-id"] || "guest_student";
-    const studentId = req.body.studentId || req.user?.studentId;
+    const userId = req.user?._id || req.user?.id || req.body.userId || req.headers["x-user-id"] || "guest_student";
+    const studentId = req.body.studentId || req.user?.studentId || req.student?._id || req.student?.id;
     const {
       tutorId,
       subject,
@@ -95,10 +95,14 @@ export async function endSession(req, res) {
   try {
     const { sessionId } = req.params;
     const { durationSeconds } = req.body;
+    const userId = req.user?._id || req.user?.id || req.body.userId || req.headers["x-user-id"];
+    const studentId = req.body.studentId || req.user?.studentId || req.student?._id || req.student?.id;
 
     const result = await aiTutorService.endTutorSession({
       sessionId,
-      durationSeconds: parseInt(durationSeconds || 60, 10),
+      durationSeconds: parseInt(durationSeconds || 0, 10),
+      userId,
+      studentId,
     });
 
     return res.json({ success: true, ...result });

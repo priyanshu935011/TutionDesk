@@ -159,7 +159,7 @@ export async function getTutorConfig(userId, studentId) {
   const isUnlimited = tutorLimitMinutes < 0;
 
   const periodSuffix = getPeriodKeySuffix(tutorPeriod);
-  const usageKey = `${userId || "guest"}_${tutorPeriod}_${periodSuffix}`;
+  const usageKey = `${effectiveId}_${tutorPeriod}_${periodSuffix}`;
   const localRec = localUsage.get(usageKey) || { seconds: 0, sessionCount: 0 };
   const storedSeconds = await getPeriodUsage(effectiveId, "ai_tutor_seconds", tutorPeriod);
   const usedSeconds = Math.max(localRec.seconds, storedSeconds);
@@ -186,7 +186,9 @@ export async function getTutorConfig(userId, studentId) {
     dailySessionsLimit,
     secondsUsedToday: usedSeconds,
     remainingSecondsToday: remainingSeconds,
-    remainingMinutesToday: isUnlimited ? 9999 : Math.round(remainingSeconds / 60),
+    remainingMinutesToday: isUnlimited
+      ? 9999
+      : (remainingSeconds <= 0 ? 0 : Math.ceil(remainingSeconds / 60)),
     sessionsUsedToday: localRec.sessionCount,
     tutors: availableTutors,
     sarvamEnabled: sarvam.isEnabled,
@@ -226,7 +228,7 @@ export async function startTutorSession({
   }
 
   const periodSuffix = getPeriodKeySuffix(tutorPeriod);
-  const usageKey = `${userId || "guest"}_${tutorPeriod}_${periodSuffix}`;
+  const usageKey = `${effectiveId}_${tutorPeriod}_${periodSuffix}`;
   const currentUsage = localUsage.get(usageKey) || { seconds: 0, sessionCount: 0 };
   const storedSeconds = await getPeriodUsage(effectiveId, "ai_tutor_seconds", tutorPeriod);
   const usedSeconds = Math.max(currentUsage.seconds, storedSeconds);
@@ -368,7 +370,7 @@ Provide a warm, energetic, human opening remark (1-2 short spoken sentences, no 
     initialGreetingAudio,
     audioBase64: initialGreetingAudio,
     voiceProvider: initialGreetingAudio ? "sarvam" : "native",
-    remainingSeconds: dailyLimitSeconds - currentUsage.seconds,
+    remainingSeconds: Math.max(0, dailyLimitSeconds - usedSeconds),
   };
 }
 
@@ -835,13 +837,53 @@ Never use markdown, asterisks, bullet points, or emojis.`;
   };
 }
 
-// 4. End Session & Generate Post-Session Learning Report
-export async function endTutorSession({ sessionId, durationSeconds = 60 }) {
+// 4. End Session & Generate Post-Session Learning Report (always records used seconds!)
+export async function endTutorSession({
+  sessionId,
+  durationSeconds = 0,
+  userId = null,
+  studentId = null,
+}) {
   const session = localSessions.get(sessionId);
+  const safeDuration = Math.max(0, Math.round(Number(durationSeconds) || 0));
+  const effectiveId = String(
+    session?.studentId || session?.userId || studentId || userId || "guest"
+  );
+
+  // Always credit used seconds even if session map was cleared by server restart
+  let updatedQuota = null;
+  try {
+    const quotaConfig = await getStudentActiveQuotaConfig(effectiveId);
+    const tutorPeriod = quotaConfig.aiTutor.period || "daily";
+    const isUnlimited = Number(quotaConfig.aiTutor.limit) < 0;
+    const limitSeconds = isUnlimited ? 99999 * 60 : Number(quotaConfig.aiTutor.limit) * 60;
+    const periodUsageKey = `${effectiveId}_${tutorPeriod}_${getPeriodKeySuffix(tutorPeriod)}`;
+
+    const storedBefore = await getPeriodUsage(effectiveId, "ai_tutor_seconds", tutorPeriod);
+    const current = localUsage.get(periodUsageKey) || { seconds: storedBefore, sessionCount: 0 };
+    if (safeDuration > 0) {
+      current.seconds = Math.max(current.seconds, storedBefore) + safeDuration;
+      current.sessionCount += 1;
+      localUsage.set(periodUsageKey, current);
+      await incrementPeriodUsage(effectiveId, "ai_tutor_seconds", tutorPeriod, safeDuration);
+    }
+
+    const finalUsed = Math.max(current.seconds, storedBefore + safeDuration);
+    const remainingSec = isUnlimited ? 99999 * 60 : Math.max(0, limitSeconds - finalUsed);
+    updatedQuota = {
+      secondsUsedToday: finalUsed,
+      remainingSecondsToday: remainingSec,
+      remainingMinutesToday: isUnlimited ? 9999 : (remainingSec <= 0 ? 0 : Math.ceil(remainingSec / 60)),
+    };
+  } catch (qErr) {
+    console.warn("[AiTutorService] endTutorSession quota update error:", qErr.message);
+  }
+
   if (!session) {
     return {
       success: true,
-      durationSeconds,
+      durationSeconds: safeDuration,
+      ...(updatedQuota || {}),
       summary: "Completed AI Voice revision session.",
       conceptsUnderstood: ["Active recall", "Conceptual foundations"],
       conceptsToRevise: ["Practice numerical problem sets"],
@@ -851,22 +893,7 @@ export async function endTutorSession({ sessionId, durationSeconds = 60 }) {
 
   session.status = "completed";
   session.endedAt = new Date();
-  session.durationSeconds = durationSeconds;
-
-  const usageKey = `${session.userId || "guest"}_${new Date().toISOString().slice(0, 10)}`;
-  const quotaConfig = await getStudentActiveQuotaConfig(session.studentId || session.userId);
-  const tutorPeriod = quotaConfig.aiTutor.period || "daily";
-  const periodUsageKey = `${session.userId || "guest"}_${tutorPeriod}_${getPeriodKeySuffix(tutorPeriod)}`;
-  const current = localUsage.get(periodUsageKey) || { seconds: 0, sessionCount: 0 };
-  current.seconds += durationSeconds;
-  current.sessionCount += 1;
-  localUsage.set(periodUsageKey, current);
-  await incrementPeriodUsage(
-    String(session.studentId || session.userId || "guest"),
-    "ai_tutor_seconds",
-    tutorPeriod,
-    durationSeconds
-  );
+  session.durationSeconds = safeDuration;
 
   const conversationText = session.messages
     .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
@@ -925,7 +952,8 @@ Return ONLY valid JSON.`;
     sessionId,
     subject: session.subject,
     chapter: session.chapter,
-    durationSeconds,
+    durationSeconds: safeDuration,
+    ...(updatedQuota || {}),
     report,
   };
 }
