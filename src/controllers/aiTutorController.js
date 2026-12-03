@@ -47,16 +47,26 @@ export async function startSession(req, res) {
 export async function interact(req, res) {
   try {
     const { sessionId } = req.params;
-    const { userSpeech, isInterruption } = req.body;
+    const {
+      userSpeech,
+      isInterruption,
+      imageBase64,
+      imageMimeType,
+      sessionMeta,
+    } = req.body;
 
-    if (!userSpeech || !userSpeech.trim()) {
-      return res.status(400).json({ success: false, message: "userSpeech is required" });
+    const hasImage = Boolean(imageBase64 && String(imageBase64).trim().length > 20);
+    if ((!userSpeech || !userSpeech.trim()) && !hasImage) {
+      return res.status(400).json({ success: false, message: "userSpeech or imageBase64 is required" });
     }
 
     const response = await aiTutorService.interactWithTutor({
       sessionId,
-      userSpeech: userSpeech.trim(),
+      userSpeech: (userSpeech || "").trim(),
       isInterruption: isInterruption === true,
+      imageBase64: hasImage ? imageBase64 : null,
+      imageMimeType: imageMimeType || "image/jpeg",
+      sessionMeta: sessionMeta || {},
     });
 
     // Credit student streak task for voice tutor activity

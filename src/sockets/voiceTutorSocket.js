@@ -65,15 +65,19 @@ export function registerVoiceTutorSocket(io) {
           userSpeech,
           audioBase64,
           mimeType = "audio/wav",
+          imageBase64 = null,
+          imageMimeType = "image/jpeg",
+          sessionMeta = {},
           isInterruption = false,
           language = "Hinglish",
         } = payload || {};
 
         if (!sessionId) {
-          socket.emit("tutor:error", { message: "No active session ID" });
+          socket.emit("tutor:error", { message: "No active session ID", recoverable: true });
           return;
         }
 
+        const hasImage = Boolean(imageBase64 && String(imageBase64).trim().length > 20);
         let finalSpeech = userSpeech;
 
         // If client sent raw audio and Sarvam STT is available, transcribe via Saaras
@@ -99,19 +103,29 @@ export function registerVoiceTutorSocket(io) {
           }
         }
 
-        if (!finalSpeech || !finalSpeech.trim()) {
-          socket.emit("tutor:error", { message: "Could not detect speech" });
+        if ((!finalSpeech || !finalSpeech.trim()) && !hasImage) {
+          socket.emit("tutor:error", { message: "Could not detect speech", recoverable: true });
           return;
         }
 
         if (abortController.signal.aborted) return;
 
-        socket.emit("tutor:status", { status: "thinking", message: "Tutor is responding..." });
+        socket.emit("tutor:status", {
+          status: "thinking",
+          message: hasImage ? "Reading your question..." : "Tutor is responding...",
+        });
 
-        // Stream Gemini -> Sentence Boundary Split -> Parallel Sarvam TTS -> Ordered Chunks
+        // Stream Gemini -> Step / Sentence Split -> Parallel Sarvam TTS -> Ordered Chunks
         const result = await aiTutorService.streamInteractWithTutor({
           sessionId,
-          userSpeech: finalSpeech.trim(),
+          userSpeech: (finalSpeech || "").trim(),
+          imageBase64: hasImage ? imageBase64 : null,
+          imageMimeType,
+          sessionMeta: {
+            ...sessionMeta,
+            studentId: currentStudentId || sessionMeta?.studentId,
+            language: sessionMeta?.language || language,
+          },
           isInterruption: isInterruption === true,
           signal: abortController.signal,
           onChunk: (chunk) => {
@@ -122,6 +136,7 @@ export function registerVoiceTutorSocket(io) {
               chunkIndex: chunk.chunkIndex,
               text: chunk.text,
               audioBase64: chunk.audioBase64 || null,
+              boardStep: chunk.boardStep || null,
               voiceProvider: chunk.voiceProvider || "native",
               speaker: chunk.speaker,
               tutorName: chunk.tutorName,
@@ -143,6 +158,7 @@ export function registerVoiceTutorSocket(io) {
           turnId,
           reply: result.reply,
           totalChunks: result.totalChunks,
+          boardSteps: result.boardSteps || [],
           voiceProvider: result.voiceProvider || "native",
           speaker: result.speaker,
           isInterruption,
@@ -152,7 +168,10 @@ export function registerVoiceTutorSocket(io) {
       } catch (err) {
         if (abortController.signal.aborted) return;
         console.error("[VoiceTutorSocket] tutor:speech error:", err.message);
-        socket.emit("tutor:error", { message: err.message || "Failed to process spoken turn" });
+        socket.emit("tutor:error", {
+          message: err.message || "Failed to process spoken turn",
+          recoverable: true,
+        });
       } finally {
         if (activeAbortController === abortController) {
           activeAbortController = null;

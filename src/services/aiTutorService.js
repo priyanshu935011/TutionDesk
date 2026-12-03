@@ -325,16 +325,111 @@ Provide a warm, energetic, and engaging opening spoken remark (1-2 short sentenc
   };
 }
 
-// 3. Process Conversational Spoken Turn (Supports Interruption)
-export async function interactWithTutor({ sessionId, userSpeech, isInterruption = false }) {
-  const session = localSessions.get(sessionId);
-  if (!session) {
-    const err = new Error("Tutor session not found or expired.");
-    err.status = 404;
-    throw err;
-  }
+/**
+ * Helper: Auto-rehydrate session in memory if server restarted / scaled
+ * so students NEVER hit "404 Tutor session not found or expired" mid-conversation.
+ */
+export function ensureTutorSession(sessionId, sessionMeta = {}) {
+  let session = localSessions.get(sessionId);
+  if (session) return session;
 
+  const tutorId = sessionMeta?.tutorId || "aarav";
+  const tutor = TUTOR_PROFILES.find((t) => t.id === tutorId) || TUTOR_PROFILES[0];
+  session = {
+    id: sessionId || `session_${Date.now()}`,
+    userId: sessionMeta?.userId || "student_app",
+    studentId: sessionMeta?.studentId || sessionMeta?.userId || "student_app",
+    tutorId: tutor.id,
+    tutorName: tutor.name,
+    personality: tutor.personality,
+    subject: sessionMeta?.subject || "General",
+    chapter: sessionMeta?.chapter || "",
+    teachingMode: sessionMeta?.teachingMode || "ask_anything",
+    language: sessionMeta?.language || "Hinglish",
+    startedAt: new Date(),
+    status: "active",
+    messages: Array.isArray(sessionMeta?.recentHistory)
+      ? sessionMeta.recentHistory.slice(-6).map((m) => ({
+          role: m.role === "student" || m.role === "user" ? "user" : "assistant",
+          content: String(m.text || m.content || ""),
+          timestamp: new Date(),
+        }))
+      : [],
+    durationSeconds: 0,
+  };
+  localSessions.set(session.id, session);
+  return session;
+}
+
+/**
+ * Helper: Detect whether a turn should render synchronized step-by-step equations/derivations
+ * on the Live Notebook Blackboard.
+ */
+function shouldUseBlackboard(userSpeech = "", hasImage = false) {
+  if (hasImage) return true;
+  const q = String(userSpeech || "").toLowerCase();
+  return /\b(solve|derive|derivation|formula|equation|reaction|balance|calculate|numerical|proof|prove|integrate|differentiate|factor|simplify|step by step|steps|mechanism|find the value|find x|quadratic|trigonometry|molarity|stoichiometry|ohm|newton|kinematics|thermodynamics)\b/.test(q) ||
+    /[=+\-*/^√∫]/.test(q);
+}
+
+/**
+ * Helper: Timeout-guarded Sarvam TTS call so a slow TTS response never stalls the tutor.
+ */
+async function safeSarvamTts(params, timeoutMs = 5500) {
+  try {
+    return await Promise.race([
+      sarvamService.textToSpeech(params),
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ success: false, audioBase64: null, timeout: true }), timeoutMs)
+      ),
+    ]);
+  } catch (_) {
+    return { success: false, audioBase64: null };
+  }
+}
+
+/**
+ * Parse NDJSON step lines emitted by Gemini during Blackboard mode.
+ */
+function parseBoardStepLine(rawLine) {
+  const cleaned = String(rawLine || "")
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  if (!cleaned || !cleaned.startsWith("{") || !cleaned.endsWith("}")) return null;
+  try {
+    const obj = JSON.parse(cleaned);
+    const speak = String(obj.speak || obj.voice || "").trim();
+    if (!speak) return null;
+    return {
+      step: Number(obj.step) || 0,
+      speak,
+      boardTitle: String(obj.boardTitle || obj.title || "").trim(),
+      boardContent: String(obj.boardContent || obj.board || obj.math || "").trim(),
+      boardType: String(obj.boardType || obj.type || "step").trim().toLowerCase(),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+// 3. Process Conversational Spoken / Visual Turn (Resilient REST Fallback)
+export async function interactWithTutor({
+  sessionId,
+  userSpeech,
+  isInterruption = false,
+  imageBase64 = null,
+  imageMimeType = "image/jpeg",
+  sessionMeta = {},
+}) {
+  const session = ensureTutorSession(sessionId, sessionMeta);
   const tutor = TUTOR_PROFILES.find((t) => t.id === session.tutorId) || TUTOR_PROFILES[0];
+  const hasImage = Boolean(imageBase64 && String(imageBase64).trim().length > 20);
+  const effectiveSpeech =
+    (userSpeech && userSpeech.trim()) ||
+    (hasImage ? "Please solve and explain this question step-by-step." : "");
 
   if (isInterruption && session.messages.length > 0) {
     const lastMsg = session.messages[session.messages.length - 1];
@@ -345,88 +440,73 @@ export async function interactWithTutor({ sessionId, userSpeech, isInterruption 
 
   session.messages.push({
     role: "user",
-    content: userSpeech,
+    content: effectiveSpeech,
     timestamp: new Date(),
     isInterruption,
   });
 
-  const recentTurns = session.messages
-    .slice(-6)
-    .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
-    .join("\n");
-
-  const prompt = `Student says: "${userSpeech}"
-${isInterruption ? "(Note: The student just interrupted your explanation with this question or doubt. Acknowledge and address it immediately.)" : ""}
-Recent context:
-${recentTurns}
-
-Respond naturally as ${tutor.name} in ${session.language}.
-Keep your reply concise, clear, and interactive for speech delivery (2-3 sentences max).
-Avoid markdown formatting or bullet points that sound unnatural when spoken aloud.`;
-
-  const reply = await callGemini(prompt, tutor.systemPrompt, {
-    userId: session.userId,
-    studentId: session.studentId,
-    taskType: "AI_VOICE_TUTOR_INTERACT",
-    metadata: { sessionId, isInterruption, tutorId: tutor.id, subject: session.subject },
-  });
-
-  // Synthesize Sarvam AI voice audio for reply using this tutor's distinct voice
-  let audioBase64 = null;
+  const boardSteps = [];
+  let combinedReply = "";
+  let firstAudioBase64 = null;
   const usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
-  try {
-    const ttsRes = await sarvamService.textToSpeech({
-      text: reply,
-      tutorId: tutor.id,
-      gender: tutor.gender,
-      speaker: usedSpeaker,
-      language: session.language,
-    });
-    if (ttsRes.success && ttsRes.audioBase64) {
-      audioBase64 = ttsRes.audioBase64;
-    }
-  } catch (ttsErr) {
-    console.warn("[AiTutorService] Reply Sarvam TTS error:", ttsErr.message);
-  }
 
-  session.messages.push({
-    role: "assistant",
-    content: reply,
-    timestamp: new Date(),
+  const result = await streamInteractWithTutor({
+    sessionId: session.id,
+    userSpeech: effectiveSpeech,
+    isInterruption,
+    imageBase64,
+    imageMimeType,
+    sessionMeta,
+    skipUserPush: true,
+    onChunk: (chunk) => {
+      if (!firstAudioBase64 && chunk.audioBase64) {
+        firstAudioBase64 = chunk.audioBase64;
+      }
+      if (chunk.boardStep) {
+        boardSteps.push(chunk.boardStep);
+      }
+    },
   });
+
+  combinedReply = result.reply;
 
   return {
-    sessionId,
-    reply,
-    audioBase64,
+    sessionId: session.id,
+    reply: combinedReply,
+    audioBase64: firstAudioBase64,
+    boardSteps,
     speaker: usedSpeaker,
-    voiceProvider: audioBase64 ? "sarvam" : "native",
+    voiceProvider: firstAudioBase64 ? "sarvam" : "native",
     isInterruption,
     tutorName: tutor.name,
   };
 }
 
 /**
- * 3b. Real-Time Sentence-Streaming Interaction Pipeline (Ultra-Low Latency)
- * Streams Gemini tokens -> splits on sentence boundaries -> synthesizes each sentence
- * in parallel via Sarvam Bulbul TTS -> emits chunks in strict playback order.
+ * 3b. Real-Time Sentence & Step-Streaming Interaction Pipeline (Ultra-Low Latency)
+ * Supports:
+ * - Zero-hang session auto-rehydration
+ * - Fast clause-level first chunking for conversational voice turns (~0.9-1.5s first audio)
+ * - Multimodal Camera + Voice-Synced Step-by-Step Blackboard NDJSON streaming
  */
 export async function streamInteractWithTutor({
   sessionId,
   userSpeech,
   isInterruption = false,
+  imageBase64 = null,
+  imageMimeType = "image/jpeg",
+  sessionMeta = {},
+  skipUserPush = false,
   signal,
   onChunk,
 }) {
-  const session = localSessions.get(sessionId);
-  if (!session) {
-    const err = new Error("Tutor session not found or expired.");
-    err.status = 404;
-    throw err;
-  }
-
+  const session = ensureTutorSession(sessionId, sessionMeta);
   const tutor = TUTOR_PROFILES.find((t) => t.id === session.tutorId) || TUTOR_PROFILES[0];
   const usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
+  const hasImage = Boolean(imageBase64 && String(imageBase64).trim().length > 20);
+  const effectiveSpeech =
+    (userSpeech && userSpeech.trim()) ||
+    (hasImage ? "Please solve and explain this question step-by-step." : "");
 
   if (isInterruption && session.messages.length > 0) {
     const lastMsg = session.messages[session.messages.length - 1];
@@ -435,33 +515,59 @@ export async function streamInteractWithTutor({
     }
   }
 
-  session.messages.push({
-    role: "user",
-    content: userSpeech,
-    timestamp: new Date(),
-    isInterruption,
-  });
+  if (!skipUserPush) {
+    session.messages.push({
+      role: "user",
+      content: hasImage ? `[Camera Question] ${effectiveSpeech}` : effectiveSpeech,
+      timestamp: new Date(),
+      isInterruption,
+    });
+  }
 
   const recentTurns = session.messages
     .slice(-6)
     .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
     .join("\n");
 
-  const prompt = `Student says: "${userSpeech}"
-${isInterruption ? "(Note: The student just interrupted your explanation. Acknowledge briefly and answer immediately.)" : ""}
+  const useBoard = shouldUseBlackboard(effectiveSpeech, hasImage);
+
+  const prompt = useBoard
+    ? `Student ${hasImage ? "just snapped a photo of a question and " : ""}says: "${effectiveSpeech}"
+${isInterruption ? "(The student interrupted you—acknowledge warmly and answer right away.)" : ""}
 Recent context:
 ${recentTurns}
 
-Respond naturally as ${tutor.name} in ${session.language}.
-Keep your reply crisp, warm, and conversational for spoken audio (2-3 short sentences max).
-Start directly with a clear short first sentence so the student hears you right away.
+You are ${tutor.name} teaching live in ${session.language} on a digital notebook board.
+${hasImage ? "Read the question from the attached image carefully and start solving & explaining it step-by-step immediately." : "Explain the derivation/solution step-by-step while writing each step cleanly on the notebook board."}
+
+STRICT OUTPUT FORMAT — output ONLY valid NDJSON (one compact JSON object per line, NO markdown code fences, NO extra text outside JSON lines):
+{"step":1,"speak":"Natural spoken Hindi/Hinglish/English explanation for this step (1-2 crisp sentences, spoken like a real human tutor — no raw symbols or LaTeX in speak).","boardTitle":"Step 1: Given Data","boardContent":"Clean mathematical/chemical notation for the notebook (use Unicode like ², ³, √, ×, ÷, →, ⇌, H₂SO₄, Δ, θ, π, or clear equations)","boardType":"given"}
+{"step":2,"speak":"...","boardTitle":"Step 2: Formula / Concept","boardContent":"...","boardType":"formula"}
+{"step":3,"speak":"...","boardTitle":"Step 3: Step-by-Step Working","boardContent":"...","boardType":"step"}
+{"step":4,"speak":"...","boardTitle":"Final Answer","boardContent":"...","boardType":"answer"}
+
+RULES:
+- Keep 3 to 5 clear steps (never overwhelm).
+- Each "speak" must sound like a warm, encouraging real human teacher speaking aloud (e.g. "Chalo isse step-by-step solve karte hain!").
+- Keep "boardContent" crisp, clean, and directly matching what you say in "speak".
+- boardType must be one of: "given", "formula", "step", "reaction", "answer".`
+    : `Student says: "${effectiveSpeech}"
+${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 words and answer immediately.)" : ""}
+Recent context:
+${recentTurns}
+
+Respond naturally as ${tutor.name} in ${session.language} like a real, warm human tutor sitting right next to the student.
+Start immediately with a crisp, natural first sentence (6-12 words) so the student hears your voice right away, followed by 1-2 clear sentences.
 Never use markdown, asterisks, bullet points, or emojis.`;
 
   let sentenceBuffer = "";
+  let lineBuffer = "";
   let nextChunkIndex = 0;
   let nextEmitIndex = 0;
   const completedChunks = new Map();
   const pendingTtsPromises = [];
+  const collectedBoardSteps = [];
+  const spokenParts = [];
   let anySarvamAudio = false;
 
   const flushOrderedChunks = () => {
@@ -475,67 +581,90 @@ Never use markdown, asterisks, bullet points, or emojis.`;
     }
   };
 
-  const dispatchSentence = (rawSentence) => {
-    const cleanSentence = formatDisplayMath(
-      rawSentence.replace(/[*#`_~[\]]/g, "").replace(/\s+/g, " ").trim()
+  const dispatchChunk = (rawSpeak, boardStep = null) => {
+    const cleanSpeak = formatDisplayMath(
+      String(rawSpeak || "").replace(/[*#`_~[\]]/g, "").replace(/\s+/g, " ").trim()
     );
-    if (!cleanSentence) return;
+    if (!cleanSpeak) return;
 
+    spokenParts.push(cleanSpeak);
     const chunkIndex = nextChunkIndex++;
-    const ttsPromise = sarvamService
-      .textToSpeech({
-        text: cleanSentence,
+    if (boardStep) {
+      const normalizedStep = {
+        stepIndex: collectedBoardSteps.length,
+        stepNumber: boardStep.step || collectedBoardSteps.length + 1,
+        title: boardStep.boardTitle || `Step ${collectedBoardSteps.length + 1}`,
+        content: formatDisplayMath(boardStep.boardContent || cleanSpeak),
+        type: boardStep.boardType || "step",
+        speak: cleanSpeak,
+      };
+      collectedBoardSteps.push(normalizedStep);
+      boardStep = normalizedStep;
+    }
+
+    const ttsPromise = safeSarvamTts(
+      {
+        text: cleanSpeak,
         tutorId: tutor.id,
         gender: tutor.gender,
         speaker: usedSpeaker,
         language: session.language,
         signal,
-      })
-      .then((ttsRes) => {
-        if (ttsRes?.success && ttsRes.audioBase64) {
-          anySarvamAudio = true;
-        }
-        completedChunks.set(chunkIndex, {
-          chunkIndex,
-          text: cleanSentence,
-          audioBase64: ttsRes?.success ? ttsRes.audioBase64 : null,
-          voiceProvider: ttsRes?.success && ttsRes.audioBase64 ? "sarvam" : "native",
-          speaker: usedSpeaker,
-          tutorName: tutor.name,
-        });
-        flushOrderedChunks();
-      })
-      .catch(() => {
-        completedChunks.set(chunkIndex, {
-          chunkIndex,
-          text: cleanSentence,
-          audioBase64: null,
-          voiceProvider: "native",
-          speaker: usedSpeaker,
-          tutorName: tutor.name,
-        });
-        flushOrderedChunks();
+      },
+      5500
+    ).then((ttsRes) => {
+      if (ttsRes?.success && ttsRes.audioBase64) {
+        anySarvamAudio = true;
+      }
+      completedChunks.set(chunkIndex, {
+        chunkIndex,
+        text: cleanSpeak,
+        audioBase64: ttsRes?.success ? ttsRes.audioBase64 : null,
+        voiceProvider: ttsRes?.success && ttsRes.audioBase64 ? "sarvam" : "native",
+        speaker: usedSpeaker,
+        tutorName: tutor.name,
+        boardStep,
       });
+      flushOrderedChunks();
+    });
 
     pendingTtsPromises.push(ttsPromise);
   };
 
-  // Regex matching sentence endings (. ! ? । or newline) followed by space or end
+  // Fast clause/sentence extractor for conversational voice mode
   const extractReadySentences = () => {
     while (true) {
-      const match = sentenceBuffer.match(/^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/);
+      // For the VERY FIRST chunk, allow splitting on comma/colon/dash after >= 12 chars for ultra-fast first audio!
+      const pattern =
+        nextChunkIndex === 0
+          ? /^([\s\S]{12,}?[.!?।,:—-]+)(?:\s+|\n|$)/
+          : /^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/;
+      const match = sentenceBuffer.match(pattern);
       if (!match) break;
       const candidate = match[1].trim();
-      // Avoid splitting tiny abbreviations like "Dr." or "e.g." — wait until >= 16 chars
-      if (candidate.length < 16) {
-        const nextBoundary = sentenceBuffer.slice(match[0].length).match(/^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/);
+      if (candidate.length < 12) {
+        const nextBoundary = sentenceBuffer
+          .slice(match[0].length)
+          .match(/^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/);
         if (!nextBoundary) break;
         const combined = (match[0] + nextBoundary[1]).trim();
         sentenceBuffer = sentenceBuffer.slice(match[0].length + nextBoundary[0].length);
-        dispatchSentence(combined);
+        dispatchChunk(combined);
       } else {
         sentenceBuffer = sentenceBuffer.slice(match[0].length);
-        dispatchSentence(candidate);
+        dispatchChunk(candidate);
+      }
+    }
+  };
+
+  const extractBoardLines = () => {
+    while (lineBuffer.includes("\n")) {
+      const nlIdx = lineBuffer.indexOf("\n");
+      const rawLine = lineBuffer.slice(0, nlIdx);
+      lineBuffer = lineBuffer.slice(nlIdx + 1);
+      const parsed = parseBoardStepLine(rawLine);
+      if (parsed) {
+        dispatchChunk(parsed.speak, parsed);
       }
     }
   };
@@ -543,27 +672,54 @@ Never use markdown, asterisks, bullet points, or emojis.`;
   const fullRawReply = await streamGeminiVoice({
     prompt,
     systemInstruction: tutor.systemPrompt,
-    temperature: 0.4,
-    maxOutputTokens: 200,
+    temperature: useBoard ? 0.25 : 0.4,
+    maxOutputTokens: useBoard ? 850 : 220,
+    imageBase64: hasImage ? imageBase64 : null,
+    imageMimeType,
     signal,
     onToken: (delta) => {
       if (signal?.aborted) return;
-      sentenceBuffer += delta;
-      extractReadySentences();
+      if (useBoard) {
+        lineBuffer += delta;
+        extractBoardLines();
+      } else {
+        sentenceBuffer += delta;
+        extractReadySentences();
+      }
     },
   });
 
-  // Flush any remaining trailing text as final sentence chunk
-  if (!signal?.aborted && sentenceBuffer.trim().length > 0) {
-    dispatchSentence(sentenceBuffer.trim());
-    sentenceBuffer = "";
+  // Flush trailing buffer
+  if (!signal?.aborted) {
+    if (useBoard) {
+      if (lineBuffer.trim().length > 0) {
+        const parsed = parseBoardStepLine(lineBuffer.trim());
+        if (parsed) {
+          dispatchChunk(parsed.speak, parsed);
+        } else if (nextChunkIndex === 0 && fullRawReply) {
+          // Graceful fallback if model returned plain prose instead of NDJSON
+          dispatchChunk(fullRawReply, {
+            step: 1,
+            boardTitle: "Step-by-Step Solution",
+            boardContent: fullRawReply,
+            boardType: "step",
+          });
+        }
+        lineBuffer = "";
+      }
+    } else if (sentenceBuffer.trim().length > 0) {
+      dispatchChunk(sentenceBuffer.trim());
+      sentenceBuffer = "";
+    }
   }
 
-  // Wait for all in-flight sentence TTS chunks to complete & emit in order
   await Promise.allSettled(pendingTtsPromises);
   flushOrderedChunks();
 
-  const finalReply = formatDisplayMath((fullRawReply || "").trim());
+  const finalReply =
+    spokenParts.length > 0
+      ? spokenParts.join(" ").trim()
+      : formatDisplayMath((fullRawReply || "").trim());
 
   if (finalReply && !signal?.aborted) {
     session.messages.push({
@@ -572,21 +728,29 @@ Never use markdown, asterisks, bullet points, or emojis.`;
       timestamp: new Date(),
     });
 
-    // Non-blocking harvest log
     harvestAiLog({
       userId: session.userId,
       studentId: session.studentId,
-      taskType: "AI_VOICE_TUTOR_INTERACT",
+      taskType: hasImage ? "AI_VOICE_TUTOR_VISUAL" : "AI_VOICE_TUTOR_INTERACT",
       prompt,
       response: finalReply,
-      metadata: { sessionId, isInterruption, tutorId: tutor.id, subject: session.subject, speaker: usedSpeaker },
+      metadata: {
+        sessionId: session.id,
+        isInterruption,
+        hasImage,
+        boardStepsCount: collectedBoardSteps.length,
+        tutorId: tutor.id,
+        subject: session.subject,
+        speaker: usedSpeaker,
+      },
     }).catch(() => {});
   }
 
   return {
-    sessionId,
+    sessionId: session.id,
     reply: finalReply,
     totalChunks: nextChunkIndex,
+    boardSteps: collectedBoardSteps,
     voiceProvider: anySarvamAudio ? "sarvam" : "native",
     speaker: usedSpeaker,
     isInterruption,

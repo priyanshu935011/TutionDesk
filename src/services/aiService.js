@@ -680,7 +680,9 @@ export async function streamGeminiVoice({
   prompt,
   systemInstruction = "",
   temperature = 0.4,
-  maxOutputTokens = 220,
+  maxOutputTokens = 260,
+  imageBase64 = null,
+  imageMimeType = "image/jpeg",
   onToken,
   signal,
 }) {
@@ -688,19 +690,37 @@ export async function streamGeminiVoice({
   const apiKey = (globalSettings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
 
   if (!apiKey) {
-    const fallback = await callGeminiRaw({ prompt, systemInstruction, temperature, timeout: 15000 });
+    const fallback = await callGeminiRaw({
+      prompt,
+      systemInstruction,
+      temperature,
+      imageBase64,
+      imageMimeType,
+      timeout: 15000,
+    });
     if (fallback && onToken) onToken(fallback);
     return fallback || "";
   }
 
-  const voiceModels = [
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash-lite",
-    "gemini-flash-latest",
-  ];
+  const voiceModels = imageBase64
+    ? ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"]
+    : ["gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash"];
+
+  const userParts = [{ text: prompt || "" }];
+  if (imageBase64) {
+    const cleanB64 = String(imageBase64).replace(/^data:[^;]+;base64,/, "").trim();
+    if (cleanB64) {
+      userParts.push({
+        inlineData: {
+          mimeType: imageMimeType || "image/jpeg",
+          data: cleanB64,
+        },
+      });
+    }
+  }
 
   const payload = {
-    contents: [{ role: "user", parts: [{ text: prompt || "" }] }],
+    contents: [{ role: "user", parts: userParts }],
     generationConfig: {
       temperature,
       maxOutputTokens,
@@ -717,13 +737,19 @@ export async function streamGeminiVoice({
     if (signal?.aborted) return "";
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
+    const attemptController = new AbortController();
+    const connectTimeout = setTimeout(() => attemptController.abort(), 9000);
+    const onParentAbort = () => attemptController.abort();
+    if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
+
     try {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-        signal,
+        signal: attemptController.signal,
       });
+      clearTimeout(connectTimeout);
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => "");
@@ -777,10 +803,14 @@ export async function streamGeminiVoice({
         return fullText.trim();
       }
     } catch (err) {
-      if (err.name === "AbortError" || signal?.aborted) {
+      clearTimeout(connectTimeout);
+      if (signal?.aborted) {
         return "";
       }
       lastErr = err;
+    } finally {
+      clearTimeout(connectTimeout);
+      if (signal) signal.removeEventListener("abort", onParentAbort);
     }
   }
 
@@ -788,7 +818,14 @@ export async function streamGeminiVoice({
   if (lastErr) {
     console.warn("[streamGeminiVoice] Fallback to callGeminiRaw:", lastErr.message);
   }
-  const fallback = await callGeminiRaw({ prompt, systemInstruction, temperature, timeout: 15000 });
+  const fallback = await callGeminiRaw({
+    prompt,
+    systemInstruction,
+    temperature,
+    imageBase64,
+    imageMimeType,
+    timeout: 15000,
+  });
   if (fallback && onToken) onToken(fallback);
   return fallback || "";
 }
