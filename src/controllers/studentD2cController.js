@@ -58,10 +58,11 @@ export const sendDirectStudentOtp = async (req, res) => {
       { expiresIn: "10m" }
     );
 
+    const appSignature = (req.body.appSignature || "").toString().trim();
     if (isEmail) {
       await sendOTPEmail(cleanInput, "Student", otp).catch((e) => console.warn("Email OTP warning:", e.message));
     } else {
-      await sendSMSOTP(cleanPhone, otp).catch((e) => console.warn("SMS OTP warning:", e.message));
+      await sendSMSOTP(cleanPhone, otp, { appSignature }).catch((e) => console.warn("SMS OTP warning:", e.message));
     }
 
     return res.json({

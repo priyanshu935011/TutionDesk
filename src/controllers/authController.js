@@ -1093,12 +1093,13 @@ export const sendLoginOtp = async (req, res) => {
     );
 
     // Send OTP via SMS or Email
+    const appSignature = (req.body.appSignature || "").toString().trim();
     if (isEmail) {
       await sendOTPEmail(rawIdentifier.toLowerCase(), existingUser?.name || "User", otp).catch((mailErr) => {
         console.warn(`[UnifiedAuth] Email OTP warning for ${rawIdentifier}:`, mailErr.message);
       });
     } else {
-      await sendSMSOTP(last10, otp).catch((smsErr) => {
+      await sendSMSOTP(last10, otp, { appSignature }).catch((smsErr) => {
         console.warn(`[UnifiedAuth] SMS OTP warning for ${last10}:`, smsErr.message);
       });
     }

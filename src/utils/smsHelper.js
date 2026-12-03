@@ -59,18 +59,43 @@ export const formatToE164 = (phone) => {
 };
 
 /**
- * Replace placeholders like {otp}, {code}, {OTP} in message template
+ * Sanitize optional Android SMS Retriever 11-char App Signature hash.
  */
-export const buildOtpMessage = (template, otp) => {
-  const tpl = (template || "").trim() || DEFAULT_OTP_TEMPLATE;
-  if (/\{otp\}|\{code\}/i.test(tpl)) {
-    return tpl.replace(/\{otp\}/gi, otp).replace(/\{code\}/gi, otp);
+export const sanitizeAppSignature = (sig) => {
+  if (!sig) return "";
+  const cleaned = String(sig).trim();
+  if (/^[A-Za-z0-9+/=_-]{6,16}$/.test(cleaned)) {
+    return cleaned;
   }
-  return `${tpl} - Code: ${otp}`;
+  return "";
 };
 
 /**
- * Fetch TextBee SMS settings from SystemSetting or process.env
+ * Replace placeholders like {otp}, {code}, {OTP} in message template.
+ * When appSignature is provided, wraps the SMS in Android SMS Retriever format:
+ *   <#> Your ClassTech verification code is 123456. Valid for 5 minutes.
+ *   FA+9qCX9VSu
+ */
+export const buildOtpMessage = (template, otp, appSignature = "") => {
+  const tpl = (template || "").trim() || DEFAULT_OTP_TEMPLATE;
+  let body = /\{otp\}|\{code\}/i.test(tpl)
+    ? tpl.replace(/\{otp\}|\{code\}/gi, otp)
+    : `${tpl} - Code: ${otp}`;
+
+  const cleanSig = sanitizeAppSignature(appSignature);
+  if (cleanSig) {
+    if (!body.startsWith("<#>")) {
+      body = `<#> ${body}`;
+    }
+    if (!body.includes(cleanSig)) {
+      body = `${body}\n${cleanSig}`;
+    }
+  }
+  return body;
+};
+
+/**
+ * Fetch SMS Gateway settings (TextBee & Hanu OTP + active operator) from SystemSetting or process.env
  */
 export const getTextBeeConfig = async () => {
   let dbConfig = null;
@@ -84,22 +109,39 @@ export const getTextBeeConfig = async () => {
       dbConfig = typeof val === "object" ? val : null;
     }
   } catch (err) {
-    console.warn("[TextBee] Could not load DB settings:", err.message);
+    console.warn("[SMSGateway] Could not load DB settings:", err.message);
   }
+
+  const rawOp = (dbConfig?.operator || process.env.SMS_OTP_OPERATOR || "textbee").toString().trim().toLowerCase();
+  const operator = rawOp === "hanuotp" || rawOp === "hanu" ? "hanuotp" : "textbee";
 
   const apiKey = (dbConfig?.apiKey || process.env.TEXTBEE_API_KEY || "").trim();
   const deviceId = (dbConfig?.deviceId || process.env.TEXTBEE_DEVICE_ID || "").trim();
   const messageTemplate = (dbConfig?.messageTemplate || process.env.TEXTBEE_OTP_TEMPLATE || DEFAULT_OTP_TEMPLATE).trim();
   const baseUrl = (dbConfig?.baseUrl || process.env.TEXTBEE_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, "");
+
+  const hanuApiKey = (dbConfig?.hanuApiKey || process.env.HANU_OTP_API_KEY || "").trim();
+  const hanuTemplateId = (dbConfig?.hanuTemplateId || process.env.HANU_OTP_TEMPLATE_ID || "default").trim() || "default";
+  const appSignature = sanitizeAppSignature(dbConfig?.appSignature || process.env.SMS_APP_SIGNATURE || "");
+
   const enabled = dbConfig?.enabled !== false;
+  const isTextBeeConfigured = Boolean(apiKey);
+  const isHanuConfigured = Boolean(hanuApiKey);
+  const isConfigured = operator === "hanuotp" ? isHanuConfigured : isTextBeeConfigured;
 
   return {
+    operator,
     apiKey,
     deviceId,
     messageTemplate,
     baseUrl,
+    hanuApiKey,
+    hanuTemplateId,
+    appSignature,
     enabled,
-    isConfigured: Boolean(apiKey),
+    isTextBeeConfigured,
+    isHanuConfigured,
+    isConfigured,
   };
 };
 
@@ -208,12 +250,65 @@ export const sendCustomSMS = async (phoneNumber, message, options = {}) => {
 };
 
 /**
- * Primary OTP Sender: Sends OTP via TextBee SMS Gateway
- * Supports dynamic message templates and automatic E.164 phone formatting.
+ * Send OTP via Hanu OTP API
+ */
+export const sendHanuOTP = async (phoneNumber, otp, options = {}) => {
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+
+  if (isDummyPhoneNumber(mobileNumber)) {
+    console.warn(`[HanuOTP] Blocked OTP SMS to dummy/placeholder number ${mobileNumber}.`);
+    return {
+      success: false,
+      skipped: true,
+      provider: "blocked_dummy",
+      recipient: formatToE164(mobileNumber),
+      message: "OTP SMS blocked for dummy/placeholder phone number.",
+    };
+  }
+
+  const config = await getTextBeeConfig();
+  const apiKey = (options.apiKey || config.hanuApiKey || "").trim();
+  const templateId = (options.templateId || config.hanuTemplateId || "default").trim() || "default";
+
+  if (!apiKey) {
+    throw new Error("Hanu OTP API key is not configured. Please set it in Super Admin > SMS Gateway.");
+  }
+
+  const hanuUrl = `https://api.hanuotp.in/sms-otp.php?number=${encodeURIComponent(mobileNumber)}&OTP=${encodeURIComponent(otp)}&apikey=${encodeURIComponent(apiKey)}&templatesid=${encodeURIComponent(templateId)}`;
+  console.log(`[HanuOTP] Sending OTP to +91${mobileNumber} (template: ${templateId})...`);
+
+  try {
+    const response = await axios.get(hanuUrl, { timeout: 12000 });
+    logSmsOtpSent(mobileNumber, "hanuotp");
+    return {
+      success: true,
+      provider: "hanuotp",
+      recipient: formatToE164(mobileNumber),
+      data: response.data,
+    };
+  } catch (error) {
+    const errorMsg =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Failed to deliver OTP via Hanu OTP.";
+    console.error(`[HanuOTP] Failed to send OTP to +91${mobileNumber}:`, errorMsg);
+    throw new Error(errorMsg);
+  }
+};
+
+/**
+ * Primary OTP Sender: Dispatches OTP via the Super Admin selected operator (TextBee or Hanu OTP).
+ * Supports dynamic message templates, Android SMS Retriever appSignature, and automatic E.164 formatting.
  *
  * @param {string} phoneNumber - 10-digit mobile number or full international format
  * @param {string} otp - 6-digit OTP code
- * @param {object|string} [optionsOrTemplate] - Optional custom message template or options
+ * @param {object|string} [optionsOrTemplate] - Optional custom template string or { template, appSignature }
  */
 export const sendSMSOTP = async (phoneNumber, otp, optionsOrTemplate = {}) => {
   const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
@@ -235,15 +330,49 @@ export const sendSMSOTP = async (phoneNumber, otp, optionsOrTemplate = {}) => {
   }
 
   const config = await getTextBeeConfig();
+  if (config.enabled === false) {
+    throw new Error("SMS Gateway dispatch is currently paused in Super Admin settings.");
+  }
+
   const template =
     typeof optionsOrTemplate === "string"
       ? optionsOrTemplate
       : optionsOrTemplate?.template || config.messageTemplate;
+  const appSignature =
+    typeof optionsOrTemplate === "object" && optionsOrTemplate?.appSignature
+      ? optionsOrTemplate.appSignature
+      : config.appSignature;
 
-  const finalMessage = buildOtpMessage(template, otp);
+  const finalMessage = buildOtpMessage(template, otp, appSignature);
 
-  // 1. Try sending via TextBee if configured
-  if (config.isConfigured && config.enabled !== false) {
+  // Route based on Super Admin selected operator: "hanuotp" vs "textbee"
+  if (config.operator === "hanuotp") {
+    if (config.isHanuConfigured) {
+      try {
+        return await sendHanuOTP(mobileNumber, otp, {
+          apiKey: config.hanuApiKey,
+          templateId: config.hanuTemplateId,
+        });
+      } catch (hanuErr) {
+        console.error("[sendSMSOTP] Hanu OTP failed:", hanuErr.message);
+        if (config.isTextBeeConfigured) {
+          console.warn("[sendSMSOTP] Falling back to TextBee SMS Gateway...");
+          const res = await sendCustomSMS(phoneNumber, finalMessage, {
+            apiKey: config.apiKey,
+            deviceId: config.deviceId,
+            baseUrl: config.baseUrl,
+          });
+          logSmsOtpSent(mobileNumber, "textbee");
+          return res;
+        }
+        throw hanuErr;
+      }
+    }
+    throw new Error("Hanu OTP is selected as the active operator, but its API Key is not configured in Super Admin > SMS Gateway.");
+  }
+
+  // Default operator: TextBee
+  if (config.isTextBeeConfigured) {
     try {
       const res = await sendCustomSMS(phoneNumber, finalMessage, {
         apiKey: config.apiKey,
@@ -254,32 +383,27 @@ export const sendSMSOTP = async (phoneNumber, otp, optionsOrTemplate = {}) => {
       return res;
     } catch (textbeeErr) {
       console.error("[sendSMSOTP] TextBee gateway failed:", textbeeErr.message);
-
-      // If Hanu OTP fallback key is explicitly defined in environment, attempt secondary fallback
-      if (process.env.HANU_OTP_API_KEY) {
+      if (config.isHanuConfigured) {
         console.warn("[sendSMSOTP] Falling back to secondary Hanu OTP API...");
         try {
-          const hanuUrl = `https://api.hanuotp.in/sms-otp.php?number=${mobileNumber}&OTP=${otp}&apikey=${process.env.HANU_OTP_API_KEY}&templatesid=default`;
-          const hanuRes = await axios.get(hanuUrl, { timeout: 10000 });
-          logSmsOtpSent(mobileNumber, "hanu");
-          return hanuRes.data;
+          return await sendHanuOTP(mobileNumber, otp, {
+            apiKey: config.hanuApiKey,
+            templateId: config.hanuTemplateId,
+          });
         } catch (_) {}
       }
-
       throw textbeeErr;
     }
   }
 
-  // 2. If TextBee is not configured, check for Hanu OTP fallback
-  if (process.env.HANU_OTP_API_KEY) {
-    console.warn("[sendSMSOTP] TextBee not configured, using HANU_OTP_API_KEY fallback...");
-    const apiKey = process.env.HANU_OTP_API_KEY;
-    const url = `https://api.hanuotp.in/sms-otp.php?number=${mobileNumber}&OTP=${otp}&apikey=${apiKey}&templatesid=default`;
-    const response = await axios.get(url, { timeout: 10000 });
-    logSmsOtpSent(mobileNumber, "hanu");
-    return response.data;
+  // If TextBee is not configured but Hanu OTP is available
+  if (config.isHanuConfigured) {
+    console.warn("[sendSMSOTP] TextBee not configured, using Hanu OTP fallback...");
+    return await sendHanuOTP(mobileNumber, otp, {
+      apiKey: config.hanuApiKey,
+      templateId: config.hanuTemplateId,
+    });
   }
 
-  // If neither is configured, throw clear actionable message for super admin
-  throw new Error("SMS Gateway is not configured. Please configure your TextBee API Key and Device ID in Super Admin.");
+  throw new Error("SMS Gateway is not configured. Please configure TextBee or Hanu OTP in Super Admin.");
 };

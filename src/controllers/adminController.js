@@ -44,7 +44,7 @@ import SalesTerritory from "../models/SalesTerritory.js";
 import AiUsageLog from "../models/AiUsageLog.js";
 import SmsOtpLog from "../models/SmsOtpLog.js";
 import { getInstituteAiDetails } from "../services/aiService.js";
-import { getTextBeeConfig, sendCustomSMS, fetchTextBeeDevices } from "../utils/smsHelper.js";
+import { getTextBeeConfig, sendCustomSMS, sendHanuOTP, fetchTextBeeDevices } from "../utils/smsHelper.js";
 
 const getAdminEmails = async () => {
   try {
@@ -2017,29 +2017,66 @@ export const getTextBeeSettings = async (req, res) => {
     return res.json({
       success: true,
       settings: {
+        operator: config.operator || "textbee",
         apiKey: config.apiKey || "",
         deviceId: config.deviceId || "",
         messageTemplate: config.messageTemplate || "Your ClassTech verification code is {otp}. Valid for 5 minutes.",
         baseUrl: config.baseUrl || "https://api.textbee.dev/api/v1",
+        hanuApiKey: config.hanuApiKey || "",
+        hanuTemplateId: config.hanuTemplateId || "default",
+        appSignature: config.appSignature || "",
         enabled: config.enabled !== false,
         isConfigured: config.isConfigured,
+        isTextBeeConfigured: config.isTextBeeConfigured,
+        isHanuConfigured: config.isHanuConfigured,
       },
     });
   } catch (error) {
     console.error("getTextBeeSettings error:", error);
-    return res.status(500).json({ success: false, message: "Could not fetch TextBee settings" });
+    return res.status(500).json({ success: false, message: "Could not fetch SMS Gateway settings" });
   }
 };
 
 export const updateTextBeeSettings = async (req, res) => {
   try {
-    const { apiKey, deviceId, messageTemplate, baseUrl, enabled } = req.body;
+    const {
+      operator,
+      apiKey,
+      deviceId,
+      messageTemplate,
+      baseUrl,
+      hanuApiKey,
+      hanuTemplateId,
+      appSignature,
+      enabled,
+    } = req.body;
+
     let setting = await SystemSetting.findOne({ key: "textbee_sms_settings" });
+    const prev = setting?.value && typeof setting.value === "object" ? setting.value : {};
+    const normalizedOp =
+      String(operator || prev.operator || "textbee").trim().toLowerCase() === "hanuotp"
+        ? "hanuotp"
+        : "textbee";
+
     const updatedValue = {
-      apiKey: (apiKey || "").trim(),
-      deviceId: (deviceId || "").trim(),
-      messageTemplate: (messageTemplate || "Your ClassTech verification code is {otp}. Valid for 5 minutes.").trim(),
-      baseUrl: (baseUrl || "https://api.textbee.dev/api/v1").trim().replace(/\/+$/, ""),
+      operator: normalizedOp,
+      apiKey: (apiKey !== undefined ? apiKey : prev.apiKey || "").trim(),
+      deviceId: (deviceId !== undefined ? deviceId : prev.deviceId || "").trim(),
+      messageTemplate: (
+        messageTemplate !== undefined
+          ? messageTemplate
+          : prev.messageTemplate || "Your ClassTech verification code is {otp}. Valid for 5 minutes."
+      ).trim(),
+      baseUrl: (
+        baseUrl !== undefined ? baseUrl : prev.baseUrl || "https://api.textbee.dev/api/v1"
+      )
+        .trim()
+        .replace(/\/+$/, ""),
+      hanuApiKey: (hanuApiKey !== undefined ? hanuApiKey : prev.hanuApiKey || "").trim(),
+      hanuTemplateId: (
+        hanuTemplateId !== undefined ? hanuTemplateId : prev.hanuTemplateId || "default"
+      ).trim() || "default",
+      appSignature: (appSignature !== undefined ? appSignature : prev.appSignature || "").trim(),
       enabled: enabled !== false,
     };
 
@@ -2050,27 +2087,44 @@ export const updateTextBeeSettings = async (req, res) => {
       setting = await SystemSetting.create({
         key: "textbee_sms_settings",
         value: updatedValue,
-        description: "TextBee SMS gateway credentials and configuration for sending OTPs and alerts",
+        description: "SMS OTP gateway operator (TextBee / Hanu OTP) and credentials configuration",
       });
     }
 
     return res.json({
       success: true,
-      message: "TextBee SMS settings saved successfully!",
+      message: `SMS Gateway settings saved! Active operator: ${normalizedOp === "hanuotp" ? "Hanu OTP" : "TextBee"}.`,
       settings: setting.value,
     });
   } catch (error) {
     console.error("updateTextBeeSettings error:", error);
-    return res.status(500).json({ success: false, message: "Could not save TextBee settings" });
+    return res.status(500).json({ success: false, message: "Could not save SMS Gateway settings" });
   }
 };
 
 export const sendTextBeeTestSms = async (req, res) => {
   try {
-    const { phone, message, apiKey, deviceId } = req.body;
+    const { phone, message, apiKey, deviceId, operator, hanuApiKey, hanuTemplateId } = req.body;
     if (!phone) {
       return res.status(400).json({ success: false, message: "Recipient mobile number is required." });
     }
+
+    const config = await getTextBeeConfig();
+    const activeOp = String(operator || config.operator || "textbee").trim().toLowerCase();
+
+    if (activeOp === "hanuotp") {
+      const testOtp = Math.floor(100000 + Math.random() * 900000).toString();
+      const result = await sendHanuOTP(phone, testOtp, {
+        apiKey: hanuApiKey || config.hanuApiKey,
+        templateId: hanuTemplateId || config.hanuTemplateId,
+      });
+      return res.json({
+        success: true,
+        message: `Test OTP (${testOtp}) successfully sent via Hanu OTP to ${result.recipient}!`,
+        data: result.data,
+      });
+    }
+
     const testMsg = (message || "Hello from ClassTech! This is a test SMS from TextBee SMS Gateway.").trim();
     const result = await sendCustomSMS(phone, testMsg, { apiKey, deviceId });
 
@@ -2083,7 +2137,7 @@ export const sendTextBeeTestSms = async (req, res) => {
     console.error("sendTextBeeTestSms error:", error.message);
     return res.status(500).json({
       success: false,
-      message: error.message || "Failed to send test SMS via TextBee.",
+      message: error.message || "Failed to send test SMS.",
     });
   }
 };
