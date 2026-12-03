@@ -1,7 +1,12 @@
 import StreakTask from "../models/StreakTask.js";
 import Badge from "../models/Badge.js";
 import Student from "../models/Student.js";
-import { getStudentStreaksAndBadges, seedDefaultStreakData } from "../services/streakService.js";
+import {
+  getStudentStreaksAndBadges,
+  recordStudentActivity,
+  resolveCanonicalStreakStudentId,
+  seedDefaultStreakData,
+} from "../services/streakService.js";
 
 // ============================================================================
 // STUDENT ENDPOINTS
@@ -12,25 +17,11 @@ import { getStudentStreaksAndBadges, seedDefaultStreakData } from "../services/s
  */
 export const getStudentStreaks = async (req, res) => {
   try {
-    let studentId = req.user?._id || req.user?.id;
-
-    // Optional query or body override if authorized
-    if (req.query.studentId && (req.user?.role === "super_admin" || req.user?.role === "teacher")) {
-      studentId = req.query.studentId;
-    }
+    let studentId = await resolveCanonicalStreakStudentId(req);
 
     if (!studentId) {
-      // Find fallback student if student token has enrollmentNumber or email
-      if (req.user?.enrollmentNumber) {
-        const s = await Student.findOne({ enrollmentNumber: req.user.enrollmentNumber });
-        if (s) studentId = s._id;
-      }
-    }
-
-    if (!studentId) {
-      // Create or fallback to default student representation
       const defaultStudent = await Student.findOne().sort({ createdAt: -1 });
-      if (defaultStudent) studentId = defaultStudent._id;
+      if (defaultStudent) studentId = String(defaultStudent._id);
     }
 
     if (!studentId) {
@@ -48,6 +39,31 @@ export const getStudentStreaks = async (req, res) => {
       success: false,
       message: "Failed to fetch streak data",
       error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/student-portal/streaks/record & /api/student-d2c/streaks/record
+ * Record client-side activity (e.g. watched video, attended class) & return gamification events.
+ */
+export const recordStudentStreakActivity = async (req, res) => {
+  try {
+    const studentId = await resolveCanonicalStreakStudentId(req);
+    if (!studentId) {
+      return res.status(401).json({ success: false, message: "Student not identified" });
+    }
+    const metrics = req.body?.metrics || req.body || {};
+    const gamification = await recordStudentActivity(studentId, metrics);
+    return res.status(200).json({
+      success: true,
+      gamification,
+    });
+  } catch (error) {
+    console.error("[StreakController] recordStudentStreakActivity error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to record streak activity",
     });
   }
 };

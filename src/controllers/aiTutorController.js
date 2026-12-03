@@ -38,13 +38,16 @@ export async function startSession(req, res) {
       previousDurationSeconds,
     });
 
-    // Credit student streak task for voice tutor activity
+    // Credit student streak & badges for voice tutor activity
+    let gamification = null;
     const activeStudentId = studentId || userId;
     if (activeStudentId && activeStudentId !== "guest_student") {
-      recordStudentActivity(activeStudentId, { voiceTutorInteractions: 1 }).catch(() => {});
+      try {
+        gamification = await recordStudentActivity(req, { voiceTutorInteractions: 1 });
+      } catch (_) {}
     }
 
-    return res.json({ success: true, session });
+    return res.json({ success: true, session, gamification });
   } catch (error) {
     return res.status(error.status || 500).json({
       success: false,
@@ -79,13 +82,16 @@ export async function interact(req, res) {
       sessionMeta: sessionMeta || {},
     });
 
-    // Credit student streak task for voice tutor activity
+    // Credit student streak & badges for voice tutor interaction
+    let gamification = null;
     const activeStudentId = req.user?.studentId || req.user?.id || req.body?.studentId || req.body?.userId;
     if (activeStudentId && activeStudentId !== "guest_student") {
-      recordStudentActivity(activeStudentId, { voiceTutorInteractions: 1 }).catch(() => {});
+      try {
+        gamification = await recordStudentActivity(req, { voiceTutorInteractions: 1 });
+      } catch (_) {}
     }
 
-    return res.json({ success: true, ...response });
+    return res.json({ success: true, ...response, gamification });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, message: error.message });
   }

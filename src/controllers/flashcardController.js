@@ -164,14 +164,21 @@ export const submitCardReview = async (req, res) => {
       sessionId,
     });
 
-    // Automatically credit student daily streak & revision cards metric
-    recordStudentActivity(userId, { revisionCardsReviewed: 1 }).catch((e) => {
+    // Automatically credit student daily streak, revision cards & badges
+    let gamification = null;
+    try {
+      gamification = await recordStudentActivity(req, {
+        revisionCardsReviewed: 1,
+        questionsSolved: 1,
+      });
+    } catch (e) {
       console.warn("[Flashcards] recordStudentActivity notice:", e.message);
-    });
+    }
 
     return res.json({
       success: true,
       data: result,
+      gamification,
     });
   } catch (error) {
     console.error("[Flashcards] submitCardReview error:", error);

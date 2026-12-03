@@ -20,7 +20,7 @@ import {
   updateStudentProfile,
   uploadStudentProfilePicture,
 } from "../controllers/studentAuthController.js";
-import { getStudentStreaks } from "../controllers/streakController.js";
+import { getStudentStreaks, recordStudentStreakActivity } from "../controllers/streakController.js";
 import { getStudentStudyAnalytics } from "../controllers/studentD2cController.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
 
@@ -45,6 +45,7 @@ router.get("/videos", getStudentVideos);
 router.get("/fee-payment", getStudentFeePayment);
 router.get("/dashboard", getStudentPortalData);
 router.get("/streaks", getStudentStreaks);
+router.post("/streaks/record", recordStudentStreakActivity);
 router.get("/study-analytics", getStudentStudyAnalytics);
 router.get("/notes/:id/download", downloadStudentNote);
 router.get("/notifications", getStudentNotifications);

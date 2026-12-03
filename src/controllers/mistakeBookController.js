@@ -9,6 +9,7 @@ import {
 } from "../services/mistakeBookService.js";
 import { supabase } from "../utils/supabase.js";
 import Student from "../models/Student.js";
+import { recordStudentActivity } from "../services/streakService.js";
 
 function getUserIdFromReq(req) {
   return (
@@ -364,7 +365,12 @@ export const submitRetest = async (req, res) => {
       feedbackNotes,
     });
 
-    return res.json({ success: true, data: result });
+    let gamification = null;
+    try {
+      gamification = await recordStudentActivity(req, { questionsSolved: 1 });
+    } catch (_) {}
+
+    return res.json({ success: true, data: result, gamification });
   } catch (error) {
     console.error("[MistakeBook] submitRetest error:", error);
     return res.status(500).json({ success: false, message: error.message });

@@ -29,7 +29,7 @@ import {
   updateAdminTierLimits,
   getStudentStudyAnalytics,
 } from "../controllers/studentD2cController.js";
-import { getStudentStreaks } from "../controllers/streakController.js";
+import { getStudentStreaks, recordStudentStreakActivity } from "../controllers/streakController.js";
 
 const router = express.Router();
 
@@ -39,6 +39,7 @@ router.post("/auth/verify-otp", verifyDirectStudentOtp);
 
 // Streaks & Badges (IST timezone)
 router.get("/streaks", optionalAuth, getStudentStreaks);
+router.post("/streaks/record", optionalAuth, recordStudentStreakActivity);
 
 // Study Analytics (Performance, Accuracy, Score history)
 router.get("/study-analytics", optionalAuth, getStudentStudyAnalytics);

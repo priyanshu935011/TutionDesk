@@ -48,14 +48,22 @@ export const solveDoubt = async (req, res) => {
       studentNotes,
     });
 
-    // Credit student streak & doubt solver metric
+    // Credit student streak, doubt solver & badges
+    let gamification = null;
     if (userId && userId !== "guest_student") {
-      recordStudentActivity(userId, { doubtsSolved: 1, doubtsAsked: 1 }).catch(() => {});
+      try {
+        gamification = await recordStudentActivity(req, {
+          doubtsSolved: 1,
+          doubtsAsked: 1,
+          questionsSolved: 1,
+        });
+      } catch (_) {}
     }
 
     return res.status(201).json({
       success: true,
       data: result,
+      gamification,
       message: "Doubt solved successfully",
     });
   } catch (error) {

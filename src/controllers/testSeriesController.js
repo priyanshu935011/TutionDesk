@@ -1906,12 +1906,14 @@ export const submitStudentTest = async (req, res) => {
       await clearCachePattern(`student:test_series:*`);
     } catch (_) {}
 
-    // Automatically record student streak activity in IST
+    // Automatically record student streak activity & evaluate badges in IST
+    let gamification = null;
     try {
       const { recordStudentActivity } = await import("../services/streakService.js");
-      await recordStudentActivity(student._id, {
+      gamification = await recordStudentActivity(student._id, {
         testsCompleted: 1,
-        questionsSolved: evaluatedAnswers.length || (test.questions || []).length || 1,
+        questionsSolved: correctCount + wrongCount || evaluatedAnswers.length || (test.questions || []).length || 1,
+        highScoreTests: percentage >= 90 ? 1 : 0,
       });
     } catch (streakErr) {
       console.warn("Could not record streak for test attempt:", streakErr.message);
@@ -1960,6 +1962,7 @@ export const submitStudentTest = async (req, res) => {
 
     res.json({
       message: "Test submitted successfully",
+      gamification,
       result: {
         attemptId: attempt._id,
         testTitle: test.title,

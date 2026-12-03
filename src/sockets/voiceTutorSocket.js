@@ -147,9 +147,14 @@ export function registerVoiceTutorSocket(io) {
 
         if (abortController.signal.aborted) return;
 
-        // Record student daily streak task asynchronously
+        // Record student daily streak task & evaluate badges
+        let gamification = null;
         if (currentStudentId && currentStudentId !== "guest_student") {
-          recordStudentActivity(currentStudentId, { voiceTutorInteractions: 1 }).catch(() => {});
+          try {
+            gamification = await recordStudentActivity(currentStudentId, {
+              voiceTutorInteractions: 1,
+            });
+          } catch (_) {}
         }
 
         // Notify client that all chunks for this turn have been streamed
@@ -159,6 +164,7 @@ export function registerVoiceTutorSocket(io) {
           reply: result.reply,
           totalChunks: result.totalChunks,
           boardSteps: result.boardSteps || [],
+          gamification,
           voiceProvider: result.voiceProvider || "native",
           speaker: result.speaker,
           isInterruption,

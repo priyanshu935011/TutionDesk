@@ -1,10 +1,66 @@
 import StreakTask from "../models/StreakTask.js";
 import Badge from "../models/Badge.js";
+import Student from "../models/Student.js";
 import StudentStreak from "../models/StudentStreak.js";
 import TestSeriesAttempt from "../models/TestSeriesAttempt.js";
 import VideoWatchLog from "../models/VideoWatchLog.js";
 import AiDoubtHistory from "../models/AiDoubtHistory.js";
 import { supabase } from "../utils/supabase.js";
+
+/**
+ * Resolve any request or raw user/student ID to a single canonical Student._id string
+ * so all activity recorders and GET /streaks ALWAYS share the exact same student_streaks row.
+ */
+export const resolveCanonicalStreakStudentId = async (reqOrId) => {
+  if (!reqOrId) return null;
+
+  // Case 1: Express req object
+  if (typeof reqOrId === "object" && (reqOrId.user || reqOrId.student || reqOrId.headers || reqOrId.query)) {
+    const req = reqOrId;
+    if (req.query?.studentId && (req.user?.role === "super_admin" || req.user?.role === "teacher")) {
+      return String(req.query.studentId);
+    }
+    const directStudentId = req.student?._id || req.student?.id || req.studentId || req.user?.studentId;
+    if (directStudentId && String(directStudentId) !== "guest_student") {
+      return String(directStudentId);
+    }
+
+    const candidateId = req.user?._id || req.user?.id || req.headers?.["x-student-id"] || req.headers?.["x-user-id"];
+    if (candidateId) {
+      try {
+        const directStudent = await Student.findById(candidateId).select("_id");
+        if (directStudent?._id) return String(directStudent._id);
+      } catch (_) {}
+    }
+
+    // Try matching linked Student doc by enrollmentNumber, email, or phone
+    try {
+      const orConds = [];
+      if (req.user?.enrollmentNumber) orConds.push({ enrollmentNumber: String(req.user.enrollmentNumber).trim() });
+      if (req.user?.email) orConds.push({ email: String(req.user.email).trim().toLowerCase() });
+      const rawPhone = String(req.user?.phone || "").replace(/\D/g, "");
+      const last10 = rawPhone.length >= 10 ? rawPhone.slice(-10) : "";
+      if (last10) {
+        orConds.push({ phone: last10 }, { phone: `+91${last10}` }, { parentPhone: last10 });
+      }
+      if (orConds.length > 0) {
+        const matched = await Student.findOne({ $or: orConds }).select("_id");
+        if (matched?._id) return String(matched._id);
+      }
+    } catch (_) {}
+
+    return candidateId ? String(candidateId) : null;
+  }
+
+  // Case 2: Raw ID string / ObjectId
+  const raw = String(reqOrId).trim();
+  if (!raw || raw === "guest_student") return null;
+  try {
+    const directStudent = await Student.findById(raw).select("_id");
+    if (directStudent?._id) return String(directStudent._id);
+  } catch (_) {}
+  return raw;
+};
 
 /**
  * Returns current date formatted as YYYY-MM-DD in India Standard Time (Asia/Kolkata).
@@ -210,11 +266,169 @@ export const seedDefaultStreakData = async () => {
 };
 
 /**
- * Record an activity performed by student today in IST and update streak.
+ * Persist StudentStreak document reliably (handles Supabase JSONB array updates).
  */
-export const recordStudentActivity = async (studentId, metrics = {}) => {
+const persistStreakDoc = async (streakDoc) => {
+  if (!streakDoc) return;
+  try {
+    if (typeof streakDoc.markModified === "function") {
+      streakDoc.markModified("activityHistory");
+      streakDoc.markModified("unlockedBadges");
+    }
+    if (typeof streakDoc.save === "function") {
+      await streakDoc.save();
+    }
+    if (streakDoc._id) {
+      await StudentStreak.updateOne(
+        { _id: streakDoc._id },
+        {
+          $set: {
+            currentStreak: streakDoc.currentStreak || 0,
+            longestStreak: streakDoc.longestStreak || 0,
+            lastActiveDateIST: streakDoc.lastActiveDateIST || "",
+            activityHistory: streakDoc.activityHistory || [],
+            unlockedBadges: streakDoc.unlockedBadges || [],
+          },
+        }
+      ).catch(() => {});
+    }
+  } catch (err) {
+    console.warn("[StreakService] persistStreakDoc warning:", err.message);
+  }
+};
+
+/**
+ * Compute real lifetime metrics (combining activityHistory + DB attempts) and unlock any newly earned badges.
+ */
+const evaluateAndUnlockBadges = async (streakDoc, canonicalStudentId) => {
+  let lifetimeQuestions = 0;
+  let lifetimeTests = 0;
+  let lifetimeClasses = 0;
+  let lifetimeRevisionCards = 0;
+  let lifetimeVoiceTutor = 0;
+  let lifetimeDoubts = 0;
+  let lifetimeHighScoreTests = 0;
+
+  for (const hist of streakDoc.activityHistory || []) {
+    const m = hist?.taskMetrics || {};
+    lifetimeQuestions += Number(m.questionsSolved || 0);
+    lifetimeTests += Number(m.testsCompleted || 0);
+    lifetimeClasses += Number(m.classesAttended || 0) + Number(m.videosWatched || 0);
+    lifetimeRevisionCards += Number(m.revisionCardsReviewed || 0);
+    lifetimeVoiceTutor += Number(m.voiceTutorInteractions || 0);
+    lifetimeDoubts += Math.max(Number(m.doubtsSolved || 0), Number(m.doubtsAsked || 0));
+    lifetimeHighScoreTests += Number(m.highScoreTests || 0);
+  }
+
+  // Augment with real DB lifetime totals so existing past tests/attempts count too
+  try {
+    const allAttempts = await TestSeriesAttempt.find({
+      $or: [{ student: canonicalStudentId }, { student_id: canonicalStudentId }],
+    }).lean();
+    if (Array.isArray(allAttempts) && allAttempts.length > 0) {
+      lifetimeTests = Math.max(lifetimeTests, allAttempts.length);
+      let dbTotalQs = 0;
+      let dbHighScores = 0;
+      for (const att of allAttempts) {
+        const pct = Number(att.percentage || 0);
+        if (pct >= 90) dbHighScores++;
+        dbTotalQs += Array.isArray(att.answers)
+          ? att.answers.length
+          : Number(att.attemptedQuestions || att.totalQuestions || 0);
+      }
+      lifetimeQuestions = Math.max(lifetimeQuestions, dbTotalQs);
+      lifetimeHighScoreTests = Math.max(lifetimeHighScoreTests, dbHighScores);
+    }
+  } catch (_) {}
+
+  const allBadges = await Badge.find({ isActive: true }).sort({ sortOrder: 1 }).lean();
+  const unlockedBadgeMap = new Map();
+  for (const ub of streakDoc.unlockedBadges || []) {
+    if (ub?.badgeId) {
+      unlockedBadgeMap.set(String(ub.badgeId), ub.unlockedAt || new Date());
+    }
+  }
+
+  const newlyUnlockedBadges = [];
+  const badgePayload = allBadges.map((badge) => {
+    let currentValue = 0;
+    switch (badge.criteriaType) {
+      case "streak_days":
+        currentValue = Math.max(streakDoc.currentStreak || 0, streakDoc.longestStreak || 0);
+        break;
+      case "revision_cards":
+      case "revision_cards_reviewed":
+        currentValue = lifetimeRevisionCards;
+        break;
+      case "voice_tutor":
+      case "voice_tutor_sessions":
+        currentValue = lifetimeVoiceTutor;
+        break;
+      case "doubt_solver":
+      case "doubts_solved":
+        currentValue = lifetimeDoubts;
+        break;
+      case "questions_solved":
+        currentValue = lifetimeQuestions;
+        break;
+      case "tests_completed":
+        currentValue = lifetimeTests;
+        break;
+      case "classes_attended":
+        currentValue = lifetimeClasses;
+        break;
+      case "score_percentage":
+        currentValue = lifetimeHighScoreTests;
+        break;
+      default:
+        currentValue = streakDoc.currentStreak || 0;
+    }
+
+    const targetVal = Math.max(1, Number(badge.targetValue) || 1);
+    const alreadyUnlocked = unlockedBadgeMap.has(String(badge._id));
+    const isUnlocked = alreadyUnlocked || currentValue >= targetVal;
+
+    const badgeSummary = {
+      _id: badge._id,
+      id: String(badge._id),
+      title: badge.title,
+      description: badge.description,
+      symbol: badge.symbol || badge.fontAwesomeCode || "fa-award",
+      fontAwesomeCode: badge.fontAwesomeCode || badge.symbol || "fa-award",
+      backgroundColor: badge.backgroundColor || "#8B5CF6",
+      criteriaType: badge.criteriaType,
+      targetValue: targetVal,
+      currentValue,
+      progress: Math.min(1.0, Number((currentValue / targetVal).toFixed(2))),
+      badgeTier: badge.badgeTier || "Gold",
+      isUnlocked,
+    };
+
+    if (isUnlocked && !alreadyUnlocked) {
+      streakDoc.unlockedBadges.push({
+        badgeId: badge._id,
+        unlockedAt: new Date(),
+        criteriaValueAtUnlock: currentValue,
+      });
+      unlockedBadgeMap.set(String(badge._id), new Date());
+      newlyUnlockedBadges.push(badgeSummary);
+    }
+
+    return badgeSummary;
+  });
+
+  return { badgePayload, newlyUnlockedBadges };
+};
+
+/**
+ * Record an activity performed by student today in IST, update tasks/streak/badges,
+ * and return a structured gamification celebration payload for instant UI pop-ups.
+ */
+export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
+  const studentId = await resolveCanonicalStreakStudentId(studentIdOrReq);
   if (!studentId) return null;
   try {
+    await seedDefaultStreakData();
     const todayStrIST = getDateInIST();
     let streakDoc = null;
     try {
@@ -223,22 +437,37 @@ export const recordStudentActivity = async (studentId, metrics = {}) => {
 
     if (!streakDoc) {
       try {
-        streakDoc = await StudentStreak.create({ studentId, activityHistory: [] });
+        streakDoc = await StudentStreak.create({
+          studentId,
+          currentStreak: 0,
+          longestStreak: 0,
+          activityHistory: [],
+          unlockedBadges: [],
+        });
       } catch (_) {
         try {
-          streakDoc = new StudentStreak({ studentId, activityHistory: [] });
+          streakDoc = new StudentStreak({
+            studentId,
+            currentStreak: 0,
+            longestStreak: 0,
+            activityHistory: [],
+            unlockedBadges: [],
+          });
         } catch (_) {
-          streakDoc = { studentId, activityHistory: [], save: async () => {} };
+          streakDoc = {
+            studentId,
+            currentStreak: 0,
+            longestStreak: 0,
+            activityHistory: [],
+            unlockedBadges: [],
+            save: async () => {},
+          };
         }
       }
     }
 
-    if (!streakDoc) {
-      streakDoc = { studentId, activityHistory: [], save: async () => {} };
-    }
-    if (!Array.isArray(streakDoc.activityHistory)) {
-      streakDoc.activityHistory = [];
-    }
+    if (!Array.isArray(streakDoc.activityHistory)) streakDoc.activityHistory = [];
+    if (!Array.isArray(streakDoc.unlockedBadges)) streakDoc.unlockedBadges = [];
 
     let todayEntry = streakDoc.activityHistory.find((a) => a && a.dateIST === todayStrIST);
     if (!todayEntry) {
@@ -250,6 +479,7 @@ export const recordStudentActivity = async (studentId, metrics = {}) => {
           classesAttended: 0,
           questionsSolved: 0,
           testsCompleted: 0,
+          highScoreTests: 0,
           videosWatched: 0,
           doubtsAsked: 0,
           doubtsSolved: 0,
@@ -260,22 +490,44 @@ export const recordStudentActivity = async (studentId, metrics = {}) => {
       streakDoc.activityHistory.push(todayEntry);
     }
 
-    if (!todayEntry.taskMetrics) {
-      todayEntry.taskMetrics = {};
-    }
+    if (!todayEntry.taskMetrics) todayEntry.taskMetrics = {};
+
+    const prevCompletedSet = new Set((todayEntry.completedTasks || []).map((id) => String(id)));
+    const previousStreak = Number(streakDoc.currentStreak || 0);
 
     if (metrics.classesAttended) todayEntry.taskMetrics.classesAttended = (todayEntry.taskMetrics.classesAttended || 0) + (Number(metrics.classesAttended) || 0);
     if (metrics.questionsSolved) todayEntry.taskMetrics.questionsSolved = (todayEntry.taskMetrics.questionsSolved || 0) + (Number(metrics.questionsSolved) || 0);
     if (metrics.testsCompleted) todayEntry.taskMetrics.testsCompleted = (todayEntry.taskMetrics.testsCompleted || 0) + (Number(metrics.testsCompleted) || 0);
+    if (metrics.highScoreTests) todayEntry.taskMetrics.highScoreTests = (todayEntry.taskMetrics.highScoreTests || 0) + (Number(metrics.highScoreTests) || 0);
     if (metrics.videosWatched) todayEntry.taskMetrics.videosWatched = (todayEntry.taskMetrics.videosWatched || 0) + (Number(metrics.videosWatched) || 0);
     if (metrics.doubtsAsked) todayEntry.taskMetrics.doubtsAsked = (todayEntry.taskMetrics.doubtsAsked || 0) + (Number(metrics.doubtsAsked) || 0);
     if (metrics.doubtsSolved) todayEntry.taskMetrics.doubtsSolved = (todayEntry.taskMetrics.doubtsSolved || 0) + (Number(metrics.doubtsSolved) || 0);
     if (metrics.revisionCardsReviewed) todayEntry.taskMetrics.revisionCardsReviewed = (todayEntry.taskMetrics.revisionCardsReviewed || 0) + (Number(metrics.revisionCardsReviewed) || 0);
     if (metrics.voiceTutorInteractions) todayEntry.taskMetrics.voiceTutorInteractions = (todayEntry.taskMetrics.voiceTutorInteractions || 0) + (Number(metrics.voiceTutorInteractions) || 0);
 
-    await evaluateTasksAndStreaks(streakDoc, todayEntry);
-    await streakDoc.save();
-    return streakDoc;
+    const { streakIncreased, activeTasks, newlyCompletedTasks } = await evaluateTasksAndStreaks(
+      streakDoc,
+      todayEntry,
+      prevCompletedSet
+    );
+    const { newlyUnlockedBadges } = await evaluateAndUnlockBadges(streakDoc, studentId);
+    await persistStreakDoc(streakDoc);
+
+    const { days: weekDays, todayIndex } = getWeekDaysInIST(streakDoc);
+
+    return {
+      streakIncreased,
+      previousStreak,
+      currentStreak: streakDoc.currentStreak || 0,
+      longestStreak: streakDoc.longestStreak || 0,
+      todayDateIST: todayStrIST,
+      todayIndex,
+      weekDays,
+      completedTasksCount: (todayEntry.completedTasks || []).length,
+      requiredTasksCount: activeTasks.length,
+      newlyCompletedTasks,
+      newlyUnlockedBadges,
+    };
   } catch (err) {
     console.error("[StreakService] recordStudentActivity error:", err);
     return null;
@@ -285,9 +537,10 @@ export const recordStudentActivity = async (studentId, metrics = {}) => {
 /**
  * Helper to evaluate which tasks are satisfied today and recalculate streak.
  */
-const evaluateTasksAndStreaks = async (streakDoc, todayEntry) => {
+const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet = new Set()) => {
   const activeTasks = await StreakTask.find({ isActive: true }).sort({ sortOrder: 1 });
   const completedTaskIds = [];
+  const newlyCompletedTasks = [];
 
   for (const task of activeTasks) {
     let currentVal = 0;
@@ -320,6 +573,13 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry) => {
 
     if (currentVal >= task.targetCount) {
       completedTaskIds.push(task._id);
+      if (!prevCompletedSet.has(String(task._id))) {
+        newlyCompletedTasks.push({
+          id: String(task._id),
+          title: task.title,
+          taskType: task.taskType,
+        });
+      }
     }
   }
 
@@ -327,10 +587,11 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry) => {
 
   // User must complete ALL active tasks to mark streak
   const threshold = activeTasks.length;
-  const wasMarked = todayEntry.isStreakMarked;
+  const wasMarked = Boolean(todayEntry.isStreakMarked);
   const isNowMarked = activeTasks.length > 0 && completedTaskIds.length >= threshold;
   todayEntry.isStreakMarked = isNowMarked;
 
+  let streakIncreased = false;
   if (isNowMarked && !wasMarked) {
     const yesterdayStr = getYesterdayInIST(todayEntry.dateIST);
     const yesterdayEntry = streakDoc.activityHistory.find((a) => a.dateIST === yesterdayStr);
@@ -347,7 +608,10 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry) => {
     if (streakDoc.currentStreak > (streakDoc.longestStreak || 0)) {
       streakDoc.longestStreak = streakDoc.currentStreak;
     }
+    streakIncreased = true;
   }
+
+  return { streakIncreased, activeTasks, newlyCompletedTasks };
 };
 
 /**
@@ -493,13 +757,14 @@ export const getStudentStreaksAndBadges = async (studentId) => {
       }
     } catch (_) {}
 
-    // Voice tutor interactions today
+    // Voice tutor interactions today (scoped to this student!)
     let dbVoiceTutor = 0;
     try {
       const { data: tutorData } = await supabase
         .from("ai_harvest_logs")
         .select("id")
-        .in("task_type", ["AI_VOICE_TUTOR_INTERACT", "AI_VOICE_TUTOR", "AI_VOICE_TUTOR_GREETING"])
+        .or(`student_id.eq.${String(studentId)},user_id.eq.${String(studentId)}`)
+        .in("task_type", ["AI_VOICE_TUTOR_INTERACT", "AI_VOICE_TUTOR_VISUAL", "AI_VOICE_TUTOR", "AI_VOICE_TUTOR_GREETING"])
         .gte("created_at", startUTC.toISOString())
         .lte("created_at", endUTC.toISOString());
       if (Array.isArray(tutorData)) {
@@ -519,15 +784,21 @@ export const getStudentStreaksAndBadges = async (studentId) => {
     console.warn("[StreakService] DB activity aggregation notice:", err.message);
   }
 
-  // Evaluate tasks and update streak
-  await evaluateTasksAndStreaks(streakDoc, todayEntry);
-  try {
-    if (typeof streakDoc.save === "function") {
-      await streakDoc.save();
-    }
-  } catch (err) {
-    console.warn("[StreakService] streakDoc save warning:", err.message);
+  // Reset stale streak if student missed yesterday and hasn't marked today yet
+  const yesterdayStrIST = getYesterdayInIST(todayStrIST);
+  if (
+    !todayEntry.isStreakMarked &&
+    streakDoc.lastActiveDateIST &&
+    streakDoc.lastActiveDateIST !== todayStrIST &&
+    streakDoc.lastActiveDateIST !== yesterdayStrIST
+  ) {
+    streakDoc.currentStreak = 0;
   }
+
+  // Evaluate tasks, update streak, and unlock badges via unified helper
+  await evaluateTasksAndStreaks(streakDoc, todayEntry);
+  const { badgePayload } = await evaluateAndUnlockBadges(streakDoc, studentId);
+  await persistStreakDoc(streakDoc);
 
   // Load all active tasks
   const activeTasks = await StreakTask.find({ isActive: true }).sort({ sortOrder: 1 }).lean();
@@ -574,104 +845,6 @@ export const getStudentStreaksAndBadges = async (studentId) => {
       icon: task.icon || "assignment_outlined",
     };
   });
-
-  // Calculate lifetime metrics for badge goals
-  let lifetimeQuestions = 0;
-  let lifetimeTests = 0;
-  let lifetimeClasses = 0;
-  let lifetimeRevisionCards = 0;
-  let lifetimeVoiceTutor = 0;
-  let lifetimeDoubts = 0;
-  for (const hist of streakDoc.activityHistory || []) {
-    lifetimeQuestions += hist.taskMetrics?.questionsSolved || 0;
-    lifetimeTests += hist.taskMetrics?.testsCompleted || 0;
-    lifetimeClasses += (hist.taskMetrics?.classesAttended || 0) + (hist.taskMetrics?.videosWatched || 0);
-    lifetimeRevisionCards += hist.taskMetrics?.revisionCardsReviewed || 0;
-    lifetimeVoiceTutor += hist.taskMetrics?.voiceTutorInteractions || 0;
-    lifetimeDoubts += Math.max(hist.taskMetrics?.doubtsSolved || 0, hist.taskMetrics?.doubtsAsked || 0);
-  }
-
-  // Load all active badges
-  const allBadges = await Badge.find({ isActive: true }).sort({ sortOrder: 1 }).lean();
-  const unlockedBadgeMap = new Map();
-  for (const ub of streakDoc.unlockedBadges || []) {
-    unlockedBadgeMap.set(String(ub.badgeId), ub.unlockedAt);
-  }
-
-  let newlyUnlocked = false;
-
-  const badgePayload = allBadges.map((badge) => {
-    let currentValue = 0;
-    switch (badge.criteriaType) {
-      case "streak_days":
-        currentValue = Math.max(streakDoc.currentStreak || 0, streakDoc.longestStreak || 0);
-        break;
-      case "revision_cards":
-      case "revision_cards_reviewed":
-        currentValue = lifetimeRevisionCards;
-        break;
-      case "voice_tutor":
-      case "voice_tutor_sessions":
-        currentValue = lifetimeVoiceTutor;
-        break;
-      case "doubt_solver":
-      case "doubts_solved":
-        currentValue = lifetimeDoubts;
-        break;
-      case "questions_solved":
-        currentValue = lifetimeQuestions;
-        break;
-      case "tests_completed":
-        currentValue = lifetimeTests;
-        break;
-      case "classes_attended":
-        currentValue = lifetimeClasses;
-        break;
-      case "score_percentage":
-        currentValue = Math.min(badge.targetValue, lifetimeTests > 0 ? 3 : 0);
-        break;
-      default:
-        currentValue = streakDoc.currentStreak || 0;
-    }
-
-    const targetVal = badge.targetValue || 1;
-    let isUnlocked = unlockedBadgeMap.has(String(badge._id)) || currentValue >= targetVal;
-
-    if (isUnlocked && !unlockedBadgeMap.has(String(badge._id))) {
-      streakDoc.unlockedBadges.push({
-        badgeId: badge._id,
-        unlockedAt: new Date(),
-        criteriaValueAtUnlock: currentValue,
-      });
-      newlyUnlocked = true;
-    }
-
-    const progress = Math.min(1.0, Number((currentValue / targetVal).toFixed(2)));
-
-    return {
-      _id: badge._id,
-      id: String(badge._id),
-      title: badge.title,
-      description: badge.description,
-      symbol: badge.symbol || badge.fontAwesomeCode || "fa-award",
-      fontAwesomeCode: badge.fontAwesomeCode || badge.symbol || "fa-award",
-      backgroundColor: badge.backgroundColor,
-      criteriaType: badge.criteriaType,
-      targetValue: targetVal,
-      currentValue,
-      progress,
-      badgeTier: badge.badgeTier,
-      isUnlocked,
-    };
-  });
-
-  if (newlyUnlocked) {
-    try {
-      if (typeof streakDoc.save === "function") {
-        await streakDoc.save();
-      }
-    } catch (_) {}
-  }
 
   const { days: weekDays, todayIndex } = getWeekDaysInIST(streakDoc);
 
