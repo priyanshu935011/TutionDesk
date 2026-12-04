@@ -63,15 +63,108 @@ export const resolveCanonicalStreakStudentId = async (reqOrId) => {
 };
 
 /**
- * Returns current date formatted as YYYY-MM-DD in India Standard Time (Asia/Kolkata).
+ * Returns current date formatted as YYYY-MM-DD in India Standard Time (UTC+5:30).
+ * Uses deterministic UTC+5:30 arithmetic so it never depends on host ICU locale quirks.
  */
 export const getDateInIST = (date = new Date()) => {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date);
+  const istMs = date.getTime() + 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(istMs);
+  const y = istDate.getUTCFullYear();
+  const m = String(istDate.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(istDate.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+
+/**
+ * Resolve the true most-recent active IST date ("YYYY-MM-DD") from both
+ * lastActiveDateIST and activityHistory entries where isStreakMarked === true.
+ */
+const getEffectiveLastActiveDateIST = (streakDoc) => {
+  let latest = "";
+  const candidates = [
+    streakDoc?.lastActiveDateIST,
+    streakDoc?.last_active_date_ist,
+  ];
+  for (const c of candidates) {
+    const s = String(c || "").trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s) && s > latest) {
+      latest = s;
+    }
+  }
+  for (const entry of streakDoc?.activityHistory || []) {
+    if (entry?.isStreakMarked && entry?.dateIST) {
+      const s = String(entry.dateIST).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s) && s > latest) {
+        latest = s;
+      }
+    }
+  }
+  return latest;
+};
+
+/**
+ * Count exact consecutive marked days ending on today (if marked) or yesterday
+ * (if today is not yet marked — streak stays alive until 23:59:59 IST today!).
+ */
+const computeConsecutiveStreakFromHistory = (streakDoc, todayStrIST = getDateInIST()) => {
+  const markedDates = new Set();
+  for (const entry of streakDoc?.activityHistory || []) {
+    if (entry?.isStreakMarked && entry?.dateIST) {
+      const s = String(entry.dateIST).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        markedDates.add(s);
+      }
+    }
+  }
+  const yesterdayStrIST = getYesterdayInIST(todayStrIST);
+  let cursor = markedDates.has(todayStrIST)
+    ? todayStrIST
+    : markedDates.has(yesterdayStrIST)
+      ? yesterdayStrIST
+      : null;
+
+  if (!cursor) return 0;
+
+  let count = 0;
+  while (markedDates.has(cursor)) {
+    count++;
+    cursor = getYesterdayInIST(cursor);
+  }
+  return count;
+};
+
+/**
+ * Reconcile streakDoc.currentStreak & lastActiveDateIST against IST calendar + activityHistory:
+ * - Streak stays ALIVE at 00:00 AM IST if yesterday was completed (user has all of today to continue).
+ * - Streak resets to 0 ONLY if neither today nor yesterday was completed.
+ * - Self-heals currentStreak from consecutive activityHistory days so yesterday(1) + today(1) = 2.
+ */
+const reconcileStreakState = (streakDoc, todayStrIST = getDateInIST()) => {
+  if (!streakDoc) return;
+  const yesterdayStrIST = getYesterdayInIST(todayStrIST);
+  const effectiveLast = getEffectiveLastActiveDateIST(streakDoc);
+  if (effectiveLast) {
+    streakDoc.lastActiveDateIST = effectiveLast;
+  }
+
+  const historyStreak = computeConsecutiveStreakFromHistory(streakDoc, todayStrIST);
+  const isAlive =
+    effectiveLast === todayStrIST ||
+    effectiveLast === yesterdayStrIST ||
+    historyStreak > 0;
+
+  if (!isAlive) {
+    streakDoc.currentStreak = 0;
+    return;
+  }
+
+  // Self-heal from activityHistory if currentStreak ever drifted lower
+  if (historyStreak > (streakDoc.currentStreak || 0)) {
+    streakDoc.currentStreak = historyStreak;
+  }
+  if ((streakDoc.currentStreak || 0) > (streakDoc.longestStreak || 0)) {
+    streakDoc.longestStreak = streakDoc.currentStreak;
+  }
 };
 
 /**
@@ -507,16 +600,8 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
 
     if (!todayEntry.taskMetrics) todayEntry.taskMetrics = {};
 
-    // Enforce 00:00 AM IST streak reset: if student missed yesterday in IST and hasn't marked today yet, reset currentStreak to 0
-    const yesterdayStrIST = getYesterdayInIST(todayStrIST);
-    if (
-      !todayEntry.isStreakMarked &&
-      streakDoc.lastActiveDateIST &&
-      streakDoc.lastActiveDateIST !== todayStrIST &&
-      streakDoc.lastActiveDateIST !== yesterdayStrIST
-    ) {
-      streakDoc.currentStreak = 0;
-    }
+    // Reconcile streak against IST calendar & activityHistory (keeps yesterday's streak alive, resets only if yesterday was missed)
+    reconcileStreakState(streakDoc, todayStrIST);
 
     const prevCompletedSet = new Set((todayEntry.completedTasks || []).map((id) => String(id)));
     const previousStreak = Number(streakDoc.currentStreak || 0);
@@ -536,6 +621,7 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
       todayEntry,
       prevCompletedSet
     );
+    reconcileStreakState(streakDoc, todayStrIST);
     const { newlyUnlockedBadges } = await evaluateAndUnlockBadges(streakDoc, studentId);
     await persistStreakDoc(streakDoc);
 
@@ -620,14 +706,18 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
   let streakIncreased = false;
   if (isNowMarked && !wasMarked) {
     const yesterdayStr = getYesterdayInIST(todayEntry.dateIST);
-    const yesterdayEntry = streakDoc.activityHistory.find((a) => a.dateIST === yesterdayStr);
+    const yesterdayEntry = streakDoc.activityHistory.find((a) => a && a.dateIST === yesterdayStr);
+    const effectiveLast = getEffectiveLastActiveDateIST(streakDoc);
+    const historyStreak = computeConsecutiveStreakFromHistory(streakDoc, todayEntry.dateIST);
 
-    if (yesterdayEntry && yesterdayEntry.isStreakMarked) {
-      streakDoc.currentStreak = (streakDoc.currentStreak || 0) + 1;
-    } else if (streakDoc.lastActiveDateIST === yesterdayStr) {
-      streakDoc.currentStreak = (streakDoc.currentStreak || 0) + 1;
+    if (
+      (yesterdayEntry && yesterdayEntry.isStreakMarked) ||
+      effectiveLast === yesterdayStr
+    ) {
+      const incremented = Math.max(1, Number(streakDoc.currentStreak || 0)) + 1;
+      streakDoc.currentStreak = Math.max(incremented, historyStreak);
     } else {
-      streakDoc.currentStreak = 1;
+      streakDoc.currentStreak = Math.max(1, historyStreak);
     }
 
     streakDoc.lastActiveDateIST = todayEntry.dateIST;
@@ -810,19 +900,12 @@ export const getStudentStreaksAndBadges = async (studentId) => {
     console.warn("[StreakService] DB activity aggregation notice:", err.message);
   }
 
-  // Reset stale streak if student missed yesterday and hasn't marked today yet
-  const yesterdayStrIST = getYesterdayInIST(todayStrIST);
-  if (
-    !todayEntry.isStreakMarked &&
-    streakDoc.lastActiveDateIST &&
-    streakDoc.lastActiveDateIST !== todayStrIST &&
-    streakDoc.lastActiveDateIST !== yesterdayStrIST
-  ) {
-    streakDoc.currentStreak = 0;
-  }
+  // Reconcile streak against IST calendar & activityHistory (keeps yesterday's streak alive, self-heals consecutive days, resets only if yesterday was missed)
+  reconcileStreakState(streakDoc, todayStrIST);
 
   // Evaluate tasks, update streak, and unlock badges via unified helper
   await evaluateTasksAndStreaks(streakDoc, todayEntry);
+  reconcileStreakState(streakDoc, todayStrIST);
   const { badgePayload } = await evaluateAndUnlockBadges(streakDoc, studentId);
   await persistStreakDoc(streakDoc);
 
@@ -901,13 +984,25 @@ export const resetExpiredStreaksAtMidnightIST = async () => {
     let resetCount = 0;
 
     for (const doc of activeStreaks || []) {
-      const lastDate = String(doc.lastActiveDateIST || "").trim();
-      if (!lastDate || (lastDate !== todayStrIST && lastDate !== yesterdayStrIST)) {
+      // Check both lastActiveDateIST and activityHistory so yesterday's completed streak is NEVER wiped at midnight
+      const effectiveLast = getEffectiveLastActiveDateIST(doc);
+      const historyStreak = computeConsecutiveStreakFromHistory(doc, todayStrIST);
+      const isAlive =
+        effectiveLast === todayStrIST ||
+        effectiveLast === yesterdayStrIST ||
+        historyStreak > 0;
+
+      if (!isAlive) {
         await StudentStreak.updateOne(
           { _id: doc._id },
           { $set: { currentStreak: 0 } }
         ).catch(() => {});
         resetCount++;
+      } else if (effectiveLast && effectiveLast !== doc.lastActiveDateIST) {
+        await StudentStreak.updateOne(
+          { _id: doc._id },
+          { $set: { lastActiveDateIST: effectiveLast } }
+        ).catch(() => {});
       }
     }
     if (resetCount > 0) {
