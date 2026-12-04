@@ -44,7 +44,20 @@ import SalesTerritory from "../models/SalesTerritory.js";
 import AiUsageLog from "../models/AiUsageLog.js";
 import SmsOtpLog from "../models/SmsOtpLog.js";
 import { getInstituteAiDetails } from "../services/aiService.js";
-import { getTextBeeConfig, sendCustomSMS, sendHanuOTP, fetchTextBeeDevices } from "../utils/smsHelper.js";
+import {
+  getTextBeeConfig,
+  normalizeSmsOperator,
+  SMS_OPERATOR_LABELS,
+  sendCustomSMS,
+  sendHanuOTP,
+  sendFast2SmsOTP,
+  sendMsg91OTP,
+  send2FactorOTP,
+  sendGupshupOTP,
+  sendTextlocalOTP,
+  buildOtpMessage,
+  fetchTextBeeDevices,
+} from "../utils/smsHelper.js";
 
 const getAdminEmails = async () => {
   try {
@@ -2024,11 +2037,32 @@ export const getTextBeeSettings = async (req, res) => {
         baseUrl: config.baseUrl || "https://api.textbee.dev/api/v1",
         hanuApiKey: config.hanuApiKey || "",
         hanuTemplateId: config.hanuTemplateId || "default",
+        fast2smsApiKey: config.fast2smsApiKey || "",
+        fast2smsRoute: config.fast2smsRoute || "otp",
+        fast2smsSenderId: config.fast2smsSenderId || "",
+        fast2smsTemplateId: config.fast2smsTemplateId || "",
+        msg91AuthKey: config.msg91AuthKey || "",
+        msg91TemplateId: config.msg91TemplateId || "",
+        msg91SenderId: config.msg91SenderId || "",
+        twoFactorApiKey: config.twoFactorApiKey || "",
+        twoFactorTemplateName: config.twoFactorTemplateName || "",
+        gupshupUserId: config.gupshupUserId || "",
+        gupshupPassword: config.gupshupPassword || "",
+        gupshupMask: config.gupshupMask || "",
+        gupshupDltTemplateId: config.gupshupDltTemplateId || "",
+        gupshupPrincipalEntityId: config.gupshupPrincipalEntityId || "",
+        textlocalApiKey: config.textlocalApiKey || "",
+        textlocalSender: config.textlocalSender || "TXTLCL",
         appSignature: config.appSignature || "",
         enabled: config.enabled !== false,
         isConfigured: config.isConfigured,
         isTextBeeConfigured: config.isTextBeeConfigured,
         isHanuConfigured: config.isHanuConfigured,
+        isFast2SmsConfigured: config.isFast2SmsConfigured,
+        isMsg91Configured: config.isMsg91Configured,
+        is2FactorConfigured: config.is2FactorConfigured,
+        isGupshupConfigured: config.isGupshupConfigured,
+        isTextlocalConfigured: config.isTextlocalConfigured,
       },
     });
   } catch (error) {
@@ -2047,16 +2081,29 @@ export const updateTextBeeSettings = async (req, res) => {
       baseUrl,
       hanuApiKey,
       hanuTemplateId,
+      fast2smsApiKey,
+      fast2smsRoute,
+      fast2smsSenderId,
+      fast2smsTemplateId,
+      msg91AuthKey,
+      msg91TemplateId,
+      msg91SenderId,
+      twoFactorApiKey,
+      twoFactorTemplateName,
+      gupshupUserId,
+      gupshupPassword,
+      gupshupMask,
+      gupshupDltTemplateId,
+      gupshupPrincipalEntityId,
+      textlocalApiKey,
+      textlocalSender,
       appSignature,
       enabled,
     } = req.body;
 
     let setting = await SystemSetting.findOne({ key: "textbee_sms_settings" });
     const prev = setting?.value && typeof setting.value === "object" ? setting.value : {};
-    const normalizedOp =
-      String(operator || prev.operator || "textbee").trim().toLowerCase() === "hanuotp"
-        ? "hanuotp"
-        : "textbee";
+    const normalizedOp = normalizeSmsOperator(operator || prev.operator || "textbee");
 
     const updatedValue = {
       operator: normalizedOp,
@@ -2076,6 +2123,22 @@ export const updateTextBeeSettings = async (req, res) => {
       hanuTemplateId: (
         hanuTemplateId !== undefined ? hanuTemplateId : prev.hanuTemplateId || "default"
       ).trim() || "default",
+      fast2smsApiKey: (fast2smsApiKey !== undefined ? fast2smsApiKey : prev.fast2smsApiKey || "").trim(),
+      fast2smsRoute: (fast2smsRoute !== undefined ? fast2smsRoute : prev.fast2smsRoute || "otp").trim().toLowerCase() || "otp",
+      fast2smsSenderId: (fast2smsSenderId !== undefined ? fast2smsSenderId : prev.fast2smsSenderId || "").trim(),
+      fast2smsTemplateId: (fast2smsTemplateId !== undefined ? fast2smsTemplateId : prev.fast2smsTemplateId || "").trim(),
+      msg91AuthKey: (msg91AuthKey !== undefined ? msg91AuthKey : prev.msg91AuthKey || "").trim(),
+      msg91TemplateId: (msg91TemplateId !== undefined ? msg91TemplateId : prev.msg91TemplateId || "").trim(),
+      msg91SenderId: (msg91SenderId !== undefined ? msg91SenderId : prev.msg91SenderId || "").trim(),
+      twoFactorApiKey: (twoFactorApiKey !== undefined ? twoFactorApiKey : prev.twoFactorApiKey || "").trim(),
+      twoFactorTemplateName: (twoFactorTemplateName !== undefined ? twoFactorTemplateName : prev.twoFactorTemplateName || "").trim(),
+      gupshupUserId: (gupshupUserId !== undefined ? gupshupUserId : prev.gupshupUserId || "").trim(),
+      gupshupPassword: (gupshupPassword !== undefined ? gupshupPassword : prev.gupshupPassword || "").trim(),
+      gupshupMask: (gupshupMask !== undefined ? gupshupMask : prev.gupshupMask || "").trim(),
+      gupshupDltTemplateId: (gupshupDltTemplateId !== undefined ? gupshupDltTemplateId : prev.gupshupDltTemplateId || "").trim(),
+      gupshupPrincipalEntityId: (gupshupPrincipalEntityId !== undefined ? gupshupPrincipalEntityId : prev.gupshupPrincipalEntityId || "").trim(),
+      textlocalApiKey: (textlocalApiKey !== undefined ? textlocalApiKey : prev.textlocalApiKey || "").trim(),
+      textlocalSender: (textlocalSender !== undefined ? textlocalSender : prev.textlocalSender || "TXTLCL").trim() || "TXTLCL",
       appSignature: (appSignature !== undefined ? appSignature : prev.appSignature || "").trim(),
       enabled: enabled !== false,
     };
@@ -2087,13 +2150,14 @@ export const updateTextBeeSettings = async (req, res) => {
       setting = await SystemSetting.create({
         key: "textbee_sms_settings",
         value: updatedValue,
-        description: "SMS OTP gateway operator (TextBee / Hanu OTP) and credentials configuration",
+        description: "SMS OTP gateway operator (TextBee / Hanu OTP / Fast2SMS / MSG91 / 2Factor / Gupshup / Textlocal) and credentials",
       });
     }
 
+    const opLabel = SMS_OPERATOR_LABELS[normalizedOp] || normalizedOp;
     return res.json({
       success: true,
-      message: `SMS Gateway settings saved! Active operator: ${normalizedOp === "hanuotp" ? "Hanu OTP" : "TextBee"}.`,
+      message: `SMS Gateway settings saved! Active operator: ${opLabel}.`,
       settings: setting.value,
     });
   } catch (error) {
@@ -2104,33 +2168,92 @@ export const updateTextBeeSettings = async (req, res) => {
 
 export const sendTextBeeTestSms = async (req, res) => {
   try {
-    const { phone, message, apiKey, deviceId, operator, hanuApiKey, hanuTemplateId } = req.body;
+    const {
+      phone,
+      message,
+      apiKey,
+      deviceId,
+      operator,
+      hanuApiKey,
+      hanuTemplateId,
+      fast2smsApiKey,
+      fast2smsRoute,
+      fast2smsSenderId,
+      fast2smsTemplateId,
+      msg91AuthKey,
+      msg91TemplateId,
+      msg91SenderId,
+      twoFactorApiKey,
+      twoFactorTemplateName,
+      gupshupUserId,
+      gupshupPassword,
+      gupshupMask,
+      gupshupDltTemplateId,
+      gupshupPrincipalEntityId,
+      textlocalApiKey,
+      textlocalSender,
+    } = req.body;
     if (!phone) {
       return res.status(400).json({ success: false, message: "Recipient mobile number is required." });
     }
 
     const config = await getTextBeeConfig();
-    const activeOp = String(operator || config.operator || "textbee").trim().toLowerCase();
+    const activeOp = normalizeSmsOperator(operator || config.operator || "textbee");
+    const testOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const opLabel = SMS_OPERATOR_LABELS[activeOp] || activeOp;
 
+    let result;
     if (activeOp === "hanuotp") {
-      const testOtp = Math.floor(100000 + Math.random() * 900000).toString();
-      const result = await sendHanuOTP(phone, testOtp, {
+      result = await sendHanuOTP(phone, testOtp, {
         apiKey: hanuApiKey || config.hanuApiKey,
         templateId: hanuTemplateId || config.hanuTemplateId,
       });
+    } else if (activeOp === "fast2sms") {
+      result = await sendFast2SmsOTP(phone, testOtp, {
+        apiKey: fast2smsApiKey || config.fast2smsApiKey,
+        route: fast2smsRoute || config.fast2smsRoute,
+        senderId: fast2smsSenderId || config.fast2smsSenderId,
+        templateId: fast2smsTemplateId || config.fast2smsTemplateId,
+      });
+    } else if (activeOp === "msg91") {
+      result = await sendMsg91OTP(phone, testOtp, {
+        authKey: msg91AuthKey || config.msg91AuthKey,
+        templateId: msg91TemplateId || config.msg91TemplateId,
+        senderId: msg91SenderId || config.msg91SenderId,
+      });
+    } else if (activeOp === "2factor") {
+      result = await send2FactorOTP(phone, testOtp, {
+        apiKey: twoFactorApiKey || config.twoFactorApiKey,
+        templateName: twoFactorTemplateName || config.twoFactorTemplateName,
+      });
+    } else if (activeOp === "gupshup") {
+      const msg = (message || buildOtpMessage(config.messageTemplate, testOtp, config.appSignature)).trim();
+      result = await sendGupshupOTP(phone, testOtp, msg, {
+        userId: gupshupUserId || config.gupshupUserId,
+        password: gupshupPassword || config.gupshupPassword,
+        mask: gupshupMask || config.gupshupMask,
+        dltTemplateId: gupshupDltTemplateId || config.gupshupDltTemplateId,
+        principalEntityId: gupshupPrincipalEntityId || config.gupshupPrincipalEntityId,
+      });
+    } else if (activeOp === "textlocal") {
+      const msg = (message || buildOtpMessage(config.messageTemplate, testOtp, config.appSignature)).trim();
+      result = await sendTextlocalOTP(phone, testOtp, msg, {
+        apiKey: textlocalApiKey || config.textlocalApiKey,
+        sender: textlocalSender || config.textlocalSender,
+      });
+    } else {
+      const testMsg = (message || "Hello from ClassTech! This is a test SMS from TextBee SMS Gateway.").trim();
+      result = await sendCustomSMS(phone, testMsg, { apiKey, deviceId });
       return res.json({
         success: true,
-        message: `Test OTP (${testOtp}) successfully sent via Hanu OTP to ${result.recipient}!`,
+        message: `Test SMS successfully sent via TextBee to ${result.recipient}!`,
         data: result.data,
       });
     }
 
-    const testMsg = (message || "Hello from ClassTech! This is a test SMS from TextBee SMS Gateway.").trim();
-    const result = await sendCustomSMS(phone, testMsg, { apiKey, deviceId });
-
     return res.json({
       success: true,
-      message: `Test SMS successfully sent via TextBee to ${result.recipient}!`,
+      message: `Test OTP (${testOtp}) successfully sent via ${opLabel} to ${result.recipient}!`,
       data: result.data,
     });
   } catch (error) {

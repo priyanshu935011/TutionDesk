@@ -94,8 +94,36 @@ export const buildOtpMessage = (template, otp, appSignature = "") => {
   return body;
 };
 
+export const SUPPORTED_SMS_OPERATORS = [
+  "textbee",
+  "hanuotp",
+  "fast2sms",
+  "msg91",
+  "2factor",
+  "gupshup",
+  "textlocal",
+];
+
+export const SMS_OPERATOR_LABELS = {
+  textbee: "TextBee",
+  hanuotp: "Hanu OTP",
+  fast2sms: "Fast2SMS",
+  msg91: "MSG91",
+  "2factor": "2Factor",
+  gupshup: "Gupshup",
+  textlocal: "Textlocal",
+};
+
+export const normalizeSmsOperator = (raw) => {
+  const val = String(raw || "textbee").trim().toLowerCase();
+  if (val === "hanu") return "hanuotp";
+  if (val === "twofactor" || val === "2factor.in") return "2factor";
+  if (SUPPORTED_SMS_OPERATORS.includes(val)) return val;
+  return "textbee";
+};
+
 /**
- * Fetch SMS Gateway settings (TextBee & Hanu OTP + active operator) from SystemSetting or process.env
+ * Fetch SMS Gateway settings (all supported Indian OTP operators + active operator) from SystemSetting or process.env
  */
 export const getTextBeeConfig = async () => {
   let dbConfig = null;
@@ -112,8 +140,7 @@ export const getTextBeeConfig = async () => {
     console.warn("[SMSGateway] Could not load DB settings:", err.message);
   }
 
-  const rawOp = (dbConfig?.operator || process.env.SMS_OTP_OPERATOR || "textbee").toString().trim().toLowerCase();
-  const operator = rawOp === "hanuotp" || rawOp === "hanu" ? "hanuotp" : "textbee";
+  const operator = normalizeSmsOperator(dbConfig?.operator || process.env.SMS_OTP_OPERATOR || "textbee");
 
   const apiKey = (dbConfig?.apiKey || process.env.TEXTBEE_API_KEY || "").trim();
   const deviceId = (dbConfig?.deviceId || process.env.TEXTBEE_DEVICE_ID || "").trim();
@@ -122,12 +149,54 @@ export const getTextBeeConfig = async () => {
 
   const hanuApiKey = (dbConfig?.hanuApiKey || process.env.HANU_OTP_API_KEY || "").trim();
   const hanuTemplateId = (dbConfig?.hanuTemplateId || process.env.HANU_OTP_TEMPLATE_ID || "default").trim() || "default";
+
+  // Fast2SMS
+  const fast2smsApiKey = (dbConfig?.fast2smsApiKey || process.env.FAST2SMS_API_KEY || "").trim();
+  const fast2smsRoute = (dbConfig?.fast2smsRoute || process.env.FAST2SMS_ROUTE || "otp").trim().toLowerCase() || "otp";
+  const fast2smsSenderId = (dbConfig?.fast2smsSenderId || process.env.FAST2SMS_SENDER_ID || "").trim();
+  const fast2smsTemplateId = (dbConfig?.fast2smsTemplateId || process.env.FAST2SMS_TEMPLATE_ID || "").trim();
+
+  // MSG91
+  const msg91AuthKey = (dbConfig?.msg91AuthKey || process.env.MSG91_AUTH_KEY || "").trim();
+  const msg91TemplateId = (dbConfig?.msg91TemplateId || process.env.MSG91_TEMPLATE_ID || "").trim();
+  const msg91SenderId = (dbConfig?.msg91SenderId || process.env.MSG91_SENDER_ID || "").trim();
+
+  // 2Factor
+  const twoFactorApiKey = (dbConfig?.twoFactorApiKey || process.env.TWOFACTOR_API_KEY || "").trim();
+  const twoFactorTemplateName = (dbConfig?.twoFactorTemplateName || process.env.TWOFACTOR_TEMPLATE_NAME || "").trim();
+
+  // Gupshup
+  const gupshupUserId = (dbConfig?.gupshupUserId || process.env.GUPSHUP_USER_ID || "").trim();
+  const gupshupPassword = (dbConfig?.gupshupPassword || process.env.GUPSHUP_PASSWORD || "").trim();
+  const gupshupMask = (dbConfig?.gupshupMask || process.env.GUPSHUP_MASK || "").trim();
+  const gupshupDltTemplateId = (dbConfig?.gupshupDltTemplateId || process.env.GUPSHUP_DLT_TEMPLATE_ID || "").trim();
+  const gupshupPrincipalEntityId = (dbConfig?.gupshupPrincipalEntityId || process.env.GUPSHUP_ENTITY_ID || "").trim();
+
+  // Textlocal
+  const textlocalApiKey = (dbConfig?.textlocalApiKey || process.env.TEXTLOCAL_API_KEY || "").trim();
+  const textlocalSender = (dbConfig?.textlocalSender || process.env.TEXTLOCAL_SENDER || "TXTLCL").trim();
+
   const appSignature = sanitizeAppSignature(dbConfig?.appSignature || process.env.SMS_APP_SIGNATURE || "");
 
   const enabled = dbConfig?.enabled !== false;
   const isTextBeeConfigured = Boolean(apiKey);
   const isHanuConfigured = Boolean(hanuApiKey);
-  const isConfigured = operator === "hanuotp" ? isHanuConfigured : isTextBeeConfigured;
+  const isFast2SmsConfigured = Boolean(fast2smsApiKey);
+  const isMsg91Configured = Boolean(msg91AuthKey && msg91TemplateId);
+  const is2FactorConfigured = Boolean(twoFactorApiKey);
+  const isGupshupConfigured = Boolean(gupshupUserId && gupshupPassword);
+  const isTextlocalConfigured = Boolean(textlocalApiKey);
+
+  const configuredByOp = {
+    textbee: isTextBeeConfigured,
+    hanuotp: isHanuConfigured,
+    fast2sms: isFast2SmsConfigured,
+    msg91: isMsg91Configured,
+    "2factor": is2FactorConfigured,
+    gupshup: isGupshupConfigured,
+    textlocal: isTextlocalConfigured,
+  };
+  const isConfigured = Boolean(configuredByOp[operator]);
 
   return {
     operator,
@@ -137,10 +206,31 @@ export const getTextBeeConfig = async () => {
     baseUrl,
     hanuApiKey,
     hanuTemplateId,
+    fast2smsApiKey,
+    fast2smsRoute,
+    fast2smsSenderId,
+    fast2smsTemplateId,
+    msg91AuthKey,
+    msg91TemplateId,
+    msg91SenderId,
+    twoFactorApiKey,
+    twoFactorTemplateName,
+    gupshupUserId,
+    gupshupPassword,
+    gupshupMask,
+    gupshupDltTemplateId,
+    gupshupPrincipalEntityId,
+    textlocalApiKey,
+    textlocalSender,
     appSignature,
     enabled,
     isTextBeeConfigured,
     isHanuConfigured,
+    isFast2SmsConfigured,
+    isMsg91Configured,
+    is2FactorConfigured,
+    isGupshupConfigured,
+    isTextlocalConfigured,
     isConfigured,
   };
 };
@@ -303,7 +393,285 @@ export const sendHanuOTP = async (phoneNumber, otp, options = {}) => {
 };
 
 /**
- * Primary OTP Sender: Dispatches OTP via the Super Admin selected operator (TextBee or Hanu OTP).
+ * Send OTP via Fast2SMS (supports both Quick OTP route & DLT route)
+ */
+export const sendFast2SmsOTP = async (phoneNumber, otp, options = {}) => {
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+  if (isDummyPhoneNumber(mobileNumber)) {
+    return { success: false, skipped: true, provider: "blocked_dummy", recipient: formatToE164(mobileNumber), message: "OTP SMS blocked for dummy phone number." };
+  }
+
+  const config = await getTextBeeConfig();
+  const apiKey = (options.apiKey || config.fast2smsApiKey || "").trim();
+  const route = (options.route || config.fast2smsRoute || "otp").trim().toLowerCase();
+  const senderId = (options.senderId || config.fast2smsSenderId || "").trim();
+  const templateId = (options.templateId || config.fast2smsTemplateId || "").trim();
+
+  if (!apiKey) {
+    throw new Error("Fast2SMS API key is not configured. Please set it in Super Admin > SMS Gateway.");
+  }
+
+  const payload =
+    route === "dlt" && senderId && templateId
+      ? {
+          route: "dlt",
+          sender_id: senderId,
+          message: templateId,
+          variables_values: `${otp}|`,
+          numbers: mobileNumber,
+        }
+      : {
+          route: "otp",
+          variables_values: String(otp),
+          numbers: mobileNumber,
+        };
+
+  try {
+    const response = await axios.post("https://www.fast2sms.com/dev/bulkV2", payload, {
+      headers: {
+        authorization: apiKey,
+        "Content-Type": "application/json",
+      },
+      timeout: 15000,
+    });
+    if (response.data?.return === false) {
+      throw new Error(Array.isArray(response.data?.message) ? response.data.message.join(", ") : response.data?.message || "Fast2SMS rejected request.");
+    }
+    logSmsOtpSent(mobileNumber, "fast2sms");
+    return {
+      success: true,
+      provider: "fast2sms",
+      recipient: formatToE164(mobileNumber),
+      data: response.data,
+    };
+  } catch (error) {
+    const msg =
+      error.response?.data?.message ||
+      error.message ||
+      "Failed to deliver OTP via Fast2SMS.";
+    console.error(`[Fast2SMS] Failed to send OTP to +91${mobileNumber}:`, msg);
+    throw new Error(Array.isArray(msg) ? msg.join(", ") : msg);
+  }
+};
+
+/**
+ * Send OTP via MSG91 v5 OTP API
+ */
+export const sendMsg91OTP = async (phoneNumber, otp, options = {}) => {
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+  if (isDummyPhoneNumber(mobileNumber)) {
+    return { success: false, skipped: true, provider: "blocked_dummy", recipient: formatToE164(mobileNumber), message: "OTP SMS blocked for dummy phone number." };
+  }
+
+  const config = await getTextBeeConfig();
+  const authKey = (options.authKey || config.msg91AuthKey || "").trim();
+  const templateId = (options.templateId || config.msg91TemplateId || "").trim();
+  const senderId = (options.senderId || config.msg91SenderId || "").trim();
+
+  if (!authKey || !templateId) {
+    throw new Error("MSG91 Auth Key and DLT Template ID are required. Please configure them in Super Admin > SMS Gateway.");
+  }
+
+  const payload = {
+    template_id: templateId,
+    mobile: `91${mobileNumber}`,
+    otp: String(otp),
+  };
+  if (senderId) payload.sender = senderId;
+
+  try {
+    const response = await axios.post("https://control.msg91.com/api/v5/otp", payload, {
+      headers: {
+        authkey: authKey,
+        "Content-Type": "application/json",
+      },
+      timeout: 15000,
+    });
+    if (response.data?.type === "error") {
+      throw new Error(response.data?.message || "MSG91 rejected OTP request.");
+    }
+    logSmsOtpSent(mobileNumber, "msg91");
+    return {
+      success: true,
+      provider: "msg91",
+      recipient: formatToE164(mobileNumber),
+      data: response.data,
+    };
+  } catch (error) {
+    const msg = error.response?.data?.message || error.message || "Failed to deliver OTP via MSG91.";
+    console.error(`[MSG91] Failed to send OTP to +91${mobileNumber}:`, msg);
+    throw new Error(msg);
+  }
+};
+
+/**
+ * Send OTP via 2Factor.in SMS OTP API
+ */
+export const send2FactorOTP = async (phoneNumber, otp, options = {}) => {
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+  if (isDummyPhoneNumber(mobileNumber)) {
+    return { success: false, skipped: true, provider: "blocked_dummy", recipient: formatToE164(mobileNumber), message: "OTP SMS blocked for dummy phone number." };
+  }
+
+  const config = await getTextBeeConfig();
+  const apiKey = (options.apiKey || config.twoFactorApiKey || "").trim();
+  const templateName = (options.templateName || config.twoFactorTemplateName || "").trim();
+
+  if (!apiKey) {
+    throw new Error("2Factor API key is not configured. Please set it in Super Admin > SMS Gateway.");
+  }
+
+  const baseEndpoint = `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/+91${encodeURIComponent(mobileNumber)}/${encodeURIComponent(String(otp))}`;
+  const url = templateName ? `${baseEndpoint}/${encodeURIComponent(templateName)}` : baseEndpoint;
+
+  try {
+    const response = await axios.get(url, { timeout: 15000 });
+    if (String(response.data?.Status || "").toLowerCase() === "error") {
+      throw new Error(response.data?.Details || "2Factor rejected OTP request.");
+    }
+    logSmsOtpSent(mobileNumber, "2factor");
+    return {
+      success: true,
+      provider: "2factor",
+      recipient: formatToE164(mobileNumber),
+      data: response.data,
+    };
+  } catch (error) {
+    const msg = error.response?.data?.Details || error.response?.data?.message || error.message || "Failed to deliver OTP via 2Factor.";
+    console.error(`[2Factor] Failed to send OTP to +91${mobileNumber}:`, msg);
+    throw new Error(msg);
+  }
+};
+
+/**
+ * Send OTP via Gupshup Enterprise SMS Gateway
+ */
+export const sendGupshupOTP = async (phoneNumber, otp, message, options = {}) => {
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+  if (isDummyPhoneNumber(mobileNumber)) {
+    return { success: false, skipped: true, provider: "blocked_dummy", recipient: formatToE164(mobileNumber), message: "OTP SMS blocked for dummy phone number." };
+  }
+
+  const config = await getTextBeeConfig();
+  const userid = (options.userId || config.gupshupUserId || "").trim();
+  const password = (options.password || config.gupshupPassword || "").trim();
+  const mask = (options.mask || config.gupshupMask || "").trim();
+  const dltTemplateId = (options.dltTemplateId || config.gupshupDltTemplateId || "").trim();
+  const principalEntityId = (options.principalEntityId || config.gupshupPrincipalEntityId || "").trim();
+
+  if (!userid || !password) {
+    throw new Error("Gupshup User ID and Password are required. Please configure them in Super Admin > SMS Gateway.");
+  }
+
+  const params = new URLSearchParams({
+    method: "SendMessage",
+    send_to: `91${mobileNumber}`,
+    msg: message || buildOtpMessage(config.messageTemplate, otp, config.appSignature),
+    msg_type: "TEXT",
+    userid,
+    auth_scheme: "plain",
+    password,
+    v: "1.1",
+    format: "json",
+  });
+  if (mask) params.set("mask", mask);
+  if (dltTemplateId) params.set("dltTemplateId", dltTemplateId);
+  if (principalEntityId) params.set("principalEntityId", principalEntityId);
+
+  try {
+    const response = await axios.get(`https://enterprise.smsgupshup.com/GatewayAPI/rest?${params.toString()}`, {
+      timeout: 15000,
+    });
+    const status = String(response.data?.response?.status || response.data?.status || "").toLowerCase();
+    if (status === "error") {
+      throw new Error(response.data?.response?.details || response.data?.details || "Gupshup rejected OTP request.");
+    }
+    logSmsOtpSent(mobileNumber, "gupshup");
+    return {
+      success: true,
+      provider: "gupshup",
+      recipient: formatToE164(mobileNumber),
+      data: response.data,
+    };
+  } catch (error) {
+    const msg = error.response?.data?.response?.details || error.response?.data?.message || error.message || "Failed to deliver OTP via Gupshup.";
+    console.error(`[Gupshup] Failed to send OTP to +91${mobileNumber}:`, msg);
+    throw new Error(msg);
+  }
+};
+
+/**
+ * Send OTP via Textlocal India SMS API
+ */
+export const sendTextlocalOTP = async (phoneNumber, otp, message, options = {}) => {
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+  if (isDummyPhoneNumber(mobileNumber)) {
+    return { success: false, skipped: true, provider: "blocked_dummy", recipient: formatToE164(mobileNumber), message: "OTP SMS blocked for dummy phone number." };
+  }
+
+  const config = await getTextBeeConfig();
+  const apiKey = (options.apiKey || config.textlocalApiKey || "").trim();
+  const sender = (options.sender || config.textlocalSender || "TXTLCL").trim() || "TXTLCL";
+
+  if (!apiKey) {
+    throw new Error("Textlocal API key is not configured. Please set it in Super Admin > SMS Gateway.");
+  }
+
+  const params = new URLSearchParams({
+    apikey: apiKey,
+    numbers: `91${mobileNumber}`,
+    sender,
+    message: message || buildOtpMessage(config.messageTemplate, otp, config.appSignature),
+  });
+
+  try {
+    const response = await axios.post("https://api.textlocal.in/send/", params.toString(), {
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      timeout: 15000,
+    });
+    if (String(response.data?.status || "").toLowerCase() === "failure") {
+      const errDetail = Array.isArray(response.data?.errors) && response.data.errors[0]?.message
+        ? response.data.errors[0].message
+        : "Textlocal rejected OTP request.";
+      throw new Error(errDetail);
+    }
+    logSmsOtpSent(mobileNumber, "textlocal");
+    return {
+      success: true,
+      provider: "textlocal",
+      recipient: formatToE164(mobileNumber),
+      data: response.data,
+    };
+  } catch (error) {
+    const msg = error.response?.data?.errors?.[0]?.message || error.response?.data?.message || error.message || "Failed to deliver OTP via Textlocal.";
+    console.error(`[Textlocal] Failed to send OTP to +91${mobileNumber}:`, msg);
+    throw new Error(msg);
+  }
+};
+
+/**
+ * Primary OTP Sender: Dispatches OTP via the Super Admin selected operator:
+ * textbee | hanuotp | fast2sms | msg91 | 2factor | gupshup | textlocal.
  * Supports dynamic message templates, Android SMS Retriever appSignature, and automatic E.164 formatting.
  *
  * @param {string} phoneNumber - 10-digit mobile number or full international format
@@ -345,65 +713,56 @@ export const sendSMSOTP = async (phoneNumber, otp, optionsOrTemplate = {}) => {
 
   const finalMessage = buildOtpMessage(template, otp, appSignature);
 
-  // Route based on Super Admin selected operator: "hanuotp" vs "textbee"
-  if (config.operator === "hanuotp") {
-    if (config.isHanuConfigured) {
-      try {
-        return await sendHanuOTP(mobileNumber, otp, {
-          apiKey: config.hanuApiKey,
-          templateId: config.hanuTemplateId,
-        });
-      } catch (hanuErr) {
-        console.error("[sendSMSOTP] Hanu OTP failed:", hanuErr.message);
-        if (config.isTextBeeConfigured) {
-          console.warn("[sendSMSOTP] Falling back to TextBee SMS Gateway...");
-          const res = await sendCustomSMS(phoneNumber, finalMessage, {
-            apiKey: config.apiKey,
-            deviceId: config.deviceId,
-            baseUrl: config.baseUrl,
-          });
-          logSmsOtpSent(mobileNumber, "textbee");
-          return res;
-        }
-        throw hanuErr;
-      }
-    }
-    throw new Error("Hanu OTP is selected as the active operator, but its API Key is not configured in Super Admin > SMS Gateway.");
-  }
-
-  // Default operator: TextBee
-  if (config.isTextBeeConfigured) {
-    try {
-      const res = await sendCustomSMS(phoneNumber, finalMessage, {
-        apiKey: config.apiKey,
-        deviceId: config.deviceId,
-        baseUrl: config.baseUrl,
+  // Route strictly based on Super Admin selected operator
+  switch (config.operator) {
+    case "hanuotp":
+      return await sendHanuOTP(mobileNumber, otp, {
+        apiKey: config.hanuApiKey,
+        templateId: config.hanuTemplateId,
       });
-      logSmsOtpSent(mobileNumber, "textbee");
-      return res;
-    } catch (textbeeErr) {
-      console.error("[sendSMSOTP] TextBee gateway failed:", textbeeErr.message);
-      if (config.isHanuConfigured) {
-        console.warn("[sendSMSOTP] Falling back to secondary Hanu OTP API...");
-        try {
-          return await sendHanuOTP(mobileNumber, otp, {
-            apiKey: config.hanuApiKey,
-            templateId: config.hanuTemplateId,
-          });
-        } catch (_) {}
+    case "fast2sms":
+      return await sendFast2SmsOTP(mobileNumber, otp, {
+        apiKey: config.fast2smsApiKey,
+        route: config.fast2smsRoute,
+        senderId: config.fast2smsSenderId,
+        templateId: config.fast2smsTemplateId,
+      });
+    case "msg91":
+      return await sendMsg91OTP(mobileNumber, otp, {
+        authKey: config.msg91AuthKey,
+        templateId: config.msg91TemplateId,
+        senderId: config.msg91SenderId,
+      });
+    case "2factor":
+      return await send2FactorOTP(mobileNumber, otp, {
+        apiKey: config.twoFactorApiKey,
+        templateName: config.twoFactorTemplateName,
+      });
+    case "gupshup":
+      return await sendGupshupOTP(mobileNumber, otp, finalMessage, {
+        userId: config.gupshupUserId,
+        password: config.gupshupPassword,
+        mask: config.gupshupMask,
+        dltTemplateId: config.gupshupDltTemplateId,
+        principalEntityId: config.gupshupPrincipalEntityId,
+      });
+    case "textlocal":
+      return await sendTextlocalOTP(mobileNumber, otp, finalMessage, {
+        apiKey: config.textlocalApiKey,
+        sender: config.textlocalSender,
+      });
+    case "textbee":
+    default: {
+      if (config.isTextBeeConfigured) {
+        const res = await sendCustomSMS(phoneNumber, finalMessage, {
+          apiKey: config.apiKey,
+          deviceId: config.deviceId,
+          baseUrl: config.baseUrl,
+        });
+        logSmsOtpSent(mobileNumber, "textbee");
+        return res;
       }
-      throw textbeeErr;
+      throw new Error("SMS Gateway is not configured. Please configure your selected OTP operator in Super Admin > SMS Gateway.");
     }
   }
-
-  // If TextBee is not configured but Hanu OTP is available
-  if (config.isHanuConfigured) {
-    console.warn("[sendSMSOTP] TextBee not configured, using Hanu OTP fallback...");
-    return await sendHanuOTP(mobileNumber, otp, {
-      apiKey: config.hanuApiKey,
-      templateId: config.hanuTemplateId,
-    });
-  }
-
-  throw new Error("SMS Gateway is not configured. Please configure TextBee or Hanu OTP in Super Admin.");
 };
