@@ -704,17 +704,22 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
   todayEntry.isStreakMarked = isNowMarked;
 
   let streakIncreased = false;
-  if (isNowMarked && !wasMarked) {
+  const alreadyMarkedToday =
+    wasMarked ||
+    String(streakDoc.lastActiveDateIST || "").trim() === String(todayEntry.dateIST || "").trim();
+
+  if (isNowMarked && !alreadyMarkedToday) {
     const yesterdayStr = getYesterdayInIST(todayEntry.dateIST);
     const yesterdayEntry = streakDoc.activityHistory.find((a) => a && a.dateIST === yesterdayStr);
     const effectiveLast = getEffectiveLastActiveDateIST(streakDoc);
     const historyStreak = computeConsecutiveStreakFromHistory(streakDoc, todayEntry.dateIST);
+    const prevStreakVal = Number(streakDoc.currentStreak || 0);
 
     if (
       (yesterdayEntry && yesterdayEntry.isStreakMarked) ||
       effectiveLast === yesterdayStr
     ) {
-      const incremented = Math.max(1, Number(streakDoc.currentStreak || 0)) + 1;
+      const incremented = Math.max(1, prevStreakVal) + 1;
       streakDoc.currentStreak = Math.max(incremented, historyStreak);
     } else {
       streakDoc.currentStreak = Math.max(1, historyStreak);
@@ -724,7 +729,7 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
     if (streakDoc.currentStreak > (streakDoc.longestStreak || 0)) {
       streakDoc.longestStreak = streakDoc.currentStreak;
     }
-    streakIncreased = true;
+    streakIncreased = streakDoc.currentStreak > prevStreakVal;
   }
 
   return { streakIncreased, activeTasks, newlyCompletedTasks };
