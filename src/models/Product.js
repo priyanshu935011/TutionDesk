@@ -86,6 +86,15 @@ const productSchema = new mongoose.Schema(
       default: "Chapter Notes",
       trim: true,
     },
+    allowPreview: {
+      type: Boolean,
+      default: false,
+    },
+    previewPages: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     digitalFileUrl: {
       type: String,
       default: "",

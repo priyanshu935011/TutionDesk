@@ -2032,6 +2032,39 @@ export const getStudentAttemptResult = async (req, res) => {
       };
     });
 
+    // Fetch all attempts by this student for this same test series, sorted newest first
+    let allAttemptsPayload = [];
+    try {
+      const studentCandidates = new Set();
+      if (attempt.student) studentCandidates.add(String(attempt.student));
+      if (reqStudent?._id) studentCandidates.add(String(reqStudent._id));
+      if (reqStudent?.id) studentCandidates.add(String(reqStudent.id));
+      const candidateList = Array.from(studentCandidates).filter(Boolean);
+
+      const allStudentAttempts = await TestSeriesAttempt.find({
+        testSeries: attempt.testSeries,
+        ...(candidateList.length > 0 ? { student: { $in: candidateList } } : {}),
+      }).lean();
+
+      allStudentAttempts.sort((a, b) => {
+        const ta = new Date(a.submittedAt || a.createdAt || 0).getTime();
+        const tb = new Date(b.submittedAt || b.createdAt || 0).getTime();
+        return tb - ta; // Latest attempt at top (index 0)
+      });
+
+      allAttemptsPayload = allStudentAttempts.map((a, idx) => ({
+        attemptId: String(a._id || a.id),
+        attemptNumber: allStudentAttempts.length - idx,
+        score: a.score ?? 0,
+        totalMarks: a.totalMarks ?? test.totalMarks ?? 0,
+        percentage: a.percentage ?? 0,
+        isPassed: a.isPassed === true,
+        submittedAt: a.submittedAt || a.createdAt || null,
+      }));
+    } catch (histErr) {
+      console.warn("Could not load sibling attempts for test:", histErr.message);
+    }
+
     res.json({
       attempt: {
         attemptId: attempt._id,
@@ -2046,10 +2079,11 @@ export const getStudentAttemptResult = async (req, res) => {
         correctAnswersCount: attempt.correctAnswersCount,
         wrongAnswersCount: attempt.wrongAnswersCount,
         unansweredCount: attempt.unansweredCount,
-        submittedAt: attempt.submittedAt,
+        submittedAt: attempt.submittedAt || attempt.createdAt,
         aiAnalysis: attempt.aiAnalysis || attempt.ai_analysis || null,
         review,
       },
+      allAttempts: allAttemptsPayload,
     });
   } catch (error) {
     console.error("Error fetching student attempt result:", error);

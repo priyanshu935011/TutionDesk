@@ -149,6 +149,8 @@ export const createAdminProduct = async (req, res) => {
       notesPdfUrl,
       notesTitle,
       notesType,
+      allowPreview,
+      previewPages,
       digitalFileUrl,
       bundleItems,
       stockQuantity,
@@ -232,6 +234,8 @@ export const createAdminProduct = async (req, res) => {
       notesPdfUrl: resolvedPdfUrl,
       notesTitle: notesTitle || title.trim(),
       notesType: (notesType && String(notesType).trim()) || "Chapter Notes",
+      allowPreview: allowPreview === true || allowPreview === "true",
+      previewPages: String(previewPages || "").trim(),
       digitalFileUrl: digitalFileUrl || "",
       bundleItems: parsedBundleItems,
       stockQuantity: Number(stockQuantity || 100),
@@ -300,6 +304,12 @@ export const updateAdminProduct = async (req, res) => {
     }
     if (updateData.featured !== undefined) {
       updateData.featured = updateData.featured === true || updateData.featured === "true";
+    }
+    if (updateData.allowPreview !== undefined) {
+      updateData.allowPreview = updateData.allowPreview === true || updateData.allowPreview === "true";
+    }
+    if (updateData.previewPages !== undefined) {
+      updateData.previewPages = String(updateData.previewPages || "").trim();
     }
     if (updateData.isFree !== undefined) {
       updateData.isFree = updateData.isFree === true || updateData.isFree === "true" || Number(updateData.price) === 0;
@@ -904,6 +914,8 @@ export const getStoreProductById = async (req, res) => {
     const pObj = typeof product.toObject === "function" ? product.toObject() : { ...product };
     const pidStr = String(pObj._id || pObj.id || "");
     pObj.isPurchased = purchasedSet.has(pidStr);
+    pObj.allowPreview = pObj.allowPreview === true || pObj.allow_preview === true;
+    pObj.previewPages = String(pObj.previewPages ?? pObj.preview_pages ?? "").trim();
     pObj.thumbnail = optimizeCloudinaryUrl(pObj.thumbnail);
     if (Array.isArray(pObj.images)) {
       pObj.images = pObj.images.map(optimizeCloudinaryUrl);
