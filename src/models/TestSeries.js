@@ -7,8 +7,25 @@ const testQuestionSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    enum: ["single_choice", "multiple_choice", "boolean", "image_based"],
+    enum: ["single_choice", "multiple_choice", "boolean", "image_based", "comprehension"],
     default: "single_choice",
+  },
+  // Reading Comprehension / Passage grouping fields (optional)
+  passageId: {
+    type: String,
+    default: "",
+  },
+  passageTitle: {
+    type: String,
+    default: "",
+  },
+  passageText: {
+    type: String,
+    default: "",
+  },
+  passageImageUrl: {
+    type: String,
+    default: "",
   },
   question: {
     type: String,
