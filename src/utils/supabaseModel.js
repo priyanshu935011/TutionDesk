@@ -664,6 +664,7 @@ const camelToSnake = (str) => {
   if (str === "assignedBatches") return "assigned_batches";
   if (str === "staffRole") return "staff_role";
   if (str === "allowedFeatures") return "allowed_features";
+  if (str === "lastActiveDateIST" || str === "lastActiveDateIst") return "last_active_date_ist";
   return str.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
 };
 
@@ -682,6 +683,7 @@ const snakeToCamel = (str) => {
   if (str === "parent_institute") return "parentInstitute";
   if (str === "is_headquarters") return "isHeadquarters";
   if (str === "branch_code") return "branchCode";
+  if (str === "last_active_date_ist") return "lastActiveDateIST";
   return str.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
 };
 

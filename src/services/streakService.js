@@ -83,6 +83,7 @@ const getEffectiveLastActiveDateIST = (streakDoc) => {
   let latest = "";
   const candidates = [
     streakDoc?.lastActiveDateIST,
+    streakDoc?.lastActiveDateIst,
     streakDoc?.last_active_date_ist,
   ];
   for (const c of candidates) {
@@ -91,11 +92,21 @@ const getEffectiveLastActiveDateIST = (streakDoc) => {
       latest = s;
     }
   }
-  for (const entry of streakDoc?.activityHistory || []) {
+  for (const entry of streakDoc?.activityHistory || streakDoc?.activity_history || []) {
     if (entry?.isStreakMarked && entry?.dateIST) {
       const s = String(entry.dateIST).trim();
       if (/^\d{4}-\d{2}-\d{2}$/.test(s) && s > latest) {
         latest = s;
+      }
+    }
+  }
+  // Safe fallback for legacy rows where last_active_date_ist was empty due to camelToSnake mismatch
+  if (!latest && Number(streakDoc?.currentStreak ?? streakDoc?.current_streak ?? 0) > 0) {
+    const rawTs = streakDoc?.updatedAt || streakDoc?.updated_at || streakDoc?.createdAt || streakDoc?.created_at;
+    if (rawTs) {
+      const d = new Date(rawTs);
+      if (!isNaN(d.getTime())) {
+        latest = getDateInIST(d);
       }
     }
   }
@@ -386,19 +397,44 @@ const persistStreakDoc = async (streakDoc) => {
     if (typeof streakDoc.save === "function") {
       await streakDoc.save();
     }
-    if (streakDoc._id) {
+    const rowId = streakDoc._id || streakDoc.id;
+    const studentIdStr = streakDoc.studentId ? String(streakDoc.studentId) : "";
+    const effectiveLast = String(streakDoc.lastActiveDateIST || "").trim();
+
+    if (rowId) {
       await StudentStreak.updateOne(
-        { _id: streakDoc._id },
+        { _id: rowId },
         {
           $set: {
             currentStreak: streakDoc.currentStreak || 0,
             longestStreak: streakDoc.longestStreak || 0,
-            lastActiveDateIST: streakDoc.lastActiveDateIST || "",
+            lastActiveDateIST: effectiveLast,
             activityHistory: streakDoc.activityHistory || [],
             unlockedBadges: streakDoc.unlockedBadges || [],
           },
         }
       ).catch(() => {});
+
+      // Guaranteed direct Supabase write for core streak columns so last_active_date_ist NEVER stays blank
+      await supabase
+        .from("student_streaks")
+        .update({
+          current_streak: Number(streakDoc.currentStreak || 0),
+          longest_streak: Number(streakDoc.longestStreak || 0),
+          last_active_date_ist: effectiveLast,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", String(rowId));
+    } else if (studentIdStr) {
+      await supabase
+        .from("student_streaks")
+        .update({
+          current_streak: Number(streakDoc.currentStreak || 0),
+          longest_streak: Number(streakDoc.longestStreak || 0),
+          last_active_date_ist: effectiveLast,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("student_id", studentIdStr);
     }
   } catch (err) {
     console.warn("[StreakService] persistStreakDoc warning:", err.message);
@@ -985,29 +1021,35 @@ export const resetExpiredStreaksAtMidnightIST = async () => {
   try {
     const todayStrIST = getDateInIST();
     const yesterdayStrIST = getYesterdayInIST(todayStrIST);
-    const activeStreaks = await StudentStreak.find({ currentStreak: { $gt: 0 } }).lean();
+    const { data: activeStreaks, error } = await supabase
+      .from("student_streaks")
+      .select("*")
+      .gt("current_streak", 0);
+    if (error) {
+      console.warn("[StreakService] midnight IST fetch warning:", error.message);
+      return;
+    }
     let resetCount = 0;
 
     for (const doc of activeStreaks || []) {
-      // Check both lastActiveDateIST and activityHistory so yesterday's completed streak is NEVER wiped at midnight
       const effectiveLast = getEffectiveLastActiveDateIST(doc);
-      const historyStreak = computeConsecutiveStreakFromHistory(doc, todayStrIST);
+      // Streak stays ALIVE if last active was today OR yesterday in IST.
+      // It resets to 0 ONLY if the student missed the entire previous day (i.e. neither today nor yesterday).
       const isAlive =
         effectiveLast === todayStrIST ||
-        effectiveLast === yesterdayStrIST ||
-        historyStreak > 0;
+        effectiveLast === yesterdayStrIST;
 
       if (!isAlive) {
-        await StudentStreak.updateOne(
-          { _id: doc._id },
-          { $set: { currentStreak: 0 } }
-        ).catch(() => {});
+        await supabase
+          .from("student_streaks")
+          .update({ current_streak: 0, updated_at: new Date().toISOString() })
+          .eq("id", doc.id);
         resetCount++;
-      } else if (effectiveLast && effectiveLast !== doc.lastActiveDateIST) {
-        await StudentStreak.updateOne(
-          { _id: doc._id },
-          { $set: { lastActiveDateIST: effectiveLast } }
-        ).catch(() => {});
+      } else if (effectiveLast && effectiveLast !== doc.last_active_date_ist) {
+        await supabase
+          .from("student_streaks")
+          .update({ last_active_date_ist: effectiveLast })
+          .eq("id", doc.id);
       }
     }
     if (resetCount > 0) {
