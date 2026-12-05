@@ -128,7 +128,7 @@ const protectStudent = async (req, res, next) => {
               user: null,
               name: userDoc.name || decoded.name || "Self-Study Student",
               phone: last10 || userDoc.phone || decoded.phone || cleanP,
-              email: userDoc.email || decoded.email || `direct_${last10 || cleanP}@classtech.selfstudy`,
+              email: (userDoc.email || decoded.email || "").trim(),
               parentName: "Parent",
               parentPhone: last10 || userDoc.phone || decoded.phone || cleanP,
               parent_name: "Parent",

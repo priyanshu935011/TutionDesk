@@ -210,19 +210,38 @@ const resolveDueDate = ({ feePlanType, joinedOn, dueDate, feeStatus = "paid" }) 
 };
 
 const generateEnrollmentNumber = async (userId) => {
-  const latestStudent = await Student.findOne({})
-    .sort({ createdAt: -1 })
-    .select("enrollmentNumber");
+  // Unique enrollment number for institute-enrolled students: strictly <= 5 digits (10001..99999)
+  const existingStudents = await Student.find(userId ? { user: userId } : {})
+    .select("enrollmentNumber")
+    .lean();
 
-  const maxNumber = Number(
-    String(latestStudent?.enrollmentNumber || "")
-      .replace(/\D/g, "")
-      .trim()
+  const usedSet = new Set(
+    (existingStudents || [])
+      .map((s) => String(s?.enrollmentNumber || "").trim())
+      .filter(Boolean)
   );
 
-  const nextNumber = Number.isFinite(maxNumber) && maxNumber > 0 ? maxNumber + 1 : 1;
+  let maxNum = 0;
+  for (const enr of usedSet) {
+    if (/^\d{1,5}$/.test(enr)) {
+      const n = Number(enr);
+      if (n > maxNum && n < 99999) maxNum = n;
+    }
+  }
 
-  return `ENR${String(nextNumber).padStart(4, "0")}`;
+  let candidate = maxNum > 0 ? maxNum + 1 : 10001;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (candidate > 99999) {
+      candidate = Math.floor(10000 + Math.random() * 90000);
+    }
+    const code = String(candidate);
+    if (!usedSet.has(code)) {
+      const clash = await Student.findOne({ enrollmentNumber: code }).select("_id").lean();
+      if (!clash) return code;
+    }
+    candidate = candidate < 99999 ? candidate + 1 : Math.floor(10000 + Math.random() * 90000);
+  }
+  return String(Math.floor(10000 + Math.random() * 90000));
 };
 
 export const getStudents = async (req, res) => {

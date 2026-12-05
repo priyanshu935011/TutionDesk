@@ -101,10 +101,14 @@ export const verifyDirectStudentOtp = async (req, res) => {
     const identifier = decoded.identifier;
     const isEmail = identifier.includes("@");
     const phone = isEmail ? "" : identifier.replace(/\D/g, "");
-    const email = isEmail ? identifier.toLowerCase() : `direct_${phone}@classtech.selfstudy`;
+    const email = isEmail ? identifier.toLowerCase() : "";
 
-    // 1. Find or create User
-    let user = await User.findOne({ $or: [{ email }, ...(phone ? [{ phone }] : [])] });
+    // 1. Find or create User (never assign synthetic @classtech.selfstudy emails)
+    const userOrConds = [
+      ...(email ? [{ email }] : []),
+      ...(phone ? [{ phone }] : []),
+    ];
+    let user = userOrConds.length > 0 ? await User.findOne({ $or: userOrConds }) : null;
     let isNewUser = false;
 
     if (!user) {
@@ -112,7 +116,7 @@ export const verifyDirectStudentOtp = async (req, res) => {
       user = await User.create({
         name: name || "Self-Study Student",
         email,
-        phone: phone || "9999999999",
+        phone: phone || "",
         role: "student",
         student_type: "independent_direct",
         password: crypto.randomBytes(16).toString("hex"),
@@ -124,13 +128,17 @@ export const verifyDirectStudentOtp = async (req, res) => {
 
     // 2. Find or create Student profile
     const freeLimit = await getTierFlashcardLimit("free");
-    let student = await Student.findOne({ $or: [{ phone: user.phone || phone }, { email: user.email }] });
+    const studentOrConds = [
+      ...((user.phone || phone) ? [{ phone: user.phone || phone }] : []),
+      ...(user.email ? [{ email: user.email }] : []),
+    ];
+    let student = studentOrConds.length > 0 ? await Student.findOne({ $or: studentOrConds }) : null;
     if (!student) {
       student = await Student.create({
         user: null,
         name: user.name || name,
         phone: user.phone || phone,
-        email: user.email,
+        email: user.email || "",
         parentName: "Parent",
         parentPhone: user.phone || phone,
         parent_name: "Parent",

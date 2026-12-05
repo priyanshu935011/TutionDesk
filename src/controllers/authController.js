@@ -890,21 +890,19 @@ async function createIndependentStudentDirect(cleanPhone, name = "Self-Study Stu
   }
 
   const run = (async () => {
-    const email = `direct_${last10}@classtech.selfstudy`;
-
+    // Do not assign synthetic/placeholder emails (e.g. @classtech.selfstudy) to new users
     let user = await User.findOne({
       $or: [
         { phone: last10 },
         { phone: `+91${last10}` },
         { phone: `91${last10}` },
         ...(last10.length >= 7 ? [{ phone: { $regex: `${last10}$`, $options: "i" } }] : []),
-        { email },
       ],
     });
     if (!user) {
       user = await User.create({
         name,
-        email,
+        email: "",
         phone: last10,
         role: "student",
         student_type: "independent_direct",
@@ -917,13 +915,14 @@ async function createIndependentStudentDirect(cleanPhone, name = "Self-Study Stu
       }
     }
 
-    let student = await findExistingStudentDoc(last10, user.email || email);
+    const userEmail = (user.email || "").trim();
+    let student = await findExistingStudentDoc(last10, userEmail);
     if (!student) {
       student = await Student.create({
         user: null,
         name: user.name || name,
         phone: last10,
-        email: user.email || email,
+        email: userEmail,
         parentName: "Parent",
         parentPhone: last10,
         parent_name: "Parent",
@@ -1270,7 +1269,7 @@ export const verifyLoginOtp = async (req, res) => {
               user: null,
               name: user.name || "Self-Study Student",
               phone: last10 || user.phone || phone || cleanP,
-              email: user.email || `direct_${last10 || cleanP}@classtech.selfstudy`,
+              email: (user.email || "").trim(),
               parentName: "Parent",
               parentPhone: last10 || user.phone || phone || cleanP,
               parent_name: "Parent",
