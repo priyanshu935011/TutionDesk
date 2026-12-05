@@ -7,6 +7,7 @@ import UptimeEvent from "../models/UptimeEvent.js";
 import { updateConcurrentPeak } from "../utils/activityTracker.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";
 import redisClient from "../config/redis.js";
+import { checkAccountBanStatus, SUPPORT_EMAIL } from "../services/banService.js";
 
 const protect = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -38,6 +39,24 @@ const protect = async (req, res, next) => {
         institute: null,
       };
       return next();
+    }
+
+    // Enforce Ban / Restriction across all protected routes immediately
+    const banStatus = await checkAccountBanStatus({
+      userId: decoded.id || decoded._id || "",
+      studentId: decoded.studentId || "",
+      phone: decoded.phone || decoded.parentPhone || "",
+      email: decoded.email || "",
+    });
+    if (banStatus.isBanned) {
+      return res.status(403).json({
+        success: false,
+        accountBanned: true,
+        isBanned: true,
+        supportEmail: banStatus.supportEmail || SUPPORT_EMAIL,
+        banReason: banStatus.banReason || "",
+        message: banStatus.message,
+      });
     }
 
     let user = null;
@@ -363,6 +382,24 @@ export const optionalAuth = async (req, res, next) => {
         institute: null,
       };
       return next();
+    }
+
+    // Enforce Ban / Restriction across all protected routes immediately
+    const banStatus = await checkAccountBanStatus({
+      userId: decoded.id || decoded._id || "",
+      studentId: decoded.studentId || "",
+      phone: decoded.phone || decoded.parentPhone || "",
+      email: decoded.email || "",
+    });
+    if (banStatus.isBanned) {
+      return res.status(403).json({
+        success: false,
+        accountBanned: true,
+        isBanned: true,
+        supportEmail: banStatus.supportEmail || SUPPORT_EMAIL,
+        banReason: banStatus.banReason || "",
+        message: banStatus.message,
+      });
     }
 
     const userId = decoded.id || decoded._id || decoded.userId || decoded.sub || decoded.studentId;

@@ -58,6 +58,11 @@ import {
   buildOtpMessage,
   fetchTextBeeDevices,
 } from "../utils/smsHelper.js";
+import {
+  setAccountBanStatus,
+  checkAccountBanStatus,
+  loadBanRegistry,
+} from "../services/banService.js";
 
 const getAdminEmails = async () => {
   try {
@@ -1211,14 +1216,27 @@ export const getAdminStudents = async (req, res) => {
       return true;
     });
 
+    const banRegistry = await loadBanRegistry();
     const studentsWithDetails = await Promise.all(
       realStudents.map(async (student) => {
         const institute = student.user
           ? await Institute.findById(student.user).select("name")
           : null;
+        const sObj = student.toJSON();
+        const sId = String(sObj._id || sObj.id || "");
+        const sPhone = String(sObj.phone || "").replace(/\D/g, "").slice(-10);
+        const sEmail = String(sObj.email || "").trim().toLowerCase();
+        const banEntry =
+          banRegistry.byId[sId] ||
+          (sPhone.length >= 10 ? banRegistry.byPhone[sPhone] : null) ||
+          (sEmail ? banRegistry.byEmail[sEmail] : null) ||
+          null;
+        const isBanned = Boolean(sObj.isBanned || sObj.is_banned || banEntry);
 
         return {
-          ...student.toJSON(),
+          ...sObj,
+          isBanned,
+          banReason: sObj.banReason || sObj.ban_reason || banEntry?.reason || "",
           instituteName: institute ? institute.name : "Unknown",
         };
       })
@@ -4533,5 +4551,40 @@ export const deleteAdminInstituteBranch = async (req, res) => {
     return res.json({ success: true, message: "Branch deleted successfully." });
   } catch (error) {
     return res.status(500).json({ message: error.message });
+  }
+};
+
+
+/**
+ * Super Admin: Ban / Restrict or Unban a student/user account
+ * PUT /api/admin/students/:id/ban  or  PUT /api/admin/users/:id/ban
+ */
+export const toggleAccountBanStatus = async (req, res) => {
+  try {
+    const targetId = req.params.id;
+    const { isBanned, reason = "", phone = "", email = "" } = req.body || {};
+    const shouldBan = isBanned === true || isBanned === "true";
+
+    const result = await setAccountBanStatus({
+      targetId,
+      phone,
+      email,
+      isBanned: shouldBan,
+      reason,
+    });
+
+    return res.json({
+      success: true,
+      message: shouldBan
+        ? "Account has been banned/restricted. The user will be logged out automatically."
+        : "Account restriction removed. The user can now log in again.",
+      ...result,
+    });
+  } catch (error) {
+    console.error("toggleAccountBanStatus error:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Could not update ban status.",
+    });
   }
 };

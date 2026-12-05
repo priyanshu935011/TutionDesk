@@ -17,6 +17,7 @@ import {
   approveInstitutePayout,
   getAdminTeachers,
   getAdminStudents,
+  toggleAccountBanStatus,
   updateAdminTeacher,
   deleteAdminTeacher,
   updateAdminStudent,
@@ -190,6 +191,8 @@ router.route("/teachers/:id")
 
 router.route("/students")
   .get(getAdminStudents);
+router.put("/students/:id/ban", toggleAccountBanStatus);
+router.put("/users/:id/ban", toggleAccountBanStatus);
 router.route("/students/:id")
   .put(updateAdminStudent)
   .delete(deleteAdminStudent);

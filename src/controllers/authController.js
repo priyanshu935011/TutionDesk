@@ -9,6 +9,7 @@ import ContactMessage from "../models/ContactMessage.js";
 import redisClient from "../config/redis.js";
 import { sendResetEmail, sendDemoRequestEmail, sendOTPEmail } from "../utils/mailer.js";
 import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
+import { checkAccountBanStatus, SUPPORT_EMAIL } from "../services/banService.js";
 import { signSessionToken } from "../utils/jwtHelper.js";
 import ConsentRecord from "../models/ConsentRecord.js";
 import { DPDP_NOTICE_VERSION } from "../utils/dpdpConfig.js";
@@ -976,6 +977,21 @@ export const sendLoginOtp = async (req, res) => {
       return res.status(400).json({ success: false, message: "Please enter a valid personal mobile number." });
     }
 
+    // Block login OTP immediately for banned/restricted users
+    const banStatus = await checkAccountBanStatus({
+      phone: isEmail ? "" : last10,
+      email: isEmail ? rawIdentifier.toLowerCase() : "",
+    });
+    if (banStatus.isBanned) {
+      return res.status(403).json({
+        success: false,
+        accountBanned: true,
+        supportEmail: banStatus.supportEmail || SUPPORT_EMAIL,
+        banReason: banStatus.banReason || "",
+        message: banStatus.message,
+      });
+    }
+
     // 2. Cooldown per identifier: 60 seconds interval
     const cleanCooldownKey = isEmail ? rawIdentifier.toLowerCase() : last10;
     const lastSentTime = loginOtpPhoneCooldown.get(cleanCooldownKey) || 0;
@@ -1209,6 +1225,17 @@ export const verifyLoginOtp = async (req, res) => {
     // =========================================================================
     // CASE 2: EXISTING USER IN USER COLLECTION
     // =========================================================================
+    const verifyBanStatus = await checkAccountBanStatus({ phone, email });
+    if (verifyBanStatus.isBanned) {
+      return res.status(403).json({
+        success: false,
+        accountBanned: true,
+        supportEmail: verifyBanStatus.supportEmail || SUPPORT_EMAIL,
+        banReason: verifyBanStatus.banReason || "",
+        message: verifyBanStatus.message,
+      });
+    }
+
     let user = await User.findOne({
       $or: [
         ...(phone ? [
@@ -1496,5 +1523,53 @@ export const verifyLoginOtp = async (req, res) => {
       success: false,
       message: error.message || "Failed to complete login. Please try again.",
     });
+  }
+};
+
+/**
+ * Lightweight endpoint called on every app open to check whether the logged-in
+ * user/student has been banned or restricted by Super Admin.
+ */
+export const getAccountStatus = async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || "";
+    if (!authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ success: false, message: "Not authorized" });
+    }
+    const token = authHeader.substring(7).trim().replace(/^["']+|["']+$|\\"/g, "");
+    const decoded = verifyJwtToken(token);
+    if (!decoded || typeof decoded !== "object") {
+      return res.status(401).json({ success: false, message: "Invalid token" });
+    }
+    if (decoded.role === "super_admin" || decoded.id === "super-admin") {
+      return res.json({ success: true, isBanned: false, supportEmail: SUPPORT_EMAIL });
+    }
+
+    const status = await checkAccountBanStatus({
+      userId: decoded.id || decoded._id || "",
+      studentId: decoded.studentId || "",
+      phone: decoded.phone || decoded.parentPhone || "",
+      email: decoded.email || "",
+    });
+
+    if (status.isBanned) {
+      return res.status(403).json({
+        success: false,
+        isBanned: true,
+        accountBanned: true,
+        banReason: status.banReason || "",
+        supportEmail: status.supportEmail || SUPPORT_EMAIL,
+        message: status.message,
+      });
+    }
+
+    return res.json({
+      success: true,
+      isBanned: false,
+      supportEmail: SUPPORT_EMAIL,
+    });
+  } catch (err) {
+    console.warn("[getAccountStatus] warning:", err.message);
+    return res.json({ success: true, isBanned: false, supportEmail: SUPPORT_EMAIL });
   }
 };
