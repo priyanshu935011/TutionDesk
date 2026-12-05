@@ -12,6 +12,16 @@ import redisClient from "../config/redis.js";
 import cloudinary from "../utils/cloudinary.js";
 import { deleteCache } from "../utils/cache.js";
 import { signSessionToken } from "../utils/jwtHelper.js";
+import { isSubscriptionExpired } from "../utils/subscription.js";
+
+const isStudentArchivedFlag = (s) =>
+  Boolean(
+    s &&
+      (s.isArchived === true ||
+        s.is_archived === true ||
+        String(s.isArchived).toLowerCase() === "true" ||
+        String(s.is_archived).toLowerCase() === "true")
+  );
 
 const generateToken = (payload) => signSessionToken(payload, "30d");
 
@@ -91,81 +101,57 @@ export const studentLogin = async (req, res) => {
       return res.status(401).json({ message: "Invalid email or password" });
     }
 
-    // Check if matching student accounts are archived
-    const activeMatchedStudents = matchedStudents.filter((s) => s.isArchived !== true);
-    if (activeMatchedStudents.length === 0 && matchedStudents.length > 0) {
-      return res.status(403).json({ message: "Your student account has been archived. Please contact your tuition administrator." });
-    }
-
-    // Filter students with at least one active batch
+    // Evaluate institute & archive status for matched students.
+    // Archived students and students whose institute subscription has expired are ALLOWED to log in
+    // and are automatically delinked to the AI Student Dashboard (independent_direct) with no institute info.
     const Batch = (await import("../models/Batch.js")).default;
-    const unarchivedMatchedStudents = [];
-    for (const st of activeMatchedStudents) {
+    const activeInstituteStudents = [];
+    let portalDisabledForActive = false;
+
+    for (const st of matchedStudents) {
+      if (isStudentArchivedFlag(st)) {
+        continue; // Delinked — allowed to login as independent_direct
+      }
       const stBatchId = st.batch?._id || st.batch;
       if (stBatchId) {
-        const stBatch = await Batch.findById(stBatchId);
+        const stBatch = await Batch.findById(stBatchId).catch(() => null);
         if (stBatch && stBatch.status === "archived") {
-          continue;
+          continue; // Delinked — allowed to login as independent_direct
         }
       }
-      unarchivedMatchedStudents.push(st);
-    }
-
-    if (unarchivedMatchedStudents.length === 0 && activeMatchedStudents.length > 0) {
-      return res.status(403).json({ message: "Your assigned batch has been archived. Please contact your tuition administrator." });
-    }
-
-    matchedStudents = unarchivedMatchedStudents;
-
-    // Verify subscription status of at least one institution and check portal toggle
-    let hasActiveSubscription = false;
-    let portalDisabled = false;
-    let evaluatedCount = 0;
-
-    for (const student of matchedStudents) {
       const inst = await resolveInstituteForUserId(
-        student.user,
+        st.user,
         "status subscriptionEnd studentPortalEnabled"
       );
-      if (inst) {
-        evaluatedCount++;
-        if (inst.studentPortalEnabled === false) {
-          portalDisabled = true;
-          continue;
-        }
-        const isExpired =
-          inst.status !== "active" ||
-          (inst.subscriptionEnd && new Date(inst.subscriptionEnd).getTime() < Date.now());
-        if (!isExpired) {
-          hasActiveSubscription = true;
-          break;
-        }
+      if (!inst || isSubscriptionExpired(inst)) {
+        continue; // Delinked — expired institute or direct student
+      }
+      if (inst.studentPortalEnabled === false) {
+        portalDisabledForActive = true;
+        continue;
+      }
+      activeInstituteStudents.push(st);
+    }
+
+    const isDelinkedLogin = activeInstituteStudents.length === 0;
+    if (portalDisabledForActive && isDelinkedLogin) {
+      // Only block if ALL matched students belonged to an active, non-expired institute with portal disabled
+      const hasAnyArchivedOrExpired = matchedStudents.some((s) => isStudentArchivedFlag(s)) || matchedStudents.length > 0;
+      if (!hasAnyArchivedOrExpired) {
+        return res.status(403).json({
+          message: "Student portal is disabled for this institute",
+        });
       }
     }
 
-    if (evaluatedCount === 0 && matchedStudents.length > 0) {
-      hasActiveSubscription = true;
-    }
-
-    if (portalDisabled && !hasActiveSubscription) {
-      return res.status(403).json({
-        message: "Student portal is disabled for this institute",
-      });
-    }
-
-    if (!hasActiveSubscription) {
-      return res.status(403).json({
-        message: "Your institute subscription has expired.",
-        subscriptionExpired: true,
-      });
-    }
+    const candidatesForLogin = isDelinkedLogin ? matchedStudents : activeInstituteStudents;
 
     // Check if there are multiple unique students (siblings/different kids)
-    const uniqueEnrollmentNumbers = [...new Set(matchedStudents.map(s => s.enrollmentNumber))];
+    const uniqueEnrollmentNumbers = [...new Set(candidatesForLogin.map(s => s.enrollmentNumber))];
 
     if (uniqueEnrollmentNumbers.length > 1 && !enrollmentNumber) {
       const profilesMap = new Map();
-      matchedStudents.forEach(student => {
+      candidatesForLogin.forEach(student => {
         if (!profilesMap.has(student.enrollmentNumber)) {
           profilesMap.set(student.enrollmentNumber, {
             name: student.name,
@@ -181,16 +167,19 @@ export const studentLogin = async (req, res) => {
       });
     }
 
-    let finalMatchedStudents = matchedStudents;
+    let finalMatchedStudents = candidatesForLogin;
     if (enrollmentNumber) {
-      finalMatchedStudents = matchedStudents.filter(s => s.enrollmentNumber === enrollmentNumber);
+      finalMatchedStudents = candidatesForLogin.filter(s => s.enrollmentNumber === enrollmentNumber);
       if (finalMatchedStudents.length === 0) {
         return res.status(401).json({ message: "Invalid profile selected" });
       }
     }
 
     const matchedStudent = finalMatchedStudents[0];
-    const activeInstitute = await resolveInstituteForUserId(matchedStudent.user, "name brandingEnabled logoUrl themeColor aiStudentEnabled aiWalletBalance aiCreditsPerRupee");
+    const activeInstitute = isDelinkedLogin
+      ? null
+      : await resolveInstituteForUserId(matchedStudent.user, "name brandingEnabled logoUrl themeColor aiStudentEnabled aiWalletBalance aiCreditsPerRupee");
+    const effectiveStudentType = isDelinkedLogin || !activeInstitute ? "independent_direct" : "institute_enrolled";
 
     const sessionId = Date.now().toString() + "_" + Math.random().toString(36).substring(2, 11);
 
@@ -212,19 +201,28 @@ export const studentLogin = async (req, res) => {
         id: matchedStudent._id,
         role: "student",
         studentId: matchedStudent._id,
-        instituteId: matchedStudent.user,
+        instituteId: isDelinkedLogin ? null : matchedStudent.user,
         email: matchedStudent.email,
         phone: matchedStudent.phone,
         enrollmentNumber: matchedStudent.enrollmentNumber,
+        student_type: effectiveStudentType,
         sessionId,
       }),
+      studentType: effectiveStudentType,
+      student_type: effectiveStudentType,
+      isDirectStudent: isDelinkedLogin || !activeInstitute,
+      isDelinked: isDelinkedLogin,
+      dashboard_type: isDelinkedLogin ? "new" : (matchedStudent.dashboard_type || "new"),
       student: {
         id: matchedStudent._id,
         name: matchedStudent.name,
         email: matchedStudent.email,
         phone: matchedStudent.phone,
         enrollmentNumber: matchedStudent.enrollmentNumber,
-        batch: matchedStudent.batch,
+        student_type: effectiveStudentType,
+        isDirectStudent: isDelinkedLogin || !activeInstitute,
+        dashboard_type: isDelinkedLogin ? "new" : (matchedStudent.dashboard_type || "new"),
+        batch: isDelinkedLogin ? null : matchedStudent.batch,
         institute: activeInstitute
           ? {
               id: activeInstitute._id,

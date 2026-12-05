@@ -36,6 +36,108 @@ import { logInstituteActivity } from "../utils/activityLogger.js";
 import { parseFcmTokens, addFcmToken, removeFcmToken, serializeTokensForDb } from "../utils/fcmTokenHelper.js";
 import { cascadeDeleteStudent } from "../utils/cascadeErasure.js";
 import { isReceptionist, isReceptionistFeatureAllowed, isHiredTeacher } from "../utils/staffPermissionHelper.js";
+import { isSubscriptionExpired } from "../utils/subscription.js";
+
+const isStudentArchivedRecord = (s) =>
+  Boolean(
+    s &&
+      (s.isArchived === true ||
+        s.is_archived === true ||
+        String(s.isArchived).toLowerCase() === "true" ||
+        String(s.is_archived).toLowerCase() === "true")
+  );
+
+const buildDelinkedClassEntry = (student, studentStreakCount = 0, studentLongestStreak = 0) => {
+  const fLimit = student.flashcards_limit ?? student.flashcardsLimit ?? 25;
+  const fCreated = student.flashcards_created ?? student.flashcardsCreated ?? 0;
+  const fRemaining = Math.max(0, fLimit - fCreated);
+  const pTier = student.plan_tier || student.planTier || "free";
+  return {
+    studentId: String(student._id || student.id),
+    id: String(student._id || student.id),
+    _id: String(student._id || student.id),
+    enrollmentNumber: student.enrollmentNumber || "STU-D2C",
+    streak: studentStreakCount,
+    streakDays: studentStreakCount,
+    currentStreak: studentStreakCount,
+    longestStreak: studentLongestStreak,
+    dashboard_type: "new",
+    dashboardType: "new",
+    instituteName: "ClassTech",
+    institute_name: "ClassTech",
+    themeColor: "#4F46E5",
+    brandingEnabled: true,
+    logoUrl: "",
+    isDirectStudent: true,
+    is_direct_student: true,
+    isDelinked: true,
+    student_type: "independent_direct",
+    studentType: "independent_direct",
+    aiStudentEnabled: true,
+    aiEnabled: true,
+    batchName: "Self-Study",
+    batch_name: "Self-Study",
+    batches: [],
+    batchIds: [],
+    batch_ids: [],
+    flashcards_limit: fLimit,
+    flashcardsLimit: fLimit,
+    flashcards_created: fCreated,
+    flashcardsCreated: fCreated,
+    flashcards_remaining: fRemaining,
+    flashcardsRemaining: fRemaining,
+    plan_tier: pTier,
+    planTier: pTier,
+    student: {
+      id: String(student._id || student.id),
+      _id: String(student._id || student.id),
+      name: student.name || "Student",
+      enrollmentNumber: student.enrollmentNumber || "STU-D2C",
+      phone: student.phone || "",
+      email: student.email || "",
+      profilePicture: student.profilePicture || "",
+      avatar: student.avatar || student.customFields?.avatar || "",
+      streak: studentStreakCount,
+      streakDays: studentStreakCount,
+      currentStreak: studentStreakCount,
+      longestStreak: studentLongestStreak,
+      targetExam: student.targetExam || student.customFields?.targetExam || "Boards / JEE / NEET",
+      goal: student.goal || student.target_goal || student.customFields?.goal || student.targetExam || "NEET",
+      target_goal: student.target_goal || student.goal || student.customFields?.goal || "NEET",
+      gender: student.gender || student.customFields?.gender || "",
+      dob: student.dob || student.customFields?.dob || "",
+      student_type: "independent_direct",
+      studentType: "independent_direct",
+      isDirectStudent: true,
+      isDelinked: true,
+      dashboard_type: "new",
+      dashboardType: "new",
+      flashcards_limit: fLimit,
+      flashcardsLimit: fLimit,
+      flashcards_created: fCreated,
+      flashcardsCreated: fCreated,
+      flashcards_remaining: fRemaining,
+      flashcardsRemaining: fRemaining,
+      plan_tier: pTier,
+      planTier: pTier,
+      paidAmount: 0,
+      pendingAmount: 0,
+      totalFees: 0,
+      paymentHistory: [],
+    },
+    summary: {
+      studyNotesCount: 0,
+      testsCount: 0,
+      attendance: { attendancePercentage: 0 },
+      fees: { pendingFees: 0, paidFees: 0 },
+    },
+    attendance: [],
+    notes: [],
+    testResults: [],
+    notices: [],
+    timetable: null,
+  };
+};
 
 const formatDate = (val) => (val ? new Date(val).toLocaleDateString("en-IN") : "-");
 
@@ -2135,6 +2237,8 @@ export const getStudentSyncData = async (req, res) => {
 
     const students = req.students || (req.student ? [req.student] : []);
     const siblings = [];
+    const delinkedSiblings = [];
+    const activeEnrollmentSet = new Set();
 
     for (const student of students) {
       let studentStreakCount = 0;
@@ -2146,93 +2250,41 @@ export const getStudentSyncData = async (req, res) => {
           studentLongestStreak = sStreak.longestStreak || studentStreakCount;
         }
       } catch (_) {}
-      let institute = await Institute.findById(student.user).select(
-        "_id name status subscriptionEnd brandingEnabled logoUrl themeColor allowedFeatures adminUser upiId aiEnabled aiStudentEnabled"
-      );
-      if (!institute) {
-        institute = await Institute.findOne({ adminUser: student.user }).select(
+
+      const isArchived = isStudentArchivedRecord(student);
+      let institute = null;
+
+      if (!isArchived && student.user) {
+        institute = await Institute.findById(student.user).select(
           "_id name status subscriptionEnd brandingEnabled logoUrl themeColor allowedFeatures adminUser upiId aiEnabled aiStudentEnabled"
         );
-      }
-      if (!institute) {
-        const uDoc = await User.findById(student.user).select("institute");
-        if (uDoc && uDoc.institute) {
-          institute = await Institute.findById(uDoc.institute).select(
+        if (!institute) {
+          institute = await Institute.findOne({ adminUser: student.user }).select(
             "_id name status subscriptionEnd brandingEnabled logoUrl themeColor allowedFeatures adminUser upiId aiEnabled aiStudentEnabled"
           );
         }
+        if (!institute) {
+          const uDoc = await User.findById(student.user).select("institute");
+          if (uDoc && uDoc.institute) {
+            institute = await Institute.findById(uDoc.institute).select(
+              "_id name status subscriptionEnd brandingEnabled logoUrl themeColor allowedFeatures adminUser upiId aiEnabled aiStudentEnabled"
+            );
+          }
+        }
       }
-      if (!institute) {
-        // Direct / Independent D2C Student or Archived student without active institute
-        const d2cDashType = student.dashboard_type || student.dashboardType || "new";
-        const d2cClass = {
-          studentId: String(student._id || student.id),
-          id: String(student._id || student.id),
-          _id: String(student._id || student.id),
-          streak: studentStreakCount,
-          streakDays: studentStreakCount,
-          currentStreak: studentStreakCount,
-          longestStreak: studentLongestStreak,
-          dashboard_type: d2cDashType,
-          dashboardType: d2cDashType,
-          instituteName: "ClassTech",
-          institute_name: "ClassTech",
-          themeColor: "#4F46E5",
-          brandingEnabled: true,
-          logoUrl: "",
-          isDirectStudent: true,
-          is_direct_student: true,
-          student_type: student.student_type || "independent_direct",
-          aiStudentEnabled: true,
-          aiEnabled: true,
-          batchName: "Self-Study",
-          batch_name: "Self-Study",
-          batches: [],
-          batchIds: [],
-          batch_ids: [],
-          student: {
-            id: String(student._id || student.id),
-            _id: String(student._id || student.id),
-            name: student.name || "Student",
-            enrollmentNumber: student.enrollmentNumber || "STU-D2C",
-            phone: student.phone || "",
-            email: student.email || "",
-            streak: studentStreakCount,
-            streakDays: studentStreakCount,
-            currentStreak: studentStreakCount,
-            longestStreak: studentLongestStreak,
-            targetExam: student.targetExam || student.customFields?.targetExam || "Boards / JEE / NEET",
-            goal: student.goal || student.target_goal || student.customFields?.goal || student.targetExam || "NEET",
-            target_goal: student.target_goal || student.goal || student.customFields?.goal || "NEET",
-            gender: student.gender || student.customFields?.gender || "",
-            dob: student.dob || student.customFields?.dob || "",
-            student_type: student.student_type || "independent_direct",
-            dashboard_type: d2cDashType,
-            dashboardType: d2cDashType,
-            paidAmount: 0,
-            pendingAmount: 0,
-            totalFees: 0,
-            paymentHistory: [],
-          },
-          summary: {
-            studyNotesCount: 0,
-            testsCount: 0,
-            attendance: { attendancePercentage: 0 },
-            fees: { pendingFees: 0, paidFees: 0 },
-          },
-          attendance: [],
-          notices: [],
-          timetable: null,
-        };
-        siblings.push(d2cClass);
+
+      const isExpired = !institute || isSubscriptionExpired(institute);
+
+      if (isArchived || isExpired) {
+        // Direct / Independent D2C Student, Archived student, or Student whose Institute subscription has expired:
+        // Delink completely and show AI Student Dashboard with zero institute-related info.
+        delinkedSiblings.push(buildDelinkedClassEntry(student, studentStreakCount, studentLongestStreak));
         continue;
       }
 
-      const isExpired =
-        institute.status !== "active" ||
-        new Date(institute.subscriptionEnd).getTime() < Date.now();
-
-      if (isExpired) continue;
+      if (student.enrollmentNumber) {
+        activeEnrollmentSet.add(String(student.enrollmentNumber).trim());
+      }
 
       const academyAdmin = institute.adminUser
         ? await User.findById(institute.adminUser).select("name email")
@@ -2477,6 +2529,17 @@ export const getStudentSyncData = async (req, res) => {
       }
     }
 
+    // Merge delinked entries when a student has no active institute enrollment
+    const seenDelinkedIds = new Set();
+    for (const dEntry of delinkedSiblings) {
+      const enr = String(dEntry.enrollmentNumber || "").trim();
+      const sid = String(dEntry.studentId || "").trim();
+      if (enr && activeEnrollmentSet.has(enr)) continue;
+      if (sid && seenDelinkedIds.has(sid)) continue;
+      if (sid) seenDelinkedIds.add(sid);
+      siblings.push(dEntry);
+    }
+
     let siblingProfiles = [];
     try {
       const siblingProfilesQuery = [];
@@ -2508,16 +2571,20 @@ export const getStudentSyncData = async (req, res) => {
       if (siblingProfilesQuery.length > 0) {
         const allSiblingStudents = await Student.find({
           $or: siblingProfilesQuery
-        }).select("name enrollmentNumber email phone parentPhone user batch batches enrolledBatchIds");
+        }).select("name enrollmentNumber email phone parentPhone user batch batches enrolledBatchIds isArchived is_archived");
 
         const profilesMap = new Map();
         allSiblingStudents.forEach((s) => {
           if (s && s.enrollmentNumber && !profilesMap.has(s.enrollmentNumber)) {
-            const sbId = String(s.batch?._id || s.batch?.id || s.batch || "");
+            const isDelinkedSibling =
+              isStudentArchivedRecord(s) || !activeEnrollmentSet.has(String(s.enrollmentNumber).trim());
+            const sbId = isDelinkedSibling ? "" : String(s.batch?._id || s.batch?.id || s.batch || "");
             const sbIds = [];
-            if (sbId) sbIds.push(sbId);
-            if (Array.isArray(s.batches)) s.batches.forEach((b) => sbIds.push(String(b._id || b.id || b)));
-            if (Array.isArray(s.enrolledBatchIds)) s.enrolledBatchIds.forEach((b) => sbIds.push(String(b)));
+            if (!isDelinkedSibling) {
+              if (sbId) sbIds.push(sbId);
+              if (Array.isArray(s.batches)) s.batches.forEach((b) => sbIds.push(String(b._id || b.id || b)));
+              if (Array.isArray(s.enrolledBatchIds)) s.enrolledBatchIds.forEach((b) => sbIds.push(String(b)));
+            }
             const cleanSbIds = Array.from(new Set(sbIds.filter(Boolean)));
 
             profilesMap.set(s.enrollmentNumber, {
@@ -2526,6 +2593,8 @@ export const getStudentSyncData = async (req, res) => {
               enrollmentNumber: s.enrollmentNumber,
               email: s.email || "",
               phone: s.phone || s.parentPhone || "",
+              isDirectStudent: isDelinkedSibling,
+              student_type: isDelinkedSibling ? "independent_direct" : "institute_enrolled",
               batchId: sbId,
               batch_id: sbId,
               batchIds: cleanSbIds,
@@ -2540,6 +2609,10 @@ export const getStudentSyncData = async (req, res) => {
     }
 
     const defaultDashType = (siblings && siblings[0] && (siblings[0].dashboard_type || siblings[0].dashboardType)) || "new";
+    const primaryIsDirect = Boolean(siblings && siblings[0] && (siblings[0].isDirectStudent || siblings[0].is_direct_student));
+    const primaryStudentType =
+      (siblings && siblings[0] && (siblings[0].student_type || siblings[0].studentType)) ||
+      (primaryIsDirect ? "independent_direct" : "institute_enrolled");
     const primaryStreak = (siblings && siblings[0] && (siblings[0].streakDays || siblings[0].currentStreak || siblings[0].streak)) || 0;
     const primaryLongest = (siblings && siblings[0] && (siblings[0].longestStreak || siblings[0].streakDays || siblings[0].currentStreak)) || 0;
 
@@ -2547,6 +2620,11 @@ export const getStudentSyncData = async (req, res) => {
       isSyncSummary: true,
       dashboard_type: defaultDashType,
       dashboardType: defaultDashType,
+      student_type: primaryStudentType,
+      studentType: primaryStudentType,
+      isDirectStudent: primaryIsDirect,
+      is_direct_student: primaryIsDirect,
+      isDelinked: Boolean(siblings && siblings[0] && siblings[0].isDelinked),
       streak: primaryStreak,
       streakDays: primaryStreak,
       currentStreak: primaryStreak,
@@ -2584,6 +2662,18 @@ export const getStudentAttendance = async (req, res) => {
     for (const student of students) {
       const stIdStr = String(student._id || student.id || "").trim();
       if (!stIdStr) continue;
+      if (isStudentArchivedRecord(student) || !student.user) {
+        attendanceMap[stIdStr] = [];
+        continue;
+      }
+      let inst = await Institute.findById(student.user).select("status subscriptionEnd").catch(() => null);
+      if (!inst) {
+        inst = await Institute.findOne({ adminUser: student.user }).select("status subscriptionEnd").catch(() => null);
+      }
+      if (!inst || isSubscriptionExpired(inst)) {
+        attendanceMap[stIdStr] = [];
+        continue;
+      }
       const rawAttendance = student.attendanceRecords || student.attendance || [];
       attendanceMap[stIdStr] = Array.isArray(rawAttendance) ? rawAttendance : [];
     }
@@ -2606,6 +2696,10 @@ export const getStudentNotes = async (req, res) => {
 
     for (const student of students) {
       const stIdStr = String(student._id || student.id || "").trim();
+      if (isStudentArchivedRecord(student) || !student.user) {
+        notesMap[stIdStr] = [];
+        continue;
+      }
 
       const studentBatchIds = [];
       if (student.batch) studentBatchIds.push(String(student.batch._id || student.batch.id || student.batch));
@@ -2619,22 +2713,29 @@ export const getStudentNotes = async (req, res) => {
       const activeBatchIdsSet = new Set(activeStudentBatchIds);
 
       const instQueryIds = [student.user];
+      let instExpired = false;
       try {
-        let institute = await Institute.findById(student.user).select("_id adminUser");
+        let institute = await Institute.findById(student.user).select("_id adminUser status subscriptionEnd");
         if (!institute) {
-          institute = await Institute.findOne({ adminUser: student.user }).select("_id adminUser");
+          institute = await Institute.findOne({ adminUser: student.user }).select("_id adminUser status subscriptionEnd");
         }
         if (!institute) {
           const uDoc = await User.findById(student.user).select("institute");
           if (uDoc && uDoc.institute) {
-            institute = await Institute.findById(uDoc.institute).select("_id adminUser");
+            institute = await Institute.findById(uDoc.institute).select("_id adminUser status subscriptionEnd");
           }
         }
-        if (institute) {
+        if (!institute || isSubscriptionExpired(institute)) {
+          instExpired = true;
+        } else {
           instQueryIds.push(String(institute._id));
           if (institute.adminUser) instQueryIds.push(String(institute.adminUser));
         }
       } catch (_) {}
+      if (instExpired) {
+        notesMap[stIdStr] = [];
+        continue;
+      }
       const cleanInstIds = Array.from(new Set(instQueryIds.filter(Boolean)));
 
       const studentNotes = await Note.find({
@@ -3352,6 +3453,8 @@ export const getStudentPortalData = async (req, res) => {
 
     const students = req.students; // all student records from protectStudent middleware
     const classes = [];
+    const delinkedClasses = [];
+    const activeEnrollmentSet = new Set();
 
     // Group all student records by institute owner user ID (student.user) to compute collective fees
     const instituteFeesMap = {};
@@ -3389,89 +3492,43 @@ export const getStudentPortalData = async (req, res) => {
     }
 
     for (const student of students) {
+      let studentStreakCount = 0;
+      let studentLongestStreak = 0;
+      try {
+        const sStreak = await StudentStreak.findOne({ studentId: student._id || student.id });
+        if (sStreak) {
+          studentStreakCount = sStreak.currentStreak || 0;
+          studentLongestStreak = sStreak.longestStreak || studentStreakCount;
+        }
+      } catch (_) {}
+
+      const isArchived = isStudentArchivedRecord(student);
       const instFields = "_id name status subscriptionEnd quizFeatureEnabled recordedLecturesFeatureEnabled testSeriesFeatureEnabled aiEnabled aiStudentEnabled brandingEnabled logoUrl themeColor adminUser allowedFeatures studentCustomFields";
-      let institute = await Institute.findById(student.user).select(instFields);
-      if (!institute) {
-        institute = await Institute.findOne({ adminUser: student.user }).select(instFields);
-      }
-      if (!institute) {
-        const uDoc = await User.findById(student.user).select("institute");
-        if (uDoc && uDoc.institute) {
-          institute = await Institute.findById(uDoc.institute).select(instFields);
+      let institute = null;
+      if (!isArchived && student.user) {
+        institute = await Institute.findById(student.user).select(instFields);
+        if (!institute) {
+          institute = await Institute.findOne({ adminUser: student.user }).select(instFields);
+        }
+        if (!institute) {
+          const uDoc = await User.findById(student.user).select("institute");
+          if (uDoc && uDoc.institute) {
+            institute = await Institute.findById(uDoc.institute).select(instFields);
+          }
         }
       }
-      if (!institute) {
-        // Direct / Independent D2C Student or Archived student without active institute
-        const d2cDashType = student.dashboard_type || student.dashboardType || "new";
-        const d2cClass = {
-          studentId: String(student._id || student.id),
-          id: String(student._id || student.id),
-          _id: String(student._id || student.id),
-          streak: studentStreakCount,
-          streakDays: studentStreakCount,
-          currentStreak: studentStreakCount,
-          longestStreak: studentLongestStreak,
-          dashboard_type: d2cDashType,
-          dashboardType: d2cDashType,
-          instituteName: "ClassTech",
-          institute_name: "ClassTech",
-          themeColor: "#4F46E5",
-          brandingEnabled: true,
-          logoUrl: "",
-          isDirectStudent: true,
-          is_direct_student: true,
-          student_type: student.student_type || "independent_direct",
-          aiStudentEnabled: true,
-          aiEnabled: true,
-          batchName: "Self-Study",
-          batch_name: "Self-Study",
-          batches: [],
-          batchIds: [],
-          batch_ids: [],
-          student: {
-            id: String(student._id || student.id),
-            _id: String(student._id || student.id),
-            name: student.name || "Student",
-            enrollmentNumber: student.enrollmentNumber || "STU-D2C",
-            phone: student.phone || "",
-            email: student.email || "",
-            streak: studentStreakCount,
-            streakDays: studentStreakCount,
-            currentStreak: studentStreakCount,
-            longestStreak: studentLongestStreak,
-            targetExam: student.targetExam || student.customFields?.targetExam || "Boards / JEE / NEET",
-            goal: student.goal || student.target_goal || student.customFields?.goal || student.targetExam || "NEET",
-            target_goal: student.target_goal || student.goal || student.customFields?.goal || "NEET",
-            gender: student.gender || student.customFields?.gender || "",
-            dob: student.dob || student.customFields?.dob || "",
-            student_type: student.student_type || "independent_direct",
-            dashboard_type: d2cDashType,
-            dashboardType: d2cDashType,
-            paidAmount: 0,
-            pendingAmount: 0,
-            totalFees: 0,
-            paymentHistory: [],
-          },
-          summary: {
-            studyNotesCount: 0,
-            testsCount: 0,
-            attendance: { attendancePercentage: 0 },
-            fees: { pendingFees: 0, paidFees: 0 },
-          },
-          attendance: [],
-          notices: [],
-          timetable: null,
-        };
-        siblings.push(d2cClass);
+
+      const isExpired = !institute || isSubscriptionExpired(institute);
+
+      if (isArchived || isExpired) {
+        // Direct / Independent D2C Student, Archived student, or Student whose Institute subscription has expired:
+        // Delink completely and show AI Student Dashboard with zero institute-related info.
+        delinkedClasses.push(buildDelinkedClassEntry(student, studentStreakCount, studentLongestStreak));
         continue;
       }
 
-      const isExpired =
-        institute.status !== "active" ||
-        new Date(institute.subscriptionEnd).getTime() < Date.now();
-
-      if (isExpired) {
-        continue; // skip expired institutes
+      if (student.enrollmentNumber) {
+        activeEnrollmentSet.add(String(student.enrollmentNumber).trim());
       }
 
       const academyAdmin = institute.adminUser
@@ -3762,6 +3819,17 @@ export const getStudentPortalData = async (req, res) => {
     }
 
     // Query all sibling profiles sharing same email, phone, parentPhone, or enrollmentNumber
+    // Merge delinked entries when a student has no active institute enrollment
+    const seenDelinkedPortalIds = new Set();
+    for (const dEntry of delinkedClasses) {
+      const enr = String(dEntry.enrollmentNumber || "").trim();
+      const sid = String(dEntry.studentId || "").trim();
+      if (enr && activeEnrollmentSet.has(enr)) continue;
+      if (sid && seenDelinkedPortalIds.has(sid)) continue;
+      if (sid) seenDelinkedPortalIds.add(sid);
+      classes.push(dEntry);
+    }
+
     let siblingProfiles = [];
     try {
       const siblingProfilesQuery = [];
@@ -3839,51 +3907,23 @@ export const getStudentPortalData = async (req, res) => {
       console.error("Error fetching sibling profiles in getStudentPortalData:", siblingErr);
     }
 
-        if (classes.length === 0 && students.length > 0) {
-      const s = students[0];
-      let inst = await Institute.findById(s.user).select("name brandingEnabled logoUrl themeColor studentCustomFields");
-      if (!inst) {
-        inst = await Institute.findOne({ adminUser: s.user }).select("name brandingEnabled logoUrl themeColor studentCustomFields");
-      }
-      if (!inst) {
-        const uDoc = await User.findById(s.user).select("institute");
-        if (uDoc && uDoc.institute) {
-          inst = await Institute.findById(uDoc.institute).select("name brandingEnabled logoUrl themeColor studentCustomFields");
-        }
-      }
-      classes.push({
-        studentId: s._id,
-        student: {
-          id: s._id,
-          name: s.name,
-          email: s.email,
-          phone: s.phone,
-          parentName: s.parentName || "",
-          parentPhone: s.parentPhone || "",
-          address: s.address || "",
-          profilePicture: s.profilePicture || "",
-          customFields: s.customFields || {},
-          enrollmentNumber: s.enrollmentNumber,
-          batch: s.batch,
-          paidAmount: s.paidAmount || 0,
-          pendingAmount: s.pendingAmount || 0,
-          totalFees: s.totalFees || 0,
-          paymentHistory: s.paymentHistory || [],
-        },
-        teacherName: inst ? inst.name : "Tuition Teacher",
-        instituteName: inst ? inst.name : "Classtech",
-        studentCustomFields: inst?.studentCustomFields || [],
-        batchName: s.batch ? s.batch.name : "General Batch",
-        attendance: s.attendanceRecords || [],
-        notes: [],
-        testResults: [],
-        brandingEnabled: inst ? inst.brandingEnabled !== false : false,
-        logoUrl: (inst && inst.brandingEnabled !== false) ? (inst.logoUrl || null) : null,
-        themeColor: (inst && inst.brandingEnabled !== false) ? (inst.themeColor || "#4C3FBE") : "#4C3FBE",
-      });
+    if (classes.length === 0 && students.length > 0) {
+      classes.push(buildDelinkedClassEntry(students[0], 0, 0));
     }
 
-    const responsePayload = { classes, siblingProfiles };
+    const portalPrimary = classes[0] || {};
+    const portalIsDirect = Boolean(portalPrimary.isDirectStudent || portalPrimary.is_direct_student);
+    const responsePayload = {
+      dashboard_type: portalPrimary.dashboard_type || portalPrimary.dashboardType || "new",
+      dashboardType: portalPrimary.dashboard_type || portalPrimary.dashboardType || "new",
+      student_type: portalPrimary.student_type || (portalIsDirect ? "independent_direct" : "institute_enrolled"),
+      studentType: portalPrimary.student_type || (portalIsDirect ? "independent_direct" : "institute_enrolled"),
+      isDirectStudent: portalIsDirect,
+      is_direct_student: portalIsDirect,
+      isDelinked: Boolean(portalPrimary.isDelinked),
+      classes,
+      siblingProfiles,
+    };
     await setCache(cacheKey, responsePayload, 300); // Cache for 5 minutes
 
     return res.json(responsePayload);

@@ -17,6 +17,62 @@ import { maskIp } from "../utils/piiSanitizer.js";
 import { supabase } from "../utils/supabaseModel.js";
 import { getOrCreateStudentEntitlement } from "../services/studentEntitlementService.js";
 import { getGlobalTrialDefaults } from "./directRegistrationController.js";
+import { isSubscriptionExpired } from "../utils/subscription.js";
+
+const isStudentDocArchived = (s) =>
+  Boolean(
+    s &&
+      (s.isArchived === true ||
+        s.is_archived === true ||
+        String(s.isArchived).toLowerCase() === "true" ||
+        String(s.is_archived).toLowerCase() === "true")
+  );
+
+const resolveEffectiveStudentType = async (studentDoc, fallbackType = "independent_direct") => {
+  if (!studentDoc || !studentDoc.user) return "independent_direct";
+  if (isStudentDocArchived(studentDoc)) return "independent_direct";
+
+  let inst = null;
+  try {
+    inst = await Institute.findById(studentDoc.user).select("status subscriptionEnd");
+    if (!inst) {
+      inst = await Institute.findOne({ adminUser: studentDoc.user }).select("status subscriptionEnd");
+    }
+    if (!inst) {
+      const uDoc = await User.findById(studentDoc.user).select("institute");
+      if (uDoc && uDoc.institute) {
+        inst = await Institute.findById(uDoc.institute).select("status subscriptionEnd");
+      }
+    }
+  } catch (_) {}
+
+  if (!inst || isSubscriptionExpired(inst)) {
+    return "independent_direct";
+  }
+
+  return studentDoc.batch || (Array.isArray(studentDoc.batches) && studentDoc.batches.length > 0)
+    ? "institute_enrolled"
+    : fallbackType || "institute_enrolled";
+};
+
+const sanitizeDelinkedStudentDoc = (studentDoc) => {
+  if (!studentDoc) return null;
+  return {
+    id: studentDoc._id || studentDoc.id,
+    _id: studentDoc._id || studentDoc.id,
+    name: studentDoc.name || "Student",
+    phone: studentDoc.phone || "",
+    email: studentDoc.email || "",
+    enrollmentNumber: studentDoc.enrollmentNumber || "",
+    student_type: "independent_direct",
+    isDirectStudent: true,
+    isDelinked: true,
+    dashboard_type: "new",
+    batch: null,
+    batches: [],
+    institute: null,
+  };
+};
 
 export const SUPER_ADMIN_PHONE = "9310280167";
 export const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || "").toLowerCase().trim();
@@ -1058,7 +1114,7 @@ export const sendLoginOtp = async (req, res) => {
         } else if (role === "student") {
           userType = "student";
           const studentDoc = await Student.findOne({ user: existingUser._id });
-          studentType = (studentDoc && studentDoc.user && studentDoc.batch) ? "institute_enrolled" : (existingUser.student_type || "independent_direct");
+          studentType = await resolveEffectiveStudentType(studentDoc, existingUser.student_type || "independent_direct");
         } else {
           userType = "teacher";
         }
@@ -1080,7 +1136,7 @@ export const sendLoginOtp = async (req, res) => {
         if (studentDoc) {
           isNewUser = false;
           userType = "student";
-          studentType = studentDoc.user ? "institute_enrolled" : "independent_direct";
+          studentType = await resolveEffectiveStudentType(studentDoc, "independent_direct");
         } else {
           isNewUser = true;
           userType = "new_user";
@@ -1308,7 +1364,8 @@ export const verifyLoginOtp = async (req, res) => {
           }
         }
 
-        const studentType = (studentDoc && studentDoc.user && studentDoc.batch) ? "institute_enrolled" : (user.student_type || "independent_direct");
+        const studentType = await resolveEffectiveStudentType(studentDoc, user.student_type || "independent_direct");
+        const isDelinked = studentType === "independent_direct";
         const token = generateToken({
           id: user._id,
           studentId: studentDoc?._id || user._id,
@@ -1330,9 +1387,14 @@ export const verifyLoginOtp = async (req, res) => {
           role: "student",
           userType: "student",
           studentType,
+          isDirectStudent: isDelinked,
+          isDelinked,
+          dashboard_type: isDelinked ? "new" : (studentDoc?.dashboard_type || "new"),
           isNewUser: false,
           needsOnboardingDetails,
-          student: studentDoc || { id: user._id, name: user.name, phone },
+          student: isDelinked
+            ? sanitizeDelinkedStudentDoc(studentDoc) || { id: user._id, name: user.name, phone, student_type: "independent_direct", isDirectStudent: true, dashboard_type: "new" }
+            : (studentDoc || { id: user._id, name: user.name, phone }),
           user: {
             id: user._id,
             _id: user._id,
@@ -1341,6 +1403,8 @@ export const verifyLoginOtp = async (req, res) => {
             email: user.email,
             role: "student",
             student_type: studentType,
+            isDirectStudent: isDelinked,
+            dashboard_type: isDelinked ? "new" : (studentDoc?.dashboard_type || "new"),
             enrollmentNumber: studentDoc?.enrollmentNumber || "",
           },
         });
@@ -1386,13 +1450,14 @@ export const verifyLoginOtp = async (req, res) => {
       const studentDoc = await findExistingStudentDoc(phone, decoded.email);
 
       if (studentDoc) {
-        const studentType = studentDoc.user ? "institute_enrolled" : "independent_direct";
-        let studentUser = studentDoc.user ? await User.findById(studentDoc.user) : null;
+        const studentType = await resolveEffectiveStudentType(studentDoc, "independent_direct");
+        const isDelinked = studentType === "independent_direct";
+        let studentUser = !isDelinked && studentDoc.user ? await User.findById(studentDoc.user) : null;
         if (!studentUser) {
           studentUser = await User.create({
             name: studentDoc.name,
             phone,
-            email: studentDoc.email || `student_${phone}@classtech.student`,
+            email: (studentDoc.email || "").trim(),
             role: "student",
             student_type: studentType,
             password: crypto.randomBytes(16).toString("hex"),
@@ -1421,9 +1486,12 @@ export const verifyLoginOtp = async (req, res) => {
           role: "student",
           userType: "student",
           studentType,
+          isDirectStudent: isDelinked,
+          isDelinked,
+          dashboard_type: isDelinked ? "new" : (studentDoc.dashboard_type || "new"),
           isNewUser: false,
           needsOnboardingDetails,
-          student: studentDoc,
+          student: isDelinked ? sanitizeDelinkedStudentDoc(studentDoc) : studentDoc,
           user: {
             id: studentUser?._id || studentDoc._id,
             _id: studentUser?._id || studentDoc._id,
@@ -1431,6 +1499,8 @@ export const verifyLoginOtp = async (req, res) => {
             phone: studentDoc.phone || phone,
             role: "student",
             student_type: studentType,
+            isDirectStudent: isDelinked,
+            dashboard_type: isDelinked ? "new" : (studentDoc.dashboard_type || "new"),
           },
         });
       }

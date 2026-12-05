@@ -4,6 +4,7 @@ import Student from "../models/Student.js";
 import User from "../models/User.js";
 import { updateConcurrentPeak } from "../utils/activityTracker.js";
 import redisClient from "../config/redis.js";
+import { isSubscriptionExpired } from "../utils/subscription.js";
 
 // Prevent parallel API calls on first login from racing to create duplicate Student rows
 const _studentRecoverLocks = new Map();
@@ -161,10 +162,18 @@ const protectStudent = async (req, res, next) => {
       return res.status(401).json({ message: "Student not found" });
     }
 
-    // Verify student portal is enabled for this institute (if student is attached to an institute)
-    if (students[0].user) {
-      const inst = await Institute.findById(students[0].user).select("studentPortalEnabled");
-      if (inst && inst.studentPortalEnabled === false) {
+    // Verify student portal is enabled for this institute ONLY if the student is NOT archived
+    // and the institute subscription is active (archived/expired students are delinked to AI dashboard)
+    const primaryStudent = students[0];
+    const isPrimaryArchived =
+      primaryStudent.isArchived === true ||
+      primaryStudent.is_archived === true ||
+      String(primaryStudent.isArchived).toLowerCase() === "true" ||
+      String(primaryStudent.is_archived).toLowerCase() === "true";
+
+    if (!isPrimaryArchived && primaryStudent.user) {
+      const inst = await Institute.findById(primaryStudent.user).select("status subscriptionEnd studentPortalEnabled");
+      if (inst && !isSubscriptionExpired(inst) && inst.studentPortalEnabled === false) {
         return res.status(403).json({ message: "Student portal is disabled for this institute" });
       }
     }
