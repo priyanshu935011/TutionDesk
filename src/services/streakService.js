@@ -390,51 +390,41 @@ export const seedDefaultStreakData = async () => {
 const persistStreakDoc = async (streakDoc) => {
   if (!streakDoc) return;
   try {
-    if (typeof streakDoc.markModified === "function") {
-      streakDoc.markModified("activityHistory");
-      streakDoc.markModified("unlockedBadges");
-    }
-    if (typeof streakDoc.save === "function") {
-      await streakDoc.save();
-    }
     const rowId = streakDoc._id || streakDoc.id;
     const studentIdStr = streakDoc.studentId ? String(streakDoc.studentId) : "";
     const effectiveLast = String(streakDoc.lastActiveDateIST || "").trim();
 
-    if (rowId) {
-      await StudentStreak.updateOne(
-        { _id: rowId },
-        {
-          $set: {
-            currentStreak: streakDoc.currentStreak || 0,
-            longestStreak: streakDoc.longestStreak || 0,
-            lastActiveDateIST: effectiveLast,
-            activityHistory: streakDoc.activityHistory || [],
-            unlockedBadges: streakDoc.unlockedBadges || [],
-          },
-        }
-      ).catch(() => {});
+    const corePayload = {
+      current_streak: Number(streakDoc.currentStreak || 0),
+      longest_streak: Number(streakDoc.longestStreak || 0),
+      last_active_date_ist: effectiveLast,
+      updated_at: new Date().toISOString(),
+    };
+    const fullPayload = {
+      ...corePayload,
+      activity_history: Array.isArray(streakDoc.activityHistory) ? streakDoc.activityHistory : [],
+      unlocked_badges: Array.isArray(streakDoc.unlockedBadges) ? streakDoc.unlockedBadges : [],
+    };
 
-      // Guaranteed direct Supabase write for core streak columns so last_active_date_ist NEVER stays blank
-      await supabase
+    const targetCol = rowId ? "id" : studentIdStr ? "student_id" : null;
+    const targetVal = rowId ? String(rowId) : studentIdStr;
+    if (!targetCol || !targetVal) return;
+
+    // Try full update (including JSONB activity_history & unlocked_badges) first
+    const { error: fullErr } = await supabase
+      .from("student_streaks")
+      .update(fullPayload)
+      .eq(targetCol, targetVal);
+
+    if (fullErr) {
+      // Fallback to core columns if activity_history/unlocked_badges columns haven't been added yet
+      const { error: coreErr } = await supabase
         .from("student_streaks")
-        .update({
-          current_streak: Number(streakDoc.currentStreak || 0),
-          longest_streak: Number(streakDoc.longestStreak || 0),
-          last_active_date_ist: effectiveLast,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", String(rowId));
-    } else if (studentIdStr) {
-      await supabase
-        .from("student_streaks")
-        .update({
-          current_streak: Number(streakDoc.currentStreak || 0),
-          longest_streak: Number(streakDoc.longestStreak || 0),
-          last_active_date_ist: effectiveLast,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("student_id", studentIdStr);
+        .update(corePayload)
+        .eq(targetCol, targetVal);
+      if (coreErr) {
+        console.warn("[StreakService] persistStreakDoc fallback error:", coreErr.message);
+      }
     }
   } catch (err) {
     console.warn("[StreakService] persistStreakDoc warning:", err.message);
