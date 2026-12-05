@@ -424,54 +424,90 @@ export async function updateTierFlashcardLimits({ freeLimit, premiumLimit }) {
 /**
  * Add premium flashcard quota to a student upon upgrade
  */
-export async function addStudentPremiumFlashcards(studentId) {
+export async function addStudentPremiumFlashcards(studentId, overrideLimit = null, extraIdentifiers = []) {
   if (!studentId) return null;
-  const premiumLimit = await getTierFlashcardLimit("premium");
+  const configuredLimit =
+    overrideLimit !== null && overrideLimit !== undefined && Number(overrideLimit) > 0
+      ? Number(overrideLimit)
+      : await getTierFlashcardLimit("premium");
+  const premiumLimit = Number.isFinite(configuredLimit) && configuredLimit > 0 ? configuredLimit : 500;
 
-  // 1. Update Supabase students table
+  const idSet = new Set(
+    [studentId, ...(Array.isArray(extraIdentifiers) ? extraIdentifiers : [])]
+      .filter((v) => v !== null && v !== undefined && String(v).trim() !== "")
+      .map((v) => String(v).trim())
+  );
+  const candidateIds = Array.from(idSet);
+
+  // 1. Update Supabase students table directly (using canonical ../utils/supabase.js)
+  let updatedLimit = null;
   try {
-    const { getSupabaseClient } = await import("../utils/supabaseClient.js");
-    const supabase = getSupabaseClient();
+    const { supabase } = await import("../utils/supabase.js");
     if (supabase) {
-      await supabase.rpc("add_student_premium_flashcards", {
-        p_student_id: String(studentId),
-        p_increment: premiumLimit,
-      }).catch(async () => {
-        const { data: row } = await supabase
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const uuidIds = candidateIds.filter((v) => uuidRegex.test(v));
+      const orClauses = [];
+      for (const uid of uuidIds) {
+        orClauses.push(`id.eq.${uid}`);
+        orClauses.push(`user_id.eq.${uid}`);
+      }
+      for (const raw of candidateIds) {
+        if (!uuidRegex.test(raw) && !raw.includes(",")) {
+          orClauses.push(`enrollment_number.eq.${raw}`);
+          orClauses.push(`phone.eq.${raw}`);
+        }
+      }
+
+      if (orClauses.length > 0) {
+        const { data: rows } = await supabase
           .from("students")
-          .select("flashcards_limit")
-          .or(`id.eq.${studentId},user_id.eq.${studentId}`)
-          .limit(1)
-          .maybeSingle();
-        const curLimit = Number(row?.flashcards_limit || 25);
-        await supabase
-          .from("students")
-          .update({
-            flashcards_limit: curLimit + premiumLimit,
-            plan_tier: "premium",
-          })
-          .or(`id.eq.${studentId},user_id.eq.${studentId}`);
-      });
+          .select("id, flashcards_limit, plan_tier")
+          .or(orClauses.join(","));
+
+        if (Array.isArray(rows) && rows.length > 0) {
+          for (const row of rows) {
+            const curLimit = Number(row?.flashcards_limit || 25);
+            const nextLimit = Math.max(curLimit + premiumLimit, premiumLimit);
+            await supabase
+              .from("students")
+              .update({
+                flashcards_limit: nextLimit,
+                plan_tier: "premium",
+              })
+              .eq("id", row.id);
+            updatedLimit = nextLimit;
+          }
+        }
+      }
     }
   } catch (err) {
     console.warn("[studentEntitlementService] Supabase addStudentPremiumFlashcards warning:", err.message);
   }
 
-  // 2. Update Mongoose Student document
+  // 2. Also update via Student model (fallback / sync)
   try {
     const Student = (await import("../models/Student.js")).default;
     let stu = null;
-    try {
-      stu = await Student.findById(studentId);
-    } catch (_) {}
+    for (const cid of candidateIds) {
+      try {
+        stu = await Student.findById(cid);
+        if (stu) break;
+      } catch (_) {}
+    }
     if (!stu) {
       stu = await Student.findOne({
-        $or: [{ _id: studentId }, { user: studentId }, { phone: studentId }, { email: studentId }],
+        $or: candidateIds.flatMap((cid) => [
+          { _id: cid },
+          { user: cid },
+          { phone: cid },
+          { email: cid },
+          { enrollmentNumber: cid },
+        ]),
       });
     }
     if (stu) {
       const current = Number(stu.flashcards_limit ?? stu.flashcardsLimit ?? 25);
-      const newLimit = current + premiumLimit;
+      const newLimit = updatedLimit ?? Math.max(current + premiumLimit, premiumLimit);
       stu.flashcards_limit = newLimit;
       stu.flashcardsLimit = newLimit;
       stu.plan_tier = "premium";
@@ -483,7 +519,7 @@ export async function addStudentPremiumFlashcards(studentId) {
     console.warn("[studentEntitlementService] Mongoose addStudentPremiumFlashcards warning:", err.message);
   }
 
-  return { added: premiumLimit, tier: "premium" };
+  return { limit: updatedLimit ?? premiumLimit, added: premiumLimit, tier: "premium" };
 }
 
 /**
@@ -519,6 +555,19 @@ export async function getOrCreateStudentEntitlement(studentId, initialType = "in
     entitlement.activePackage = freePack?._id || null;
     entitlement.packageExpiresAt = null;
     await entitlement.save();
+  }
+
+  // Self-heal: if students table already has plan_tier = 'premium' while entitlement says 'free'
+  if (String(entitlement.tier || "").toLowerCase() !== "premium") {
+    try {
+      const Student = (await import("../models/Student.js")).default;
+      const stu = await Student.findById(studentId).catch(() => null);
+      const stuTier = String(stu?.plan_tier || stu?.planTier || "").toLowerCase();
+      if (stuTier === "premium") {
+        entitlement.tier = "premium";
+        await entitlement.save().catch(() => {});
+      }
+    } catch (_) {}
   }
 
   return entitlement;

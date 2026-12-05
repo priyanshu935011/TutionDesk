@@ -27,6 +27,7 @@ import {
 } from "../services/studentEntitlementService.js";
 import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { sendOTPEmail } from "../utils/mailer.js";
+import { clearCachePattern } from "../utils/cache.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "classtech_secret_key_jwt_2026";
 
@@ -894,19 +895,30 @@ export const getPremiumPackageDetails = async (req, res) => {
     const premiumLimit = primaryPlan.aiFlashcardsLimit;
 
     const studentId = req.user?.studentId || req.user?.id || req.query.studentId;
+    const altUserId = req.user?.id && String(req.user.id) !== String(studentId) ? String(req.user.id) : null;
     let isCurrentStudentPremium = false;
     let studentQuota = null;
     if (studentId) {
       try {
         const ent = await getOrCreateStudentEntitlement(studentId);
-        isCurrentStudentPremium = (ent?.tier || "").toLowerCase() === "premium";
-        const student = await Student.findById(studentId);
+        let altEnt = null;
+        if (altUserId && (ent?.tier || "").toLowerCase() !== "premium") {
+          altEnt = await StudentEntitlement.findOne({ studentId: altUserId }).catch(() => null);
+        }
+        const student =
+          (await Student.findById(studentId).catch(() => null)) ||
+          (altUserId ? await Student.findById(altUserId).catch(() => null) : null);
+        const stuTier = String(student?.plan_tier || student?.planTier || "").toLowerCase();
+        isCurrentStudentPremium =
+          (ent?.tier || "").toLowerCase() === "premium" ||
+          (altEnt?.tier || "").toLowerCase() === "premium" ||
+          stuTier === "premium";
         if (student) {
           studentQuota = {
             limit: student.flashcards_limit ?? (isCurrentStudentPremium ? premiumLimit : freeLimit),
             created: student.flashcards_created ?? 0,
             remaining: Math.max(0, (student.flashcards_limit ?? (isCurrentStudentPremium ? premiumLimit : freeLimit)) - (student.flashcards_created ?? 0)),
-            planTier: student.plan_tier || ent?.tier || "free",
+            planTier: isCurrentStudentPremium ? "premium" : (student.plan_tier || ent?.tier || "free"),
           };
         }
       } catch (_) {}
@@ -1251,13 +1263,37 @@ export const verifyAndUnlockPackage = async (req, res) => {
     entitlement.packageExpiresAt = now;
     await entitlement.save();
 
-    // Award +500 premium flashcards quota and update student table plan_tier = 'premium'
-    const quotaUpgrade = await addStudentPremiumFlashcards(studentId);
+    // Also sync entitlement under req.user.id if different from req.user.studentId
+    const altUserId = req.user?.id && String(req.user.id) !== String(studentId) ? String(req.user.id) : null;
+    if (altUserId) {
+      try {
+        const altEnt = await getOrCreateStudentEntitlement(altUserId);
+        if (altEnt) {
+          altEnt.activePackage = pkg._id || pkg.id;
+          altEnt.tier = "premium";
+          altEnt.packageExpiresAt = now;
+          await altEnt.save();
+        }
+      } catch (_) {}
+    }
+
+    // Award configured premium flashcards quota and update student table plan_tier = 'premium'
+    const pkgQuotas = normalizePackageQuotas(pkg);
+    const quotaUpgrade = await addStudentPremiumFlashcards(
+      studentId,
+      pkgQuotas.aiFlashcardsLimit,
+      [req.user?.id, req.user?.studentId, req.user?.phone, req.user?.enrollmentNumber]
+    );
+
+    // Clear student sync & dashboard caches so updated premium status & limits reflect immediately
+    await clearCachePattern("student:sync:").catch(() => {});
+    await clearCachePattern("student:dashboard:").catch(() => {});
 
     return res.json({
       success: true,
       message: `🎉 Congratulations! ${pkg.title || pkg.name} is now active on your account.`,
       tier: "premium",
+      isPremium: true,
       expiresAt: entitlement.packageExpiresAt,
       entitlement,
       quota: quotaUpgrade,
