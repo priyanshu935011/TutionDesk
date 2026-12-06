@@ -10,7 +10,7 @@ import redisClient from "../config/redis.js";
 import { sendResetEmail, sendDemoRequestEmail, sendOTPEmail } from "../utils/mailer.js";
 import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { checkAccountBanStatus, SUPPORT_EMAIL } from "../services/banService.js";
-import { signSessionToken } from "../utils/jwtHelper.js";
+import { signSessionToken, verifyJwtToken } from "../utils/jwtHelper.js";
 import ConsentRecord from "../models/ConsentRecord.js";
 import { DPDP_NOTICE_VERSION } from "../utils/dpdpConfig.js";
 import { maskIp } from "../utils/piiSanitizer.js";
