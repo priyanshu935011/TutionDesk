@@ -1281,7 +1281,7 @@ export const verifyLoginOtp = async (req, res) => {
     // =========================================================================
     // CASE 2: EXISTING USER IN USER COLLECTION
     // =========================================================================
-    const verifyBanStatus = await checkAccountBanStatus({ phone, email });
+    const verifyBanStatus = await checkAccountBanStatus({ phone, email: decoded.email || "" });
     if (verifyBanStatus.isBanned) {
       return res.status(403).json({
         success: false,
