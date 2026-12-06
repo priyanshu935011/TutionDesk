@@ -1600,6 +1600,7 @@ export const verifyLoginOtp = async (req, res) => {
  * Lightweight endpoint called on every app open to check whether the logged-in
  * user/student has been banned or restricted by Super Admin.
  */
+// Account status & schema cache refresh trigger (2026-12-07)
 export const getAccountStatus = async (req, res) => {
   try {
     const authHeader = req.headers.authorization || "";
