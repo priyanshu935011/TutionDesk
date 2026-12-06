@@ -264,22 +264,54 @@ export async function incrementPeriodUsage(studentId, metricKey, period = "daily
   return nextVal;
 }
 
+function isPremiumPackageDoc(pkg) {
+  if (!pkg || typeof pkg !== "object") return false;
+  return (
+    String(pkg.tier || "").toLowerCase() === "premium" ||
+    String(pkg.slug || "").toLowerCase().includes("premium") ||
+    Number(pkg.price || 0) > 0
+  );
+}
+
+async function findActivePremiumPackage() {
+  try {
+    await ensureDefaultPackages();
+    const allPkgs = await StudentPackage.find();
+    const list = Array.isArray(allPkgs) ? allPkgs : [];
+    return (
+      list.find((p) => isPremiumPackageDoc(p) && p.isActive !== false && p.is_active !== false) ||
+      list.find((p) => isPremiumPackageDoc(p)) ||
+      null
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
  * Resolves the student's active subscription package & normalized AI quotas
  * (AI Tutor, Doubt Solver, Revision Cards) with their configured period.
  */
-export async function getStudentActiveQuotaConfig(studentId) {
+export async function getStudentActiveQuotaConfig(studentId, extraIds = []) {
   let isPremium = false;
   let activePkg = null;
 
   try {
-    if (studentId) {
-      const ent = await getOrCreateStudentEntitlement(studentId);
+    if (studentId || (Array.isArray(extraIds) && extraIds.length > 0)) {
+      const ent = await getOrCreateStudentEntitlement(
+        studentId || extraIds[0],
+        "independent_direct",
+        extraIds
+      );
       isPremium = String(ent?.tier || "").toLowerCase() === "premium";
       if (ent?.activePackage && typeof ent.activePackage === "object") {
         activePkg = ent.activePackage;
       } else if (ent?.activePackage) {
         activePkg = await StudentPackage.findById(ent.activePackage).catch(() => null);
+      }
+      // If student is Premium but activePackage still points to the old Free package, discard it
+      if (isPremium && !isPremiumPackageDoc(activePkg)) {
+        activePkg = null;
       }
     }
   } catch (_) {}
@@ -525,8 +557,20 @@ export async function addStudentPremiumFlashcards(studentId, overrideLimit = nul
 /**
  * Get or create a student's entitlement record
  */
-export async function getOrCreateStudentEntitlement(studentId, initialType = "independent_direct") {
+export async function getOrCreateStudentEntitlement(
+  studentId,
+  initialType = "independent_direct",
+  extraIds = []
+) {
   if (!studentId) return null;
+  const candidateIds = Array.from(
+    new Set(
+      [studentId, ...(Array.isArray(extraIds) ? extraIds : [])]
+        .filter((v) => v !== null && v !== undefined && String(v).trim() !== "" && String(v) !== "undefined" && String(v) !== "null")
+        .map((v) => String(v).trim())
+    )
+  );
+
   let entitlement = await StudentEntitlement.findOne({ studentId }).populate("activePackage");
 
   if (!entitlement) {
@@ -557,17 +601,85 @@ export async function getOrCreateStudentEntitlement(studentId, initialType = "in
     await entitlement.save();
   }
 
-  // Self-heal: if students table already has plan_tier = 'premium' while entitlement says 'free'
+  // Self-heal: check alternate entitlement IDs and students.plan_tier across all candidate IDs
   if (String(entitlement.tier || "").toLowerCase() !== "premium") {
-    try {
-      const Student = (await import("../models/Student.js")).default;
-      const stu = await Student.findById(studentId).catch(() => null);
-      const stuTier = String(stu?.plan_tier || stu?.planTier || "").toLowerCase();
-      if (stuTier === "premium") {
-        entitlement.tier = "premium";
-        await entitlement.save().catch(() => {});
+    let foundPremium = false;
+    let foundPremiumPkg = null;
+
+    // 1. Check if another candidateId (e.g. userId vs studentId) already has a premium entitlement
+    for (const cid of candidateIds) {
+      if (cid === String(studentId)) continue;
+      try {
+        const altEnt = await StudentEntitlement.findOne({ studentId: cid }).populate("activePackage");
+        if (
+          altEnt &&
+          String(altEnt.tier || "").toLowerCase() === "premium" &&
+          (!altEnt.packageExpiresAt || new Date(altEnt.packageExpiresAt) >= new Date())
+        ) {
+          foundPremium = true;
+          if (isPremiumPackageDoc(altEnt.activePackage)) {
+            foundPremiumPkg = altEnt.activePackage;
+          }
+          break;
+        }
+      } catch (_) {}
+    }
+
+    // 2. Check students table directly in Supabase by id OR user_id
+    if (!foundPremium) {
+      try {
+        const { supabase } = await import("../utils/supabase.js");
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const uuidIds = candidateIds.filter((v) => uuidRegex.test(v));
+        if (supabase && uuidIds.length > 0) {
+          const orClauses = uuidIds.flatMap((uid) => [`id.eq.${uid}`, `user_id.eq.${uid}`]);
+          const { data: rows } = await supabase
+            .from("students")
+            .select("id, plan_tier")
+            .or(orClauses.join(","));
+          if (Array.isArray(rows) && rows.some((r) => String(r?.plan_tier || "").toLowerCase() === "premium")) {
+            foundPremium = true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Fallback Student model lookup
+    if (!foundPremium) {
+      try {
+        const Student = (await import("../models/Student.js")).default;
+        for (const cid of candidateIds) {
+          const stu =
+            (await Student.findById(cid).catch(() => null)) ||
+            (await Student.findOne({ user: cid }).catch(() => null));
+          const stuTier = String(stu?.plan_tier || stu?.planTier || "").toLowerCase();
+          if (stuTier === "premium") {
+            foundPremium = true;
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (foundPremium) {
+      entitlement.tier = "premium";
+      const premPkg = foundPremiumPkg || (await findActivePremiumPackage());
+      if (premPkg) {
+        entitlement.activePackage = premPkg._id || premPkg.id || premPkg;
       }
-    } catch (_) {}
+      await entitlement.save().catch(() => {});
+      if (premPkg) {
+        entitlement.activePackage = premPkg;
+      }
+    }
+  } else if (!isPremiumPackageDoc(entitlement.activePackage)) {
+    // Already marked premium, but activePackage still points to Free package -> upgrade it
+    const premPkg = await findActivePremiumPackage();
+    if (premPkg) {
+      entitlement.activePackage = premPkg._id || premPkg.id || premPkg;
+      await entitlement.save().catch(() => {});
+      entitlement.activePackage = premPkg;
+    }
   }
 
   return entitlement;

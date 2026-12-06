@@ -152,7 +152,7 @@ async function callGemini(prompt, systemInstruction = "", harvestMeta = null) {
 // 1. Get Tutor Configuration & Profiles
 export async function getTutorConfig(userId, studentId) {
   const effectiveId = String(studentId || userId || "guest");
-  const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId);
+  const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId, [userId, studentId]);
   const isPremium = quotaConfig.isPremium;
   const tutorLimitMinutes = Number(quotaConfig.aiTutor.limit);
   const tutorPeriod = quotaConfig.aiTutor.period || "daily";
@@ -214,7 +214,7 @@ export async function startTutorSession({
   previousDurationSeconds = 0,
 }) {
   const effectiveId = String(studentId || userId || "guest");
-  const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId);
+  const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId, [userId, studentId]);
   const isPremium = quotaConfig.isPremium;
   const tutorLimitMinutes = Number(quotaConfig.aiTutor.limit);
   const tutorPeriod = quotaConfig.aiTutor.period || "daily";
@@ -853,7 +853,12 @@ export async function endTutorSession({
   // Always credit used seconds even if session map was cleared by server restart
   let updatedQuota = null;
   try {
-    const quotaConfig = await getStudentActiveQuotaConfig(effectiveId);
+    const quotaConfig = await getStudentActiveQuotaConfig(effectiveId, [
+      session?.studentId,
+      session?.userId,
+      studentId,
+      userId,
+    ]);
     const tutorPeriod = quotaConfig.aiTutor.period || "daily";
     const isUnlimited = Number(quotaConfig.aiTutor.limit) < 0;
     const limitSeconds = isUnlimited ? 99999 * 60 : Number(quotaConfig.aiTutor.limit) * 60;

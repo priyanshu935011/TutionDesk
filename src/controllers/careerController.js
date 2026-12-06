@@ -32,10 +32,31 @@ function getUserIdFromReq(req) {
   );
 }
 
+function getAllUserIdsFromReq(req) {
+  return Array.from(
+    new Set(
+      [
+        req.headers["x-student-id"],
+        req.user?.studentId,
+        req.user?.id,
+        req.user?._id,
+        req.student?.id,
+        req.student?._id,
+        req.body?.studentId,
+        req.body?.userId,
+        req.query?.studentId,
+        req.query?.userId,
+      ]
+        .filter((v) => v !== null && v !== undefined && String(v).trim() !== "" && String(v) !== "undefined" && String(v) !== "null")
+        .map((v) => String(v).trim())
+    )
+  );
+}
+
 // Helper to get student's quota and entitlement status
-async function getStudentCareerQuota(userId) {
+async function getStudentCareerQuota(userId, extraIds = []) {
   try {
-    const entitlement = await getOrCreateStudentEntitlement(userId);
+    const entitlement = await getOrCreateStudentEntitlement(userId, "independent_direct", extraIds);
     const isPremium = (entitlement?.tier || "").toLowerCase() === "premium";
     const pkg = entitlement?.activePackage || {};
     const quotas = pkg.quotas || {};
@@ -79,8 +100,8 @@ async function getStudentCareerQuota(userId) {
 }
 
 // Helper to check if student has active ClassTech Premium
-async function checkIsStudentPremium(userId) {
-  const { isPremium } = await getStudentCareerQuota(userId);
+async function checkIsStudentPremium(userId, extraIds = []) {
+  const { isPremium } = await getStudentCareerQuota(userId, extraIds);
   return isPremium;
 }
 
@@ -91,8 +112,9 @@ async function checkIsStudentPremium(userId) {
 export const getAssessment = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
+    const extraIds = getAllUserIdsFromReq(req);
     const assessment = await getStudentAssessment(userId);
-    const quota = await getStudentCareerQuota(userId);
+    const quota = await getStudentCareerQuota(userId, extraIds);
 
     return res.json({
       success: true,
@@ -138,10 +160,11 @@ export const saveAssessment = async (req, res) => {
 export const completeAssessment = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
+    const extraIds = getAllUserIdsFromReq(req);
     const data = req.body;
 
     // Check attempts limit for free plan
-    const quota = await getStudentCareerQuota(userId);
+    const quota = await getStudentCareerQuota(userId, extraIds);
     // If user has already used their free attempt and is not premium
     if (!quota.isPremium && quota.attemptsLimit !== -1 && quota.attemptsCount >= quota.attemptsLimit) {
       return res.status(403).json({
@@ -184,8 +207,9 @@ export const completeAssessment = async (req, res) => {
 export const getRecommendations = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
+    const extraIds = getAllUserIdsFromReq(req);
     const { assessmentId } = req.query;
-    const isPremium = await checkIsStudentPremium(userId);
+    const isPremium = await checkIsStudentPremium(userId, extraIds);
 
     const data = await generateRecommendations(userId, assessmentId || null, isPremium);
 
@@ -206,8 +230,9 @@ export const getRecommendations = async (req, res) => {
 export const getRoadmap = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
+    const extraIds = getAllUserIdsFromReq(req);
     const { targetCareerId = "ai_ml_engineer" } = req.query;
-    const isPremium = await checkIsStudentPremium(userId);
+    const isPremium = await checkIsStudentPremium(userId, extraIds);
 
     const targetCareer = CAREER_MAP.get(targetCareerId) || CAREER_MAP.get("ai_ml_engineer");
 
@@ -297,7 +322,7 @@ export const compareCareers = async (req, res) => {
       return res.status(400).json({ success: false, message: "Two career IDs are required for comparison." });
     }
 
-    const isPremium = await checkIsStudentPremium(userId);
+    const isPremium = await checkIsStudentPremium(userId, getAllUserIdsFromReq(req));
     const comparisonResult = compareTwoCareers(careerId1, careerId2, isPremium);
 
     return res.json(comparisonResult);
@@ -332,7 +357,7 @@ export const getCareerDetails = async (req, res) => {
     }
 
     const userId = getUserIdFromReq(req);
-    const isPremium = await checkIsStudentPremium(userId);
+    const isPremium = await checkIsStudentPremium(userId, getAllUserIdsFromReq(req));
 
     return res.json({
       success: true,
@@ -353,7 +378,7 @@ export const getCollegesAndExams = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
     const { careerId = "ai_ml_engineer" } = req.query;
-    const isPremium = await checkIsStudentPremium(userId);
+    const isPremium = await checkIsStudentPremium(userId, getAllUserIdsFromReq(req));
 
     const career = CAREER_MAP.get(careerId) || CAREER_MAP.get("ai_ml_engineer");
 
