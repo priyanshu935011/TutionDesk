@@ -15,7 +15,8 @@
   },
   "scripts": {
     "dev": "nodemon src/server.js",
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "worker:test-series-agent": "node src/workers/testSeriesAgentWorker.js"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -45,6 +45,7 @@ import { initializeSupabaseStorage } from "./utils/supabaseModel.js";
 import { startAttendanceReminderScheduler } from "./services/attendanceReminderService.js";
 import { startStreakMidnightResetScheduler } from "./services/streakService.js";
 import { startDpdpRetentionScheduler } from "./services/dpdpRetentionService.js";
+import { startTestSeriesAgentLoop } from "./services/agentService.js";
 import { flushMemoryCache, clearCachePattern } from "./utils/cache.js";
 
 import { errorLoggerMiddleware, globalErrorHandler } from "./middleware/errorLoggerMiddleware.js";
@@ -231,6 +232,9 @@ initializeSupabaseStorage().then(() => {
     startAttendanceReminderScheduler();
     startDpdpRetentionScheduler();
     startStreakMidnightResetScheduler();
+    if (process.env.DISABLE_INPROCESS_TEST_SERIES_AGENT !== "true") {
+      startTestSeriesAgentLoop();
+    }
   });
 }).catch(err => {
   console.error("Failed to initialize Supabase storage sync:", err);
@@ -239,6 +243,9 @@ initializeSupabaseStorage().then(() => {
     startAttendanceReminderScheduler();
     startDpdpRetentionScheduler();
     startStreakMidnightResetScheduler();
+    if (process.env.DISABLE_INPROCESS_TEST_SERIES_AGENT !== "true") {
+      startTestSeriesAgentLoop();
+    }
   });
 });
 

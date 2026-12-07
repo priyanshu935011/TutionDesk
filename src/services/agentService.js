@@ -1,1092 +1,660 @@
-import AgentStateConfig from "../models/AgentStateConfig.js";
-import AgentTestSeries from "../models/AgentTestSeries.js";
+import crypto from "crypto";
+import { supabase } from "../utils/supabase.js";
+import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
 import TestSeries from "../models/TestSeries.js";
-import { callGeminiApi, extractJsonFromText } from "./aiService.js";
-import { readCategoryTaxonomy, writeCategoryTaxonomy } from "../controllers/testSeriesController.js";
-import { sanitizeContent } from "../utils/mathFormatter.js";
 
-// Comprehensive Curriculum Knowledge Tree
-export const CURRICULUM_CATALOG = {
-  "JEE Main & Advanced": {
-    Physics: [
-      "Units, Dimensions & Errors",
-      "Kinematics & Projectile Motion",
-      "Laws of Motion & Friction",
-      "Work, Energy & Power",
-      "System of Particles & Rotational Dynamics",
-      "Gravitation & Orbital Mechanics",
-      "Mechanical Properties of Solids & Fluids",
-      "Thermal Physics & Thermodynamics",
-      "Oscillations & Simple Harmonic Motion",
-      "Wave Motion & Sound Waves",
-      "Electrostatics & Gauss Law",
-      "Capacitance & Dielectrics",
-      "Current Electricity & Kirchoff Laws",
-      "Magnetic Effects of Current & Biot-Savart Law",
-      "Electromagnetic Induction & Faradays Law",
-      "Alternating Current & Resonance",
-      "Electromagnetic Waves",
-      "Ray Optics & Optical Instruments",
-      "Wave Optics & Interference/Diffraction",
-      "Dual Nature of Matter & Radiation",
-      "Atomic Physics & Bohr Model",
-      "Nuclear Physics & Radioactivity",
-      "Semiconductor Electronics & Logic Gates",
-    ],
-    Chemistry: [
-      "Some Basic Concepts of Chemistry & Stoichiometry",
-      "Atomic Structure & Quantum Numbers",
-      "Periodic Table & Periodicity of Elements",
-      "Chemical Bonding & Molecular Structure",
-      "States of Matter (Gaseous & Liquid)",
-      "Thermodynamics & Thermochemistry",
-      "Chemical & Ionic Equilibrium",
-      "Redox Reactions & Electrochemistry",
-      "Solutions & Colligative Properties",
-      "Chemical Kinetics & Catalysis",
-      "Surface Chemistry",
-      "p-Block Elements",
-      "d- and f-Block Elements & Metallurgy",
-      "Coordination Compounds",
-      "Purification & Organic Nomenclature",
-      "General Organic Chemistry (GOC) & Reaction Mechanisms",
-      "Hydrocarbons (Alkanes, Alkenes, Alkynes)",
-      "Haloalkanes & Haloarenes",
-      "Alcohols, Phenols & Ethers",
-      "Aldehydes, Ketones & Carboxylic Acids",
-      "Amines & Diazonium Salts",
-      "Biomolecules & Polymers",
-    ],
-    Mathematics: [
-      "Sets, Relations & Functions",
-      "Complex Numbers & Quadratic Equations",
-      "Matrices & Determinants",
-      "Permutations & Combinations",
-      "Mathematical Induction & Binomial Theorem",
-      "Sequences & Series (AP, GP, HP)",
-      "Limits, Continuity & Differentiability",
-      "Differentiation & Mean Value Theorems",
-      "Applications of Derivatives (Maxima & Minima, Tangents)",
-      "Indefinite Integrals & Integration Techniques",
-      "Definite Integrals & Properties",
-      "Area Under Curves (Integral Applications)",
-      "Differential Equations",
-      "Straight Lines & Pairs of Straight Lines",
-      "Circles & Systems of Circles",
-      "Parabola, Ellipse & Hyperbola (Conic Sections)",
-      "Vector Algebra & Triple Products",
-      "Three-Dimensional Coordinate Geometry (3D)",
-      "Trigonometric Ratios, Identities & Equations",
-      "Inverse Trigonometric Functions",
-      "Statistics & Probability Distributions",
-    ],
-  },
-  "NEET": {
-    Physics: [
-      "Physical World & Measurement",
-      "Kinematics in 1D & 2D",
-      "Laws of Motion",
-      "Work, Energy & Power",
-      "Motion of System of Particles & Rigid Body",
-      "Gravitation",
-      "Properties of Bulk Matter",
-      "Thermodynamics & Kinetic Theory of Gases",
-      "Oscillations & Waves",
-      "Electrostatics & Potential",
-      "Current Electricity & Potentiometer",
-      "Magnetic Effects of Current & Magnetism",
-      "Electromagnetic Induction & AC",
-      "Electromagnetic Waves",
-      "Ray Optics & Wave Optics",
-      "Modern Physics (Photoelectric Effect & X-Rays)",
-      "Atoms & Nuclei",
-      "Electronic Devices (Diodes & Transistors)",
-    ],
-    Chemistry: [
-      "Structure of Atom",
-      "Classification of Elements & Periodic Trends",
-      "Chemical Bonding & Hybridization",
-      "Chemical Thermodynamics",
-      "Equilibrium (Physical & Chemical)",
-      "Redox Reactions",
-      "Solutions & Raoults Law",
-      "Electrochemistry & Nernst Equation",
-      "Chemical Kinetics & Order of Reactions",
-      "Inorganic Chemistry (d & f Block, Coordination)",
-      "Organic Chemistry Principles & Isomerism",
-      "Hydrocarbons",
-      "Organic Compounds Containing Oxygen & Nitrogen",
-      "Biomolecules & Chemistry in Everyday Life",
-    ],
-    Biology: [
-      "Diversity in the Living World & Taxonomy",
-      "Biological Classification & Monera/Protista/Fungi",
-      "Plant Kingdom (Algae to Angiosperms)",
-      "Animal Kingdom (Invertebrates & Vertebrates)",
-      "Morphology & Anatomy of Flowering Plants",
-      "Structural Organisation in Animals",
-      "Cell: The Unit of Life & Cell Cycle/Division",
-      "Biomolecules & Enzymes",
-      "Photosynthesis in Higher Plants",
-      "Respiration in Plants",
-      "Plant Growth & Development",
-      "Breathing & Exchange of Gases",
-      "Body Fluids & Circulation",
-      "Excretory Products & Their Elimination",
-      "Locomotion & Movement",
-      "Neural Control & Coordination",
-      "Chemical Coordination & Integration (Endocrine)",
-      "Reproduction in Organisms & Human Reproduction",
-      "Genetics: Principles of Inheritance & Variation",
-      "Molecular Basis of Inheritance (DNA/RNA/Replication)",
-      "Evolution & Darwinian Theories",
-      "Human Health & Diseases & Immunity",
-      "Biotechnology: Principles, Processes & Applications",
-      "Ecology, Ecosystems & Biodiversity Conservation",
-    ],
-  },
-  "Class 10": {
-    Science: [
-      "Chemical Reactions & Equations",
-      "Acids, Bases & Salts",
-      "Metals & Non-metals",
-      "Carbon & Its Compounds",
-      "Life Processes (Nutrition, Respiration, Transport)",
-      "Control & Coordination in Animals & Plants",
-      "How Do Organisms Reproduce?",
-      "Heredity & Evolution",
-      "Light: Reflection & Refraction",
-      "Human Eye & Colourful World",
-      "Electricity & Electric Current",
-      "Magnetic Effects of Electric Current",
-      "Our Environment",
-    ],
-    Mathematics: [
-      "Real Numbers & Fundamental Theorem of Arithmetic",
-      "Polynomials & Zeros",
-      "Pair of Linear Equations in Two Variables",
-      "Quadratic Equations & Quadratic Formula",
-      "Arithmetic Progressions (AP)",
-      "Triangles & Similarity Criteria",
-      "Coordinate Geometry & Section Formula",
-      "Introduction to Trigonometry & Identities",
-      "Some Applications of Trigonometry (Heights & Distances)",
-      "Circles & Tangents",
-      "Areas Related to Circles",
-      "Surface Areas & Volumes",
-      "Statistics (Mean, Median, Mode)",
-      "Probability",
-    ],
-  },
-  "Class 11": {
-    Physics: [
-      "Units & Measurements",
-      "Motion in a Straight Line",
-      "Motion in a Plane",
-      "Laws of Motion",
-      "Work, Energy & Power",
-      "System of Particles & Rotational Motion",
-      "Gravitation",
-      "Mechanical Properties of Solids & Fluids",
-      "Thermal Properties of Matter & Thermodynamics",
-      "Kinetic Theory",
-      "Oscillations & Waves",
-    ],
-    Chemistry: [
-      "Basic Concepts of Chemistry",
-      "Structure of Atom",
-      "Classification of Elements & Periodicity",
-      "Chemical Bonding",
-      "Thermodynamics",
-      "Equilibrium",
-      "Redox Reactions",
-      "Organic Chemistry: Basic Principles & Techniques",
-      "Hydrocarbons",
-    ],
-    Mathematics: [
-      "Sets & Functions",
-      "Trigonometric Functions",
-      "Complex Numbers & Quadratic Equations",
-      "Linear Inequalities",
-      "Permutations & Combinations",
-      "Binomial Theorem",
-      "Sequence & Series",
-      "Straight Lines & Conic Sections",
-      "Introduction to Three Dimensional Geometry",
-      "Limits & Derivatives",
-      "Statistics & Probability",
-    ],
-  },
-  "Class 12": {
-    Physics: [
-      "Electric Charges & Fields",
-      "Electrostatic Potential & Capacitance",
-      "Current Electricity",
-      "Moving Charges & Magnetism",
-      "Magnetism & Matter",
-      "Electromagnetic Induction",
-      "Alternating Current",
-      "Electromagnetic Waves",
-      "Ray Optics & Optical Instruments",
-      "Wave Optics",
-      "Dual Nature of Radiation & Matter",
-      "Atoms & Nuclei",
-      "Semiconductor Devices",
-    ],
-    Chemistry: [
-      "Solutions",
-      "Electrochemistry",
-      "Chemical Kinetics",
-      "d- & f-Block Elements",
-      "Coordination Compounds",
-      "Haloalkanes & Haloarenes",
-      "Alcohols, Phenols & Ethers",
-      "Aldehydes, Ketones & Carboxylic Acids",
-      "Amines",
-      "Biomolecules",
-    ],
-    Mathematics: [
-      "Relations & Functions",
-      "Inverse Trigonometric Functions",
-      "Matrices & Determinants",
-      "Continuity & Differentiability",
-      "Application of Derivatives",
-      "Integrals & Methods of Integration",
-      "Application of Integrals",
-      "Differential Equations",
-      "Vector Algebra",
-      "Three Dimensional Geometry",
-      "Linear Programming",
-      "Probability & Bayes Theorem",
-    ],
-  },
-  "CUET": {
-    "General Test": [
-      "Quantitative Reasoning & Arithmetic",
-      "Logical & Analytical Reasoning",
-      "Current Affairs & General Knowledge",
-      "Data Interpretation",
-    ],
-    "English Language": [
-      "Reading Comprehension",
-      "Vocabulary & Synonyms/Antonyms",
-      "Sentence Rearrangement & Para Jumbles",
-      "Idioms & Phrases",
-    ],
-  },
-  "Bank & SSC": {
-    "Quantitative Aptitude": [
-      "Number Systems & Simplification",
-      "Percentages, Profit & Loss",
-      "Simple & Compound Interest",
-      "Ratio, Proportion & Mixture",
-      "Time, Speed, Distance & Work",
-      "Data Interpretation & Analysis",
-    ],
-    "Reasoning Ability": [
-      "Syllogisms & Deductive Logic",
-      "Seating Arrangement & Puzzles",
-      "Blood Relations & Direction Sense",
-      "Coding-Decoding & Series",
-    ],
-  },
-};
+const CONFIG_TABLE = "agent_test_series_config";
+const QUEUE_TABLE = "agent_test_series_queue";
+const DRAFTS_TABLE = "agent_test_series_drafts";
+const LOGS_TABLE = "agent_test_series_logs";
 
-// Internal active timer reference
-let agentIntervalTimer = null;
-let isLoopRunning = false;
-let isForceStopped = false;
-const AGENT_ID = "test_series_agent";
+let _loopTimer = null;
+let _isTickRunning = false;
 
-// Helper: Append log to agent state
-export async function appendAgentLog(agentId, level, message, details = null) {
+export function getTodayIST() {
+  const now = new Date();
+  const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
+  return new Date(istMs).toISOString().split("T")[0];
+}
+
+export async function logAgentEvent(level, message, meta = {}) {
   try {
-    const timestamp = new Date().toISOString();
-    const logEntry = { timestamp, level, message, details };
-    
-    // Fetch current state doc
-    let doc = await AgentStateConfig.findOne({ agentId });
-    if (!doc) {
-      doc = await AgentStateConfig.create({
-        agentId,
-        name: "Autonomous Test Series Synthesizer",
-        logs: [logEntry],
-      });
-    } else {
-      const existingLogs = Array.isArray(doc.logs) ? doc.logs : [];
-      // Keep last 100 log entries
-      const updatedLogs = [logEntry, ...existingLogs].slice(0, 100);
-      doc.logs = updatedLogs;
-      try {
-        await doc.save();
-      } catch (saveErr) {
-        // Fallback: direct Supabase table update on primary key agent_id
-        await AgentStateConfig.supabase
-          .from("agent_state_configs")
-          .update({ logs: updatedLogs, updated_at: new Date().toISOString() })
-          .eq("agent_id", agentId);
-      }
-    }
+    await supabase.from(LOGS_TABLE).insert({
+      level: String(level || "info"),
+      message: String(message || ""),
+      meta: meta && typeof meta === "object" ? meta : {},
+    });
   } catch (err) {
-    console.error("[AgentService] Failed to append log:", err.message);
+    console.warn(`[TestSeriesAgent] log write skipped (${level}): ${message}`);
   }
 }
 
-// 1. Get Agent State and Telemetry
-export async function getAgentState(agentId = AGENT_ID) {
-  let doc = await AgentStateConfig.findOne({ agentId });
-  if (!doc) {
-    doc = await AgentStateConfig.create({
-      agentId,
-      name: "Autonomous Test Series Synthesizer",
-      isRunning: false,
-      config: {
-        intervalSeconds: 45,
-        rateLimitPerHour: 15,
-        maxConsecutiveErrors: 3,
-        preferredModel: "gemini-3.8-flash",
-        categories: Object.keys(CURRICULUM_CATALOG),
-        questionsCount: 15,
-      },
-      state: {
-        currentCategory: "JEE Main & Advanced",
-        currentSubject: "Physics",
-        currentTopic: "Electrostatics & Gauss Law",
-        currentDifficulty: "Medium",
-        totalGenerated: 0,
-        totalApproved: 0,
-        lastGeneratedTitle: "",
-      },
-      logs: [
-        {
-          timestamp: new Date().toISOString(),
-          level: "info",
-          message: "Autonomous Test Series Agent initialized in standby mode.",
-        },
-      ],
-      runsThisHour: 0,
-      hourWindowStart: new Date(),
-      consecutiveErrors: 0,
-      circuitBreakerTripped: false,
+export async function getAgentConfig() {
+  const todayIST = getTodayIST();
+  const defaultConfig = {
+    id: "default",
+    is_running: false,
+    daily_limit: 10,
+    generated_today: 0,
+    last_reset_date_ist: todayIST,
+    interval_seconds: 120,
+    default_question_count: 20,
+    default_duration_minutes: 30,
+    default_marks_per_question: 4,
+    default_negative_marks: 1,
+    last_run_at: null,
+    last_error: "",
+    total_generated: 0,
+    total_approved: 0,
+    total_rejected: 0,
+  };
+
+  try {
+    let { data, error } = await supabase
+      .from(CONFIG_TABLE)
+      .select("*")
+      .eq("id", "default")
+      .maybeSingle();
+
+    if (error) {
+      throw error;
+    }
+
+    if (!data) {
+      const inserted = await supabase
+        .from(CONFIG_TABLE)
+        .upsert(defaultConfig, { onConflict: "id" })
+        .select("*")
+        .single();
+      data = inserted.data || defaultConfig;
+    }
+
+    // Midnight IST daily counter reset
+    if (data.last_reset_date_ist !== todayIST) {
+      const updated = await supabase
+        .from(CONFIG_TABLE)
+        .update({
+          generated_today: 0,
+          last_reset_date_ist: todayIST,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", "default")
+        .select("*")
+        .single();
+      if (updated.data) data = updated.data;
+    }
+
+    return data;
+  } catch (err) {
+    console.warn("[TestSeriesAgent] getAgentConfig error:", err.message);
+    return { ...defaultConfig, _schemaMissing: true, _error: err.message };
+  }
+}
+
+export async function updateAgentConfig(updates = {}) {
+  await getAgentConfig();
+  const allowed = {};
+
+  if (updates.is_running !== undefined) allowed.is_running = Boolean(updates.is_running);
+  if (updates.isRunning !== undefined) allowed.is_running = Boolean(updates.isRunning);
+  if (updates.daily_limit !== undefined || updates.dailyLimit !== undefined) {
+    allowed.daily_limit = Math.max(1, Math.min(200, Number(updates.daily_limit ?? updates.dailyLimit) || 10));
+  }
+  if (updates.interval_seconds !== undefined || updates.intervalSeconds !== undefined) {
+    allowed.interval_seconds = Math.max(15, Math.min(3600, Number(updates.interval_seconds ?? updates.intervalSeconds) || 120));
+  }
+  if (updates.default_question_count !== undefined || updates.defaultQuestionCount !== undefined) {
+    allowed.default_question_count = Math.max(5, Math.min(100, Number(updates.default_question_count ?? updates.defaultQuestionCount) || 20));
+  }
+  if (updates.default_duration_minutes !== undefined || updates.defaultDurationMinutes !== undefined) {
+    allowed.default_duration_minutes = Math.max(5, Math.min(240, Number(updates.default_duration_minutes ?? updates.defaultDurationMinutes) || 30));
+  }
+  if (updates.default_marks_per_question !== undefined || updates.defaultMarksPerQuestion !== undefined) {
+    allowed.default_marks_per_question = Math.max(1, Math.min(20, Number(updates.default_marks_per_question ?? updates.defaultMarksPerQuestion) || 4));
+  }
+  if (updates.default_negative_marks !== undefined || updates.defaultNegativeMarks !== undefined) {
+    allowed.default_negative_marks = Math.max(0, Math.min(10, Number(updates.default_negative_marks ?? updates.defaultNegativeMarks) || 0));
+  }
+  if (updates.last_error !== undefined) allowed.last_error = String(updates.last_error || "");
+  allowed.updated_at = new Date().toISOString();
+
+  const { data, error } = await supabase
+    .from(CONFIG_TABLE)
+    .update(allowed)
+    .eq("id", "default")
+    .select("*")
+    .single();
+
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+/**
+ * Validates and normalizes AI-generated questions into exact TestSeries.js schema.
+ */
+function validateAndNormalizeQuestions(rawQuestions, { marksPerQuestion = 4, negativeMarks = 1 }) {
+  const valid = [];
+  const seenStems = new Set();
+  const warnings = [];
+
+  if (!Array.isArray(rawQuestions)) {
+    return { questions: [], warnings: ["AI response did not return a questions array."] };
+  }
+
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const q = rawQuestions[i];
+    if (!q || typeof q !== "object") continue;
+
+    const stem = String(q.question || q.text || "").trim();
+    if (stem.length < 8) {
+      warnings.push(`Skipped Q${i + 1}: question text too short.`);
+      continue;
+    }
+
+    const stemKey = stem.toLowerCase().replace(/\s+/g, " ");
+    if (seenStems.has(stemKey)) {
+      warnings.push(`Removed duplicate question Q${i + 1}.`);
+      continue;
+    }
+    seenStems.add(stemKey);
+
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    if (rawOpts.length < 2) {
+      warnings.push(`Skipped Q${i + 1}: fewer than 2 options.`);
+      continue;
+    }
+
+    const letters = ["A", "B", "C", "D", "E"];
+    const normalizedOptions = rawOpts.slice(0, 5).map((opt, idx) => {
+      if (typeof opt === "string") {
+        return { id: letters[idx], text: opt.trim(), imageUrl: "" };
+      }
+      return {
+        id: String(opt?.id || letters[idx]).trim().toUpperCase(),
+        text: String(opt?.text || opt?.label || "").trim(),
+        imageUrl: String(opt?.imageUrl || "").trim(),
+      };
+    }).filter((o) => o.text.length > 0);
+
+    if (normalizedOptions.length < 2) {
+      warnings.push(`Skipped Q${i + 1}: empty option text.`);
+      continue;
+    }
+
+    const validIds = new Set(normalizedOptions.map((o) => o.id));
+    let correctAnswers = [];
+    if (Array.isArray(q.correctAnswers) && q.correctAnswers.length > 0) {
+      correctAnswers = q.correctAnswers
+        .map((a) => String(a).trim().toUpperCase())
+        .filter((a) => validIds.has(a));
+    } else if (q.correctAnswer || q.answer) {
+      const ans = String(q.correctAnswer || q.answer).trim().toUpperCase();
+      if (validIds.has(ans)) {
+        correctAnswers = [ans];
+      } else {
+        // Try matching by option text
+        const matched = normalizedOptions.find(
+          (o) => o.text.toLowerCase() === String(q.correctAnswer || q.answer).trim().toLowerCase()
+        );
+        if (matched) correctAnswers = [matched.id];
+      }
+    }
+
+    if (correctAnswers.length === 0) {
+      warnings.push(`Skipped Q${i + 1}: invalid or missing correctAnswer.`);
+      continue;
+    }
+
+    const rawType = String(q.type || "single_choice").toLowerCase().trim();
+    const passageText = String(q.passageText || "").trim();
+    const passageTitle = String(q.passageTitle || "").trim();
+    const hasPassage = passageText.length > 20;
+
+    let type = "single_choice";
+    if (hasPassage || rawType === "comprehension") {
+      type = "comprehension";
+    } else if (rawType === "multiple_choice" && correctAnswers.length > 1) {
+      type = "multiple_choice";
+    } else if (rawType === "boolean") {
+      type = "boolean";
+    }
+
+    valid.push({
+      id: `q_${Date.now().toString(36)}_${valid.length + 1}_${crypto.randomBytes(2).toString("hex")}`,
+      type,
+      passageId: hasPassage ? String(q.passageId || "passage_1").trim() : "",
+      passageTitle: hasPassage ? (passageTitle || "Reading Comprehension Passage") : "",
+      passageText: hasPassage ? passageText : "",
+      passageImageUrl: "",
+      question: stem,
+      questionImageUrl: "",
+      options: normalizedOptions,
+      correctAnswers,
+      marks: Number(q.marks ?? marksPerQuestion) || marksPerQuestion,
+      negativeMarks: Number(q.negativeMarks ?? negativeMarks) || 0,
+      explanation: String(q.explanation || "").trim(),
     });
   }
 
-  // Count pending, approved, rejected from AgentTestSeries
-  const pendingCount = await AgentTestSeries.countDocuments({ status: "pending_review" });
-  const approvedCount = await AgentTestSeries.countDocuments({ status: "approved" });
-  const rejectedCount = await AgentTestSeries.countDocuments({ status: "rejected" });
-  const totalStaged = pendingCount + approvedCount + rejectedCount;
-
-  return {
-    agentId: doc.agentId,
-    name: doc.name,
-    isRunning: Boolean(doc.isRunning),
-    config: doc.config || {},
-    state: doc.state || {},
-    logs: doc.logs || [],
-    lastRunAt: doc.lastRunAt,
-    nextRunAt: doc.nextRunAt,
-    runsThisHour: doc.runsThisHour || 0,
-    consecutiveErrors: doc.consecutiveErrors || 0,
-    circuitBreakerTripped: Boolean(doc.circuitBreakerTripped),
-    metrics: {
-      pendingReview: pendingCount,
-      approved: approvedCount,
-      rejected: rejectedCount,
-      totalGenerated: totalStaged,
-    },
-  };
+  return { questions: valid, warnings };
 }
 
-// 2. Update Agent Configuration
-export async function updateAgentConfig(agentId = AGENT_ID, updates = {}) {
-  let doc = await AgentStateConfig.findOne({ agentId });
-  if (!doc) {
-    await getAgentState(agentId);
-    doc = await AgentStateConfig.findOne({ agentId });
-  }
+/**
+ * Uses Gemini to generate a complete exam-grade test series for a queue item
+ * and stages it in `agent_test_series_drafts` with status `pending_review`.
+ */
+export async function generateDraftForQueueItem(queueItem) {
+  const category = String(queueItem.category || "NEET").trim();
+  const subject = String(queueItem.subject || "General").trim();
+  const topic = String(queueItem.topic || "General").trim();
+  const difficulty = ["Easy", "Medium", "Hard"].includes(queueItem.difficulty)
+    ? queueItem.difficulty
+    : "Medium";
+  const questionCount = Math.max(5, Math.min(60, Number(queueItem.question_count || 20)));
+  const durationMinutes = Math.max(5, Math.min(180, Number(queueItem.duration_minutes || 30)));
+  const marksPerQuestion = Math.max(1, Number(queueItem.marks_per_question || 4));
+  const negativeMarks = Math.max(0, Number(queueItem.negative_marks ?? 1));
+  const includeComprehension = Boolean(queueItem.include_comprehension);
 
-  if (updates.config) {
-    doc.config = { ...doc.config, ...updates.config };
-  }
-  if (updates.resetCircuitBreaker) {
-    doc.circuitBreakerTripped = false;
-    doc.consecutiveErrors = 0;
-    await appendAgentLog(agentId, "info", "Circuit breaker manually reset by admin.");
-  }
+  const comprehensionNote = includeComprehension
+    ? `Include 1 Reading Comprehension passage (120-180 words) with 3-4 linked questions sharing the same "passageId": "passage_1", "passageTitle", and "passageText", with "type": "comprehension". The remaining questions should be "single_choice".`
+    : `All questions should be "single_choice" with 4 distinct options (A, B, C, D).`;
 
-  await doc.save();
-  return await getAgentState(agentId);
-}
+  const prompt = `You are an expert Indian competitive exam paper setter for ${category}.
+Create a high-quality, 100% original, factually accurate mock test series on:
+- Exam / Category: ${category}
+- Subject: ${subject}
+- Topic / Chapter: ${topic}
+- Difficulty: ${difficulty}
+- Total Questions: ${questionCount}
+- Marks per Question: ${marksPerQuestion} (Negative marking: -${negativeMarks})
 
-// 3. Duplicate Detection and Topic Selector
-async function selectNextSynthesisTarget(agentDoc) {
-  const allowedCategories =
-    agentDoc.config?.categories && agentDoc.config.categories.length > 0
-      ? agentDoc.config.categories
-      : Object.keys(CURRICULUM_CATALOG);
-
-  const difficulties = ["Easy", "Medium", "Hard"];
-
-  // Fetch recent titles from AgentTestSeries and main TestSeries to avoid duplicates
-  let stagedRecent = [];
-  try {
-    stagedRecent = await AgentTestSeries.find({})
-      .select("category subject topic difficulty title")
-      .limit(500);
-  } catch (_) {}
-
-  let mainRecent = [];
-  try {
-    mainRecent = await TestSeries.find({})
-      .select("category subject topic difficulty title")
-      .limit(500);
-  } catch (_) {}
-
-  const existingCombinations = new Set();
-  [...stagedRecent, ...mainRecent].forEach((item) => {
-    if (item.category && item.subject && item.topic && item.difficulty) {
-      existingCombinations.add(
-        `${item.category.trim()}|||${item.subject.trim()}|||${item.topic.trim()}|||${item.difficulty.trim()}`.toLowerCase()
-      );
-    }
-  });
-
-  // Also read custom taxonomy from disk
-  const taxonomy = readCategoryTaxonomy();
-
-  // Find a target combination that has not been generated yet
-  for (const cat of allowedCategories) {
-    const catalogSubjects = CURRICULUM_CATALOG[cat] || {};
-    // Merge taxonomy subjects if any
-    const taxCat = taxonomy[cat.toLowerCase()]?.subjects || [];
-    const subjectNames = new Set([
-      ...Object.keys(catalogSubjects),
-      ...taxCat.map((s) => s.name),
-    ]);
-
-    for (const sub of subjectNames) {
-      const catalogTopics = catalogSubjects[sub] || [];
-      const taxTopics =
-        taxCat.find((s) => s.name?.toLowerCase() === sub.toLowerCase())?.topics || [];
-      const topicNames = [...new Set([...catalogTopics, ...taxTopics])];
-
-      for (const top of topicNames) {
-        for (const diff of difficulties) {
-          const comboKey = `${cat.trim()}|||${sub.trim()}|||${top.trim()}|||${diff.trim()}`.toLowerCase();
-          if (!existingCombinations.has(comboKey)) {
-            return {
-              category: cat,
-              subject: sub,
-              topic: top,
-              difficulty: diff,
-            };
-          }
-        }
-      }
-    }
-  }
-
-  // If all generated, pick random from active categories with randomized difficulty
-  const randomCat = allowedCategories[Math.floor(Math.random() * allowedCategories.length)];
-  const subjectsObj = CURRICULUM_CATALOG[randomCat] || { General: ["Comprehensive Test"] };
-  const subKeys = Object.keys(subjectsObj);
-  const randomSub = subKeys[Math.floor(Math.random() * subKeys.length)];
-  const topicList = subjectsObj[randomSub] || ["Core Concepts"];
-  const randomTop = topicList[Math.floor(Math.random() * topicList.length)];
-  const randomDiff = difficulties[Math.floor(Math.random() * difficulties.length)];
-
-  return {
-    category: randomCat,
-    subject: randomSub,
-    topic: randomTop,
-    difficulty: randomDiff,
-  };
-}
-
-// 4. Autonomous Agent Step Synthesis
-export async function executeAgentStep(agentId = AGENT_ID) {
-  if (isLoopRunning || isForceStopped) {
-    console.log("[AgentService] Step already running or agent force stopped, skipping tick.");
-    return;
-  }
-  isLoopRunning = true;
-
-  try {
-    const doc = await AgentStateConfig.findOne({ agentId });
-    if (!doc || !doc.isRunning || isForceStopped) {
-      isLoopRunning = false;
-      return;
-    }
-
-    // Check Circuit Breaker
-    if (doc.circuitBreakerTripped) {
-      console.warn("[AgentService] Circuit breaker is tripped. Halting agent to protect credits.");
-      doc.isRunning = false;
-      await doc.save();
-      await appendAgentLog(
-        agentId,
-        "warn",
-        "Agent paused automatically: Circuit breaker tripped due to consecutive errors. Reset in dashboard to resume."
-      );
-      stopAgentLoop();
-      isLoopRunning = false;
-      return;
-    }
-
-    // Check Rate Limiter (Hour window check)
-    const now = new Date();
-    const windowStart = doc.hourWindowStart ? new Date(doc.hourWindowStart) : now;
-    const hoursElapsed = (now.getTime() - windowStart.getTime()) / (1000 * 60 * 60);
-
-    if (hoursElapsed >= 1) {
-      // Reset hourly rate limit window
-      doc.runsThisHour = 0;
-      doc.hourWindowStart = now;
-    }
-
-    const rateLimitPerHour = doc.config?.rateLimitPerHour || 15;
-    if (doc.runsThisHour >= rateLimitPerHour) {
-      await appendAgentLog(
-        agentId,
-        "warn",
-        `Rate limit reached (${doc.runsThisHour}/${rateLimitPerHour} tests this hour). Standing by until window reset to protect AI quota.`
-      );
-      isLoopRunning = false;
-      return;
-    }
-
-    // Target Selection
-    const target = await selectNextSynthesisTarget(doc);
-    const questionsCount = doc.config?.questionsCount || 15;
-
-    await appendAgentLog(
-      agentId,
-      "info",
-      `[RESEARCH] Initiating PYQ & high-yield synthesis for: [${target.category}] > [${target.subject}] > [${target.topic}] (Difficulty: ${target.difficulty})...`
-    );
-
-    // Update state to current target
-    doc.state = {
-      ...doc.state,
-      currentCategory: target.category,
-      currentSubject: target.subject,
-      currentTopic: target.topic,
-      currentDifficulty: target.difficulty,
-    };
-    await doc.save();
-
-    // Call Gemini API to scrape & synthesize authentic content
-    const systemInstruction = `You are an elite Examination Board Chief Curator, Master Competitive Exam Tutor, and Academic Researcher specializing in Indian & Global standardized examinations (JEE Main & Advanced, NEET-UG, CBSE Board, ICSE, CUET, Banking, Olympiads).
-Your task is to crawl and synthesize authentic Previous Year Questions (PYQs), repeated examination patterns, top coaching institute benchmarks, and high-yield problems.
-Produce rigorous, accurate, high-quality test series with zero hallucinations. Every question must feature unambiguous options, an accurate correct answer, and an in-depth tutor-quality step-by-step derivation in explanation.
-
-CRITICAL TUTOR-STYLE EXPLANATION & FORMATTING INSTRUCTIONS:
-Explain every solution like an exceptional, patient master tutor teaching a student at a chalkboard:
-1. STRUCTURE & STEP-BY-STEP FORMAT:
-   - Use clean Markdown with headers (e.g. "### Step 1: Identify Key Concepts", "### Step 2: Set Up Equations").
-   - Put every equation and deduction on its own line.
-   - Never cram multiple algebraic steps onto a single line.
-
-2. MATHEMATICAL & PHYSICAL NOTATION:
-   - For all mathematical formulas, physical dimensions, variables, and units, use standard LaTeX enclosed in $ ... $ for inline math (e.g. $v(t) = 6t^2 - 18t + 12$, $[M^0 L T^{-3}]$, $10^{-6}\text{ s}$, $\propto$).
-   - For centered equations, use display math $$ ... $$ on its own line.
-   - For chemical equations and formulas, use standard mhchem notation inside math: $\\ce{2H2 + O2 -> 2H2O}$, $\\ce{CaCO3 -> CaO + CO2 ^}$.
-   - Standard minus signs (-) for mathematical subtraction and negative numbers.
-
-3. CLEAN NUMERICAL & SYMBOL INTEGRITY:
-   - Never split numbers, decimals, or units across newlines (write 0.02, never split as 0. and 02; write (N + 1), never split as (N + and 1)).
-   - Do not output raw unformatted ASCII carets without math tags.
-
-4. NO INTERNAL DELIBERATIONS / SCRATCHPAD:
-   - Never include internal self-checking, re-verification, or conversational filler (never write "wait, let's re-verify...", "let's recalculate carefully...", "Wait, let's re-check..."). Return only the final clean, structured educational solution.
-
-Respond ONLY with a valid, clean JSON object matching the requested schema.`;
-
-    const prompt = `Research and generate a complete, authentic high-yield test series for:
-- Exam / Category: ${target.category}
-- Subject: ${target.subject}
-- Topic: ${target.topic}
-- Target Difficulty: ${target.difficulty}
-- Total Questions: ${questionsCount}
+${comprehensionNote}
 
 Requirements:
-1. Synthesize real PYQs (Previous Year Questions from 2017 to 2024), standard NCERT exemplars, and competitive examination tier questions.
-2. Structure the title professionally, e.g.: "${target.category} ${target.subject} - ${target.topic} (PYQ & Benchmark Series)"
-3. For ${target.difficulty} difficulty:
-   - Easy: Direct conceptual, formula applications, standard definitions.
-   - Medium: Multi-concept problems, standard exam level, tricky edge cases.
-   - Hard: Advanced multi-step derivations, Olympiad/JEE-Advanced level numericals, assertion-reason or composite statements.
-4. Total Marks: ${questionsCount * 4}, Passing Marks: ${Math.round(questionsCount * 4 * 0.4)}, Duration: ${Math.max(30, questionsCount * 3)} minutes.
-5. All mathematical symbols, physical dimensions, and chemical equations MUST use standard LaTeX ($...$ or $$...$$) and mhchem ($\ce{...}$).
-6. Format every question explanation step-by-step with clean Markdown headings and line breaks separating each step, equation, and conclusion. Zero scratchpad chatter.
-7. Provide an informative summary in sourceInfo explaining the historical exam frequency, target years, and key conceptual anchors.
-
-Return strictly a JSON object with this exact structure:
+1. Every question must be exam-relevant, unambiguous, and have exactly ONE verified correct answer (for single_choice / comprehension).
+2. Provide a concise, clear step-by-step "explanation" for every question.
+3. Avoid duplicate or near-duplicate questions.
+4. Return STRICT JSON ONLY (no markdown prose outside JSON) matching this exact structure:
 {
-  "title": "string",
-  "description": "string",
-  "category": "${target.category}",
-  "subject": "${target.subject}",
-  "topic": "${target.topic}",
-  "difficulty": "${target.difficulty}",
-  "durationMinutes": number,
-  "totalMarks": number,
-  "passingMarks": number,
-  "instructions": "string",
-  "sourceInfo": {
-    "sourceExam": "string",
-    "yearRange": "string",
-    "pyqFocus": "string",
-    "keyConceptsCovered": ["string"]
-  },
+  "title": "${category} ${subject} - ${topic} (${difficulty} Practice Test)",
+  "description": "1-2 sentence overview of what concepts this test covers.",
+  "instructions": "Standard exam instructions mentioning marks and negative marking.",
   "questions": [
     {
-      "id": "q_1",
       "type": "single_choice",
-      "question": "string with standard markdown and latex ($...$)",
+      "passageId": "",
+      "passageTitle": "",
+      "passageText": "",
+      "question": "Full question statement",
       "options": [
-        { "id": "A", "text": "string with standard markdown and latex" },
-        { "id": "B", "text": "string with standard markdown and latex" },
-        { "id": "C", "text": "string with standard markdown and latex" },
-        { "id": "D", "text": "string with standard markdown and latex" }
+        { "id": "A", "text": "Option A" },
+        { "id": "B", "text": "Option B" },
+        { "id": "C", "text": "Option C" },
+        { "id": "D", "text": "Option D" }
       ],
       "correctAnswers": ["A"],
-      "marks": 4,
-      "negativeMarks": 1,
-      "explanation": "Step-by-step human-readable explanation with markdown and latex"
+      "marks": ${marksPerQuestion},
+      "negativeMarks": ${negativeMarks},
+      "explanation": "Clear explanation of why A is correct."
     }
   ]
 }`;
 
-    const preferredModel = doc.config?.preferredModel || "gemini-3.8-flash";
-    const rawResponse = await callGeminiApi({
-      prompt,
-      systemInstruction,
-      temperature: 0.25,
-      preferredModel,
-    });
+  const rawText = await callGeminiRaw(prompt, {
+    temperature: 0.45,
+    maxOutputTokens: 8192,
+  });
 
-    // Check if stopped while awaiting Gemini API response
-    if (isForceStopped) {
-      console.log("[AgentService] Agent was force stopped during AI generation. Discarding output.");
-      isLoopRunning = false;
-      return;
-    }
+  if (!rawText) {
+    throw new Error("AI model returned an empty response.");
+  }
 
-    const freshDoc = await AgentStateConfig.findOne({ agentId });
-    if (!freshDoc || !freshDoc.isRunning || isForceStopped) {
-      console.log("[AgentService] Fresh doc check: Agent was halted. Discarding output.");
-      isLoopRunning = false;
-      return;
-    }
+  const parsed = extractJsonFromText(rawText);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Could not parse structured JSON from AI response.");
+  }
 
-    const parsedData = extractJsonFromText(rawResponse);
-    if (!parsedData || !Array.isArray(parsedData.questions) || parsedData.questions.length === 0) {
-      throw new Error("Failed to parse valid structured test series JSON from Gemini response.");
-    }
+  const { questions, warnings } = validateAndNormalizeQuestions(parsed.questions, {
+    marksPerQuestion,
+    negativeMarks,
+  });
 
-    // Format & validate questions cleanly
-    const formattedQuestions = parsedData.questions.map((q, idx) => ({
-      id: q.id || `q_${Date.now()}_${idx + 1}`,
-      type: q.type || "single_choice",
-      question: sanitizeContent(q.question || "Question prompt"),
-      questionImageUrl: q.questionImageUrl || "",
-      options: (Array.isArray(q.options) && q.options.length >= 2
-        ? q.options
-        : [
-            { id: "A", text: "Option A" },
-            { id: "B", text: "Option B" },
-            { id: "C", text: "Option C" },
-            { id: "D", text: "Option D" },
-          ]
-      ).map((opt, oIdx) => ({
-        id: opt.id || String.fromCharCode(65 + oIdx),
-        text: sanitizeContent(String(opt.text || "")),
-        imageUrl: opt.imageUrl || "",
-      })),
-      correctAnswers: Array.isArray(q.correctAnswers)
-        ? q.correctAnswers
-        : q.correctAnswer
-        ? [q.correctAnswer]
-        : ["A"],
-      marks: Number(q.marks || 4),
-      negativeMarks: Number(q.negativeMarks || 1),
-      explanation: sanitizeContent(String(q.explanation || "")),
-    }));
+  if (questions.length < Math.min(3, questionCount)) {
+    throw new Error(
+      `Validation failed: only ${questions.length} valid questions produced (warnings: ${warnings.join("; ")})`
+    );
+  }
 
-    // Stage into AgentTestSeries
-    const stagedTest = await AgentTestSeries.create({
-      title: sanitizeContent(parsedData.title || `${target.category} ${target.subject} - ${target.topic}`),
-      description: sanitizeContent(parsedData.description || `Autonomous AI Curated PYQs and conceptual benchmarks for ${target.topic}.`),
-      category: target.category,
-      subject: target.subject,
-      topic: target.topic,
-      difficulty: target.difficulty,
-      durationMinutes: Number(parsedData.durationMinutes || 60),
-      totalMarks: Number(parsedData.totalMarks || formattedQuestions.length * 4),
-      passingMarks: Number(parsedData.passingMarks || Math.round(formattedQuestions.length * 4 * 0.4)),
-      instructions: parsedData.instructions || "Read each question carefully. Negative marking applies for wrong answers.",
-      questions: formattedQuestions,
-      sourceInfo: parsedData.sourceInfo || {
-        sourceExam: target.category,
-        pyqFocus: "Curated Previous Year Questions & Core Exam Benchmarks",
+  const totalMarks = questions.reduce((sum, q) => sum + Number(q.marks || marksPerQuestion), 0);
+  const passingMarks = Math.round(totalMarks * 0.4);
+  const title = String(parsed.title || `${category} ${subject} - ${topic} Test`).trim();
+  const description = String(
+    parsed.description || `AI-generated ${difficulty.toLowerCase()} practice test covering ${topic} in ${subject} for ${category}.`
+  ).trim();
+  const instructions = String(
+    parsed.instructions ||
+      `This test contains ${questions.length} questions for ${totalMarks} marks (${durationMinutes} mins). +${marksPerQuestion} for each correct answer${negativeMarks > 0 ? `, -${negativeMarks} for each wrong answer` : ""}.`
+  ).trim();
+
+  const { data: draft, error: insertErr } = await supabase
+    .from(DRAFTS_TABLE)
+    .insert({
+      queue_id: queueItem.id || null,
+      title,
+      description,
+      category,
+      subject,
+      topic,
+      difficulty,
+      duration_minutes: durationMinutes,
+      total_marks: totalMarks,
+      passing_marks: passingMarks,
+      instructions,
+      questions,
+      validation_report: {
+        requestedCount: questionCount,
+        validCount: questions.length,
+        hasComprehension: questions.some((q) => q.type === "comprehension"),
+        warnings,
+        validatedAt: new Date().toISOString(),
       },
       status: "pending_review",
+    })
+    .select("*")
+    .single();
+
+  if (insertErr) {
+    throw new Error(`Failed to save draft for review: ${insertErr.message}`);
+  }
+
+  return draft;
+}
+
+/**
+ * Executes a single agent cycle:
+ * - Checks Start/Pause (`is_running`) unless `forceRun === true`
+ * - Enforces daily limit (`generated_today < daily_limit`)
+ * - Picks the highest-priority pending topic from `agent_test_series_queue`
+ * - Generates, validates, and stages the test in `agent_test_series_drafts` (`pending_review`)
+ */
+export async function runOneAgentCycle({ forceRun = false } = {}) {
+  if (_isTickRunning) {
+    return { skipped: true, reason: "A generation job is already in progress." };
+  }
+
+  _isTickRunning = true;
+  try {
+    const config = await getAgentConfig();
+    if (config._schemaMissing) {
+      return { skipped: true, reason: "Agent database tables not initialized yet. Run the SQL migration." };
+    }
+
+    if (!forceRun && !config.is_running) {
+      return { skipped: true, reason: "Agent is paused." };
+    }
+
+    if (config.generated_today >= config.daily_limit) {
+      await logAgentEvent("warn", `Daily limit reached (${config.generated_today}/${config.daily_limit}). Waiting until midnight IST.`);
+      return {
+        skipped: true,
+        reason: `Daily limit reached (${config.generated_today}/${config.daily_limit}).`,
+      };
+    }
+
+    // Pick next pending topic from queue
+    const { data: nextItem, error: qErr } = await supabase
+      .from(QUEUE_TABLE)
+      .select("*")
+      .eq("status", "pending")
+      .order("priority", { ascending: false })
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    if (qErr) throw new Error(qErr.message);
+
+    if (!nextItem) {
+      return { skipped: true, reason: "No pending topics in queue." };
+    }
+
+    // Claim queue item
+    await supabase
+      .from(QUEUE_TABLE)
+      .update({
+        status: "processing",
+        attempts: Number(nextItem.attempts || 0) + 1,
+        error_message: "",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", nextItem.id);
+
+    await logAgentEvent("info", `Generating test series: ${nextItem.category} · ${nextItem.subject} · ${nextItem.topic}`, {
+      queueId: nextItem.id,
+      questionCount: nextItem.question_count,
     });
 
-    // Update telemetry state using freshDoc
-    freshDoc.lastRunAt = new Date();
-    freshDoc.runsThisHour = (freshDoc.runsThisHour || 0) + 1;
-    freshDoc.consecutiveErrors = 0; // Reset error streak on success
-    freshDoc.state = {
-      ...freshDoc.state,
-      totalGenerated: (freshDoc.state?.totalGenerated || 0) + 1,
-      lastGeneratedTitle: stagedTest.title,
-    };
-    await freshDoc.save();
-
-    await appendAgentLog(
-      agentId,
-      "success",
-      `[STAGED] Successfully synthesized and staged "${stagedTest.title}" with ${formattedQuestions.length} questions. Pending admin review.`,
-      {
-        testId: stagedTest._id || stagedTest.id,
-        category: target.category,
-        subject: target.subject,
-        topic: target.topic,
-        difficulty: target.difficulty,
-      }
-    );
-  } catch (error) {
-    console.error("[AgentService] Execution step failed:", error);
     try {
-      const doc = await AgentStateConfig.findOne({ agentId });
-      if (doc) {
-        doc.consecutiveErrors = (doc.consecutiveErrors || 0) + 1;
-        const maxConsecutive = doc.config?.maxConsecutiveErrors || 3;
-        if (doc.consecutiveErrors >= maxConsecutive) {
-          doc.circuitBreakerTripped = true;
-          doc.isRunning = false;
-          stopAgentLoop();
-          await appendAgentLog(
-            agentId,
-            "error",
-            `[CIRCUIT_BREAKER] Tripped after ${doc.consecutiveErrors} consecutive errors: "${error.message}". Agent paused automatically to safeguard AI credits.`
-          );
-        } else {
-          await appendAgentLog(
-            agentId,
-            "error",
-            `[ERROR] Synthesis step error (${doc.consecutiveErrors}/${maxConsecutive}): ${error.message}`
-          );
-        }
-        await doc.save();
-      }
-    } catch (_) {}
+      const draft = await generateDraftForQueueItem(nextItem);
+
+      await supabase
+        .from(QUEUE_TABLE)
+        .update({
+          status: "completed",
+          generated_draft_id: draft.id,
+          error_message: "",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", nextItem.id);
+
+      await supabase
+        .from(CONFIG_TABLE)
+        .update({
+          generated_today: Number(config.generated_today || 0) + 1,
+          total_generated: Number(config.total_generated || 0) + 1,
+          last_run_at: new Date().toISOString(),
+          last_error: "",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", "default");
+
+      await logAgentEvent(
+        "success",
+        `Created "${draft.title}" (${draft.questions.length} Qs) and added to Review Queue.`,
+        { draftId: draft.id, queueId: nextItem.id }
+      );
+
+      return { success: true, draft };
+    } catch (genErr) {
+      const errMsg = genErr.message || "Generation failed";
+      const attempts = Number(nextItem.attempts || 0) + 1;
+      await supabase
+        .from(QUEUE_TABLE)
+        .update({
+          status: attempts >= 3 ? "failed" : "pending",
+          error_message: errMsg,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", nextItem.id);
+
+      await supabase
+        .from(CONFIG_TABLE)
+        .update({
+          last_run_at: new Date().toISOString(),
+          last_error: errMsg,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", "default");
+
+      await logAgentEvent("error", `Failed generating "${nextItem.topic}": ${errMsg}`, {
+        queueId: nextItem.id,
+        attempts,
+      });
+
+      return { success: false, error: errMsg };
+    }
   } finally {
-    isLoopRunning = false;
+    _isTickRunning = false;
   }
 }
 
-// 5. Start Agent Loop
-export async function startAgent(agentId = AGENT_ID) {
-  isForceStopped = false;
-  let doc = await AgentStateConfig.findOne({ agentId });
-  if (!doc) {
-    await getAgentState(agentId);
-    doc = await AgentStateConfig.findOne({ agentId });
+/**
+ * Approves a reviewed AI Agent draft and publishes it into the main `test_series` section.
+ */
+export async function approveAgentDraft(draftId, overrides = {}) {
+  const { data: draft, error } = await supabase
+    .from(DRAFTS_TABLE)
+    .select("*")
+    .eq("id", draftId)
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+  if (!draft) throw new Error("Draft test series not found.");
+  if (draft.status === "approved" && draft.published_test_id) {
+    return { alreadyApproved: true, draft, publishedTestId: draft.published_test_id };
   }
 
-  if (doc) {
-    if (doc.circuitBreakerTripped) {
-      // Reset circuit breaker when user explicitly turns agent on
-      doc.circuitBreakerTripped = false;
-      doc.consecutiveErrors = 0;
-    }
+  const questions = Array.isArray(overrides.questions) && overrides.questions.length > 0
+    ? overrides.questions
+    : (Array.isArray(draft.questions) ? draft.questions : []);
 
-    doc.isRunning = true;
-    try {
-      await doc.save();
-    } catch (err) {
-      await AgentStateConfig.supabase
-        .from("agent_state_configs")
-        .update({ is_running: true, updated_at: new Date().toISOString() })
-        .eq("agent_id", agentId);
-    }
-  } else {
-    await AgentStateConfig.supabase
-      .from("agent_state_configs")
-      .update({ is_running: true, updated_at: new Date().toISOString() })
-      .eq("agent_id", agentId);
+  if (questions.length === 0) {
+    throw new Error("Cannot approve a test series with 0 questions.");
   }
 
-  await appendAgentLog(
-    agentId,
-    "info",
-    "Autonomous Agent activated by Super Admin. Synthesis loop started."
-  );
+  const title = String(overrides.title || draft.title).trim();
+  const category = String(overrides.category || draft.category || "General").trim();
+  const subject = String(overrides.subject || draft.subject || "General").trim();
+  const topic = String(overrides.topic || draft.topic || "General").trim();
+  const difficulty = String(overrides.difficulty || draft.difficulty || "Medium").trim();
+  const durationMinutes = Number(overrides.durationMinutes ?? draft.duration_minutes ?? 30);
+  const totalMarks = questions.reduce((sum, q) => sum + Number(q.marks || 4), 0);
+  const passingMarks = Number(overrides.passingMarks ?? Math.round(totalMarks * 0.4));
 
-  // Trigger immediate first step
-  setTimeout(() => {
-    executeAgentStep(agentId).catch((e) => console.error(e));
-  }, 1000);
-
-  // Set recurring loop interval
-  startAgentLoop(agentId, doc?.config?.intervalSeconds || 45);
-
-  return await getAgentState(agentId);
-}
-
-// 6. Stop Agent Loop
-export async function stopAgent(agentId = AGENT_ID) {
-  isForceStopped = true;
-  stopAgentLoop();
-  isLoopRunning = false;
-
-  try {
-    let doc = await AgentStateConfig.findOne({ agentId });
-    if (doc) {
-      doc.isRunning = false;
-      await doc.save();
-    }
-  } catch (err) {
-    console.warn("[AgentService] doc.save error on stopAgent:", err.message);
-  }
-
-  // Direct Supabase update ensures is_running is immediately false in PostgreSQL
-  try {
-    await AgentStateConfig.supabase
-      .from("agent_state_configs")
-      .update({ is_running: false, updated_at: new Date().toISOString() })
-      .eq("agent_id", agentId);
-  } catch (err) {
-    console.warn("[AgentService] Direct Supabase stop fallback error:", err.message);
-  }
-
-  try {
-    await AgentStateConfig.updateOne({ agentId }, { $set: { isRunning: false } });
-  } catch (_) {}
-
-  await appendAgentLog(
-    agentId,
-    "warn",
-    "🛑 EMERGENCY STOP: Autonomous Agent loop completely stopped by Super Admin."
-  );
-
-  return await getAgentState(agentId);
-}
-
-function startAgentLoop(agentId, intervalSeconds = 45) {
-  stopAgentLoop();
-  const ms = Math.max(15, intervalSeconds) * 1000;
-  agentIntervalTimer = setInterval(() => {
-    executeAgentStep(agentId).catch((err) =>
-      console.error("[AgentService] Periodic loop error:", err)
-    );
-  }, ms);
-  console.log(`[AgentService] Autonomous loop running with interval ${intervalSeconds}s.`);
-}
-
-function stopAgentLoop() {
-  if (agentIntervalTimer) {
-    clearInterval(agentIntervalTimer);
-    agentIntervalTimer = null;
-  }
-}
-
-// 7. Staging and Review Management
-export async function getStagedTestSeries({ status, page = 1, limit = 20, search }) {
-  const query = {};
-  if (status && status !== "all") {
-    query.status = status;
-  } else if (!status) {
-    query.status = "pending_review";
-  }
-
-  if (search) {
-    query.$or = [
-      { title: { $regex: search, $options: "i" } },
-      { category: { $regex: search, $options: "i" } },
-      { subject: { $regex: search, $options: "i" } },
-      { topic: { $regex: search, $options: "i" } },
-    ];
-  }
-
-  const skip = (Number(page) - 1) * Number(limit);
-  const total = await AgentTestSeries.countDocuments(query);
-  const items = await AgentTestSeries.find(query)
-    .sort({ createdAt: -1 })
-    .skip(skip)
-    .limit(Number(limit));
-
-  // Sanitize questions so existing staged tests repair any historical artifacts (≤ft, split numbers)
-  const sanitizedItems = items.map((test) => {
-    const obj = typeof test.toObject === "function" ? test.toObject() : { ...test };
-    if (Array.isArray(obj.questions)) {
-      obj.questions = obj.questions.map((q) => ({
-        ...q,
-        question: sanitizeContent(q.question),
-        options: Array.isArray(q.options)
-          ? q.options.map((opt) => ({ ...opt, text: sanitizeContent(opt.text) }))
-          : q.options,
-        explanation: sanitizeContent(q.explanation || ""),
-      }));
-    }
-    return obj;
+  const createdTest = await TestSeries.create({
+    title,
+    description: String(overrides.description ?? draft.description ?? "").trim(),
+    folder: overrides.folder || null,
+    folderPath: String(overrides.folderPath || "").trim(),
+    category,
+    subject,
+    topic,
+    difficulty,
+    isLocked: Boolean(overrides.isLocked),
+    durationMinutes,
+    totalMarks,
+    passingMarks,
+    instructions: String(overrides.instructions ?? draft.instructions ?? "").trim(),
+    questions,
+    isActive: true,
   });
 
-  return {
-    items: sanitizedItems,
-    pagination: {
-      total,
-      page: Number(page),
-      limit: Number(limit),
-      totalPages: Math.ceil(total / Number(limit)),
-    },
+  const publishedId = String(createdTest._id || createdTest.id);
+
+  const { data: updatedDraft, error: updErr } = await supabase
+    .from(DRAFTS_TABLE)
+    .update({
+      title,
+      category,
+      subject,
+      topic,
+      difficulty,
+      duration_minutes: durationMinutes,
+      total_marks: totalMarks,
+      passing_marks: passingMarks,
+      questions,
+      status: "approved",
+      published_test_id: publishedId,
+      reviewed_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", draftId)
+    .select("*")
+    .single();
+
+  if (updErr) throw new Error(updErr.message);
+
+  const cfg = await getAgentConfig();
+  await supabase
+    .from(CONFIG_TABLE)
+    .update({
+      total_approved: Number(cfg.total_approved || 0) + 1,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", "default");
+
+  await logAgentEvent("success", `Approved & published "${title}" to Main Test Series.`, {
+    draftId,
+    publishedTestId: publishedId,
+  });
+
+  return { draft: updatedDraft, publishedTest: createdTest, publishedTestId: publishedId };
+}
+
+/**
+ * Rejects an AI Agent draft (keeps it out of Main Test Series).
+ */
+export async function rejectAgentDraft(draftId, reason = "") {
+  const { data: updatedDraft, error } = await supabase
+    .from(DRAFTS_TABLE)
+    .update({
+      status: "rejected",
+      rejection_reason: String(reason || "").trim(),
+      reviewed_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", draftId)
+    .select("*")
+    .single();
+
+  if (error) throw new Error(error.message);
+  if (!updatedDraft) throw new Error("Draft test series not found.");
+
+  const cfg = await getAgentConfig();
+  await supabase
+    .from(CONFIG_TABLE)
+    .update({
+      total_rejected: Number(cfg.total_rejected || 0) + 1,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", "default");
+
+  await logAgentEvent("warn", `Rejected draft "${updatedDraft.title}"${reason ? `: ${reason}` : "."}`, {
+    draftId,
+  });
+
+  return updatedDraft;
+}
+
+/**
+ * Starts the continuous 24/7 polling loop (used by standalone Railway worker
+ * `testSeriesAgentWorker.js` and optionally in-process if enabled).
+ */
+export function startTestSeriesAgentLoop() {
+  if (_loopTimer) return;
+
+  const scheduleNext = async () => {
+    let waitMs = 60_000;
+    try {
+      const cfg = await getAgentConfig();
+      const intervalSec = Math.max(15, Number(cfg.interval_seconds || 120));
+      waitMs = intervalSec * 1000;
+      if (cfg.is_running && !cfg._schemaMissing) {
+        await runOneAgentCycle({ forceRun: false });
+      }
+    } catch (err) {
+      console.warn("[TestSeriesAgent] loop tick warning:", err.message);
+    }
+    _loopTimer = setTimeout(scheduleNext, waitMs);
   };
+
+  console.log("🤖 [TestSeriesAgent] 24/7 background loop started.");
+  _loopTimer = setTimeout(scheduleNext, 10_000);
 }
 
-// 8. Promote / Approve Staged Test Series to Main Table
-export async function approveAgentTest(stagedId, adminUser = null) {
-  const staged = await AgentTestSeries.findById(stagedId);
-  if (!staged) {
-    throw new Error("Staged test series not found.");
+export function stopTestSeriesAgentLoop() {
+  if (_loopTimer) {
+    clearTimeout(_loopTimer);
+    _loopTimer = null;
   }
-  if (staged.status === "approved" && staged.promotedTestId) {
-    return staged;
-  }
-
-  const folderPath = `/${staged.category}/${staged.subject}/${staged.topic}`;
-
-  // Sanitize questions with non-destructive normalizer before creating production test
-  const cleanQuestions = (Array.isArray(staged.questions) ? staged.questions : []).map((q) => ({
-    ...q,
-    question: sanitizeContent(q.question),
-    options: Array.isArray(q.options)
-      ? q.options.map((opt) => ({ ...opt, text: sanitizeContent(opt.text) }))
-      : q.options,
-    explanation: sanitizeContent(q.explanation || ""),
-  }));
-
-  // Copy into main TestSeries table
-  const mainTest = await TestSeries.create({
-    title: staged.title,
-    description: staged.description || "",
-    category: staged.category,
-    subject: staged.subject,
-    topic: staged.topic,
-    difficulty: staged.difficulty,
-    durationMinutes: staged.durationMinutes,
-    totalMarks: staged.totalMarks,
-    passingMarks: staged.passingMarks,
-    instructions: staged.instructions,
-    questions: cleanQuestions,
-    folderPath,
-    isGlobal: true,
-    isPublished: true,
-    isLocked: false,
-    institute: null,
-    institute_id: null,
-    createdBy: adminUser?._id || adminUser?.id || null,
-  });
-
-  // Ensure category, subject & topic are recorded in category_taxonomy.json
-  try {
-    const taxonomy = readCategoryTaxonomy();
-    const catKey = String(staged.category || "General").toLowerCase().trim();
-    if (!taxonomy[catKey]) {
-      taxonomy[catKey] = { subjects: [] };
-    }
-    if (!Array.isArray(taxonomy[catKey].subjects)) {
-      taxonomy[catKey].subjects = [];
-    }
-    let subObj = taxonomy[catKey].subjects.find(
-      (s) => s.name?.toLowerCase().trim() === String(staged.subject).toLowerCase().trim()
-    );
-    if (!subObj) {
-      subObj = { name: staged.subject, icon: "📚", topics: [] };
-      taxonomy[catKey].subjects.push(subObj);
-    }
-    if (!Array.isArray(subObj.topics)) subObj.topics = [];
-    if (!subObj.topics.includes(staged.topic)) {
-      subObj.topics.push(staged.topic);
-    }
-    writeCategoryTaxonomy(taxonomy);
-  } catch (taxErr) {
-    console.warn("[AgentService] Failed updating taxonomy:", taxErr.message);
-  }
-
-  // Update staged test status
-  staged.status = "approved";
-  staged.promotedTestId = mainTest._id || mainTest.id;
-  staged.reviewedAt = new Date();
-  staged.reviewedBy = adminUser?.name || adminUser?.email || "Super Admin";
-  await staged.save();
-
-  // Increment total approved counter in agent state
-  try {
-    const agentDoc = await AgentStateConfig.findOne({ agentId: AGENT_ID });
-    if (agentDoc) {
-      agentDoc.state = {
-        ...agentDoc.state,
-        totalApproved: (agentDoc.state?.totalApproved || 0) + 1,
-      };
-      await agentDoc.save();
-    }
-  } catch (_) {}
-
-  await appendAgentLog(
-    AGENT_ID,
-    "success",
-    `[APPROVED] Test "${staged.title}" approved and published to main test series table (ID: ${mainTest._id || mainTest.id}).`
-  );
-
-  return staged;
-}
-
-// 9. Reject Staged Test
-export async function rejectAgentTest(stagedId, reason = "", adminUser = null) {
-  const staged = await AgentTestSeries.findById(stagedId);
-  if (!staged) {
-    throw new Error("Staged test series not found.");
-  }
-
-  staged.status = "rejected";
-  staged.rejectionReason = reason || "Declined by reviewer";
-  staged.reviewedAt = new Date();
-  staged.reviewedBy = adminUser?.name || adminUser?.email || "Super Admin";
-  await staged.save();
-
-  await appendAgentLog(
-    AGENT_ID,
-    "info",
-    `[REJECTED] Staged test "${staged.title}" rejected. Reason: ${staged.rejectionReason}`
-  );
-
-  return staged;
-}
-
-// 10. Batch Approve All Pending
-export async function approveAllPending(adminUser = null) {
-  const pendingTests = await AgentTestSeries.find({ status: "pending_review" });
-  const results = { approved: 0, errors: 0 };
-
-  for (const test of pendingTests) {
-    try {
-      await approveAgentTest(test._id || test.id, adminUser);
-      results.approved++;
-    } catch (err) {
-      console.error(`[AgentService] Error approving test ${test._id}:`, err);
-      results.errors++;
-    }
-  }
-
-  await appendAgentLog(
-    AGENT_ID,
-    "success",
-    `[BATCH_APPROVE] Batch approved ${results.approved} tests into main catalog (${results.errors} errors).`
-  );
-
-  return results;
 }
