@@ -48,6 +48,7 @@ import { startDpdpRetentionScheduler } from "./services/dpdpRetentionService.js"
 import { flushMemoryCache, clearCachePattern } from "./utils/cache.js";
 
 import { errorLoggerMiddleware, globalErrorHandler } from "./middleware/errorLoggerMiddleware.js";
+import { idempotencyMiddleware } from "./middleware/idempotencyMiddleware.js";
 import { initTelemetry } from "./utils/telemetry.js";
 
 connectDB();
@@ -113,6 +114,7 @@ app.use(compression());
 app.use(express.json({ limit: "15mb" }));
 app.use(express.urlencoded({ limit: "15mb", extended: true }));
 app.use(globalLimiter);
+app.use(idempotencyMiddleware);
 app.use(errorLoggerMiddleware);
 app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
 
