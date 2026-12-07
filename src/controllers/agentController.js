@@ -34,23 +34,39 @@ export const getAgentOverview = async (req, res) => {
       });
     }
 
-    const [queueRes, draftsRes, logsRes] = await Promise.all([
+    const [
+      queueRes,
+      draftsRes,
+      logsRes,
+      pendingQueueCountRes,
+      completedQueueCountRes,
+      failedQueueCountRes,
+      pendingReviewCountRes,
+      approvedCountRes,
+      rejectedCountRes,
+    ] = await Promise.all([
       supabase
         .from(QUEUE_TABLE)
         .select("*")
         .order("priority", { ascending: false })
         .order("created_at", { ascending: false })
-        .limit(100),
+        .limit(1000),
       supabase
         .from(DRAFTS_TABLE)
         .select("*")
         .order("created_at", { ascending: false })
-        .limit(100),
+        .limit(500),
       supabase
         .from(LOGS_TABLE)
         .select("*")
         .order("created_at", { ascending: false })
-        .limit(60),
+        .limit(80),
+      supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).in("status", ["pending", "processing"]),
+      supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).eq("status", "completed"),
+      supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).eq("status", "failed"),
+      supabase.from(DRAFTS_TABLE).select("id", { count: "exact", head: true }).eq("status", "pending_review"),
+      supabase.from(DRAFTS_TABLE).select("id", { count: "exact", head: true }).eq("status", "approved"),
+      supabase.from(DRAFTS_TABLE).select("id", { count: "exact", head: true }).eq("status", "rejected"),
     ]);
 
     const queue = queueRes.data || [];
@@ -58,12 +74,12 @@ export const getAgentOverview = async (req, res) => {
     const logs = logsRes.data || [];
 
     const stats = {
-      pendingQueue: queue.filter((q) => q.status === "pending" || q.status === "processing").length,
-      completedQueue: queue.filter((q) => q.status === "completed").length,
-      failedQueue: queue.filter((q) => q.status === "failed").length,
-      pendingReview: drafts.filter((d) => d.status === "pending_review").length,
-      approved: drafts.filter((d) => d.status === "approved").length,
-      rejected: drafts.filter((d) => d.status === "rejected").length,
+      pendingQueue: pendingQueueCountRes.count ?? queue.filter((q) => q.status === "pending" || q.status === "processing").length,
+      completedQueue: completedQueueCountRes.count ?? queue.filter((q) => q.status === "completed").length,
+      failedQueue: failedQueueCountRes.count ?? queue.filter((q) => q.status === "failed").length,
+      pendingReview: pendingReviewCountRes.count ?? drafts.filter((d) => d.status === "pending_review").length,
+      approved: approvedCountRes.count ?? drafts.filter((d) => d.status === "approved").length,
+      rejected: rejectedCountRes.count ?? drafts.filter((d) => d.status === "rejected").length,
     };
 
     return res.json({
