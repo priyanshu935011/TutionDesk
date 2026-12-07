@@ -273,7 +273,7 @@ ${comprehensionNote}
 
 Requirements:
 1. Every question must be exam-relevant, unambiguous, and have exactly ONE verified correct answer (for single_choice / comprehension).
-2. Provide a concise, clear step-by-step "explanation" for every question.
+2. Provide a clean, notebook-style step-by-step "explanation" for every question, with each step on a NEW line separated by \\n (e.g. "Given: ...\\nStep 1: ...\\nStep 2: ...\\nTherefore, the correct option is (A)."). Never cram the whole solution into one paragraph.
 3. Avoid duplicate or near-duplicate questions.
 4. Return STRICT JSON ONLY (no markdown prose outside JSON) matching this exact structure:
 {
