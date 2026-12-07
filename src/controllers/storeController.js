@@ -72,21 +72,80 @@ export const extractCleanIds = (raw) => {
   return results;
 };
 
+export const parseGoalCategories = (rawCategories, fallbackCategory = "") => {
+  const results = [];
+  const seen = new Set();
+
+  const addToken = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      val.forEach(addToken);
+      return;
+    }
+    if (typeof val === "object") {
+      addToken(val.title || val.name || "");
+      return;
+    }
+    const str = String(val).trim();
+    if (!str) return;
+    if (str.startsWith("[") && str.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(str);
+        if (Array.isArray(parsed)) {
+          parsed.forEach(addToken);
+          return;
+        }
+      } catch (_) {}
+    }
+    str.split(",").forEach((part) => {
+      const clean = part.replace(/^["'\[\]]+|["'\[\]]+$/g, "").trim();
+      const key = clean.toLowerCase();
+      if (clean && !seen.has(key)) {
+        seen.add(key);
+        results.push(clean);
+      }
+    });
+  };
+
+  addToken(rawCategories);
+  if (results.length === 0) {
+    addToken(fallbackCategory);
+  }
+  return results;
+};
+
+export const serializeGoalCategories = (goals) => {
+  const clean = parseGoalCategories(goals);
+  return clean.length > 0 ? clean.join(", ") : "General";
+};
+
+export const productMatchesCategory = (productCategory, targetCategory) => {
+  const target = String(targetCategory || "").trim().toLowerCase();
+  if (!target || target === "all" || target === "all categories") return true;
+  const goals = parseGoalCategories(productCategory);
+  return goals.some((g) => g.toLowerCase() === target);
+};
+
 export const getAdminProducts = async (req, res) => {
   try {
     const { type, category, status, search } = req.query;
     const filter = {};
 
     if (type && type !== "all") filter.productType = type;
-    if (category && category !== "all") filter.category = category;
     if (status && status !== "all") filter.status = status;
     if (search && search.trim()) {
       filter.title = { $regex: search.trim(), $options: "i" };
     }
 
     const products = await Product.find(filter).sort({ createdAt: -1 });
-    const formatted = (products || []).map((p) => {
+    const filteredProducts =
+      category && category !== "all"
+        ? (products || []).filter((p) => productMatchesCategory(p.category, category))
+        : products || [];
+
+    const formatted = filteredProducts.map((p) => {
       const pObj = typeof p.toObject === "function" ? p.toObject() : { ...p };
+      pObj.categories = parseGoalCategories(pObj.category);
       pObj.testSeriesIds = extractCleanIds(pObj.testSeriesIds || pObj.test_series_ids);
       pObj.bundleItems = extractCleanIds(pObj.bundleItems || pObj.bundle_items);
       pObj.thumbnail = optimizeCloudinaryUrl(pObj.thumbnail);
@@ -137,6 +196,7 @@ export const createAdminProduct = async (req, res) => {
       mrp,
       productType,
       category,
+      categories,
       subject,
       topic,
       thumbnail,
@@ -215,13 +275,16 @@ export const createAdminProduct = async (req, res) => {
         ? Math.max(0, parseInt(studentsEnrolled, 10))
         : null;
 
+    const resolvedGoals = parseGoalCategories(categories, category);
+    const resolvedCategoryStr = serializeGoalCategories(resolvedGoals);
+
     const product = await Product.create({
       title: title.trim(),
       description: description || "",
       price: resolvedIsFree ? 0 : Number(price),
       mrp: Number(mrp || price),
       productType: resolvedProductType,
-      category: category || "General",
+      category: resolvedCategoryStr,
       subject: (subject || "").trim(),
       topic: (topic || "").trim(),
       thumbnail: resolvedThumbnail || "",
@@ -289,6 +352,12 @@ export const updateAdminProduct = async (req, res) => {
       } catch (uploadErr) {
         console.warn("Cloudinary notes upload warning:", uploadErr.message);
       }
+    }
+
+    if (updateData.categories !== undefined || updateData.category !== undefined) {
+      const resolvedGoals = parseGoalCategories(updateData.categories, updateData.category);
+      updateData.category = serializeGoalCategories(resolvedGoals);
+      delete updateData.categories;
     }
 
     if (updateData.testSeriesIds !== undefined) {
@@ -813,15 +882,14 @@ export const getStoreProducts = async (req, res) => {
     const { category, type, search, subject } = req.query;
     const filter = { status: "active" };
 
-    if (
+    const requestedCategory =
       category &&
       category !== "All" &&
       category !== "All Categories" &&
       category !== "all" &&
       category.trim() !== ""
-    ) {
-      filter.category = { $regex: new RegExp(`^${category.trim()}$`, "i") };
-    }
+        ? category.trim()
+        : "";
     if (type && type !== "all") filter.productType = type;
     if (subject && subject.trim() && subject !== "all") {
       filter.subject = { $regex: new RegExp(`^${subject.trim()}$`, "i") };
@@ -830,13 +898,16 @@ export const getStoreProducts = async (req, res) => {
       filter.title = { $regex: search.trim(), $options: "i" };
     }
 
-    const products = await Product.find(filter).sort({ featured: -1, createdAt: -1 });
+    const rawProducts = await Product.find(filter).sort({ featured: -1, createdAt: -1 });
+    const products = requestedCategory
+      ? (rawProducts || []).filter((p) => productMatchesCategory(p.category, requestedCategory))
+      : rawProducts || [];
 
     // Derive list of unique categories
     const allActive = await Product.find({ status: "active" });
     const categoriesSet = new Set(["All"]);
     allActive.forEach((p) => {
-      if (p.category) categoriesSet.add(p.category);
+      parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
     });
 
     const studentId = getStudentIdFromReq(req);
@@ -847,6 +918,7 @@ export const getStoreProducts = async (req, res) => {
     const formattedProducts = (products || []).map((p) => {
       const pObj = typeof p.toObject === "function" ? p.toObject() : { ...p };
       const pidStr = String(pObj._id || pObj.id || "");
+      pObj.categories = parseGoalCategories(pObj.category);
       pObj.isPurchased = purchasedSet.has(pidStr);
       pObj.thumbnail = optimizeCloudinaryUrl(pObj.thumbnail);
       if (Array.isArray(pObj.images)) {
