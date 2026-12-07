@@ -301,18 +301,37 @@ Requirements:
   ]
 }`;
 
-  const rawText = await callGeminiRaw(prompt, {
-    temperature: 0.45,
-    maxOutputTokens: 8192,
+  const rawText = await callGeminiRaw({
+    prompt,
+    systemInstruction:
+      "You are a strict JSON exam generator API. Return ONLY a single valid JSON object matching the exact schema requested. Do not wrap in commentary or prose. Escape all double quotes and backslashes inside strings properly.",
+    temperature: 0.35,
+    timeout: 90000,
   });
 
-  if (!rawText) {
+  if (!rawText || typeof rawText !== "string") {
     throw new Error("AI model returned an empty response.");
   }
 
-  const parsed = extractJsonFromText(rawText);
+  let parsed = extractJsonFromText(rawText);
   if (!parsed || typeof parsed !== "object") {
-    throw new Error("Could not parse structured JSON from AI response.");
+    // Fallback sanitization for trailing commas or stray control characters
+    try {
+      const firstBrace = rawText.indexOf("{");
+      const lastBrace = rawText.lastIndexOf("}");
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        const candidate = rawText
+          .substring(firstBrace, lastBrace + 1)
+          .replace(/,\s*([}\]])/g, "$1")
+          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+        parsed = JSON.parse(candidate);
+      }
+    } catch (_) {}
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    const preview = rawText.replace(/\s+/g, " ").slice(0, 180);
+    throw new Error(`Could not parse structured JSON from AI response (preview: "${preview}").`);
   }
 
   const { questions, warnings } = validateAndNormalizeQuestions(parsed.questions, {
