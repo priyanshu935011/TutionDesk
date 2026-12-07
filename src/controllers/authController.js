@@ -959,7 +959,7 @@ async function createIndependentStudentDirect(cleanPhone, name = "Self-Study Stu
     if (!user) {
       user = await User.create({
         name,
-        email: "",
+        email: null,
         phone: last10,
         role: "student",
         student_type: "independent_direct",
@@ -1457,7 +1457,7 @@ export const verifyLoginOtp = async (req, res) => {
           studentUser = await User.create({
             name: studentDoc.name,
             phone,
-            email: (studentDoc.email || "").trim(),
+            email: (studentDoc.email || "").trim() || null,
             role: "student",
             student_type: studentType,
             password: crypto.randomBytes(16).toString("hex"),

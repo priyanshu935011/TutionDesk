@@ -116,7 +116,7 @@ export const verifyDirectStudentOtp = async (req, res) => {
       isNewUser = true;
       user = await User.create({
         name: name || "Self-Study Student",
-        email,
+        email: (email || "").trim() || null,
         phone: phone || "",
         role: "student",
         student_type: "independent_direct",
