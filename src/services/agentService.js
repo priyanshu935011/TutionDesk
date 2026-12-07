@@ -612,15 +612,25 @@ export async function approveAgentDraft(draftId, overrides = {}) {
 }
 
 /**
- * Approves ALL drafts currently in `pending_review` and publishes each to Main Test Series.
+ * Approves ALL drafts (or a specific list of `draftIds`) currently in `pending_review`
+ * and publishes each to Main Test Series with optional overrides (e.g. `category`).
  */
 export async function approveAllPendingDrafts(overrides = {}) {
-  const { data: pendingDrafts, error } = await supabase
+  const targetIds = Array.isArray(overrides?.draftIds)
+    ? overrides.draftIds.map((id) => String(id).trim()).filter(Boolean)
+    : [];
+
+  let query = supabase
     .from(DRAFTS_TABLE)
     .select("id, title")
     .eq("status", "pending_review")
     .order("created_at", { ascending: true });
 
+  if (targetIds.length > 0) {
+    query = query.in("id", targetIds);
+  }
+
+  const { data: pendingDrafts, error } = await query;
   if (error) throw new Error(error.message);
 
   const list = pendingDrafts || [];
@@ -628,22 +638,30 @@ export async function approveAllPendingDrafts(overrides = {}) {
     return { approvedCount: 0, failedCount: 0, failures: [] };
   }
 
+  const cleanOverrides = { ...overrides };
+  delete cleanOverrides.draftIds;
+  if (!cleanOverrides.category || !String(cleanOverrides.category).trim()) {
+    delete cleanOverrides.category;
+  }
+
   let approvedCount = 0;
   const failures = [];
 
   for (const item of list) {
     try {
-      await approveAgentDraft(item.id, overrides);
+      await approveAgentDraft(item.id, cleanOverrides);
       approvedCount += 1;
     } catch (err) {
       failures.push({ id: item.id, title: item.title, error: err.message });
     }
   }
 
+  const scopeLabel = targetIds.length > 0 ? "Selected approve" : "Bulk approve";
+  const catNote = cleanOverrides.category ? ` into "${cleanOverrides.category}"` : "";
   await logAgentEvent(
     failures.length === 0 ? "success" : "warn",
-    `Bulk approve finished: ${approvedCount} published to Main Test Series${failures.length ? `, ${failures.length} failed` : ""}.`,
-    { approvedCount, failedCount: failures.length }
+    `${scopeLabel} finished: ${approvedCount} published to Main Test Series${catNote}${failures.length ? `, ${failures.length} failed` : ""}.`,
+    { approvedCount, failedCount: failures.length, category: cleanOverrides.category || null }
   );
 
   return {
