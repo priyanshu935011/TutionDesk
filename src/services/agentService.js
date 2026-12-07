@@ -611,6 +611,48 @@ export async function approveAgentDraft(draftId, overrides = {}) {
 }
 
 /**
+ * Approves ALL drafts currently in `pending_review` and publishes each to Main Test Series.
+ */
+export async function approveAllPendingDrafts(overrides = {}) {
+  const { data: pendingDrafts, error } = await supabase
+    .from(DRAFTS_TABLE)
+    .select("id, title")
+    .eq("status", "pending_review")
+    .order("created_at", { ascending: true });
+
+  if (error) throw new Error(error.message);
+
+  const list = pendingDrafts || [];
+  if (list.length === 0) {
+    return { approvedCount: 0, failedCount: 0, failures: [] };
+  }
+
+  let approvedCount = 0;
+  const failures = [];
+
+  for (const item of list) {
+    try {
+      await approveAgentDraft(item.id, overrides);
+      approvedCount += 1;
+    } catch (err) {
+      failures.push({ id: item.id, title: item.title, error: err.message });
+    }
+  }
+
+  await logAgentEvent(
+    failures.length === 0 ? "success" : "warn",
+    `Bulk approve finished: ${approvedCount} published to Main Test Series${failures.length ? `, ${failures.length} failed` : ""}.`,
+    { approvedCount, failedCount: failures.length }
+  );
+
+  return {
+    approvedCount,
+    failedCount: failures.length,
+    failures,
+  };
+}
+
+/**
  * Rejects an AI Agent draft (keeps it out of Main Test Series).
  */
 export async function rejectAgentDraft(draftId, reason = "") {

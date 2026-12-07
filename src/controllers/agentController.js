@@ -4,6 +4,7 @@ import {
   updateAgentConfig,
   runOneAgentCycle,
   approveAgentDraft,
+  approveAllPendingDrafts,
   rejectAgentDraft,
   logAgentEvent,
 } from "../services/agentService.js";
@@ -237,6 +238,27 @@ export const approveDraft = async (req, res) => {
     });
   } catch (error) {
     console.error("[AgentController] approveDraft error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * POST /api/agents/drafts/approve-all
+ * Approves all pending_review drafts and publishes them to Main Test Series.
+ */
+export const approveAllDrafts = async (req, res) => {
+  try {
+    const result = await approveAllPendingDrafts(req.body || {});
+    return res.json({
+      success: true,
+      message:
+        result.approvedCount > 0
+          ? `Approved & published ${result.approvedCount} test series to Main Test Series${result.failedCount ? ` (${result.failedCount} failed)` : ""}!`
+          : "No pending drafts to approve.",
+      ...result,
+    });
+  } catch (error) {
+    console.error("[AgentController] approveAllDrafts error:", error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };

@@ -10,6 +10,7 @@ import {
   retryQueueItem,
   deleteQueueItem,
   approveDraft,
+  approveAllDrafts,
   rejectDraft,
   deleteDraft,
 } from "../controllers/agentController.js";
@@ -46,6 +47,7 @@ router.post("/queue/:id/retry", retryQueueItem);
 router.delete("/queue/:id", deleteQueueItem);
 
 // Review Drafts (Approve -> moves into Main Test Series, Reject -> archives)
+router.post("/drafts/approve-all", approveAllDrafts);
 router.post("/drafts/:id/approve", approveDraft);
 router.post("/drafts/:id/reject", rejectDraft);
 router.delete("/drafts/:id", deleteDraft);
