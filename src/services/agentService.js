@@ -274,7 +274,8 @@ ${comprehensionNote}
 Requirements:
 1. Every question must be exam-relevant, unambiguous, and have exactly ONE verified correct answer (for single_choice / comprehension).
 2. Provide a clean, notebook-style step-by-step "explanation" for every question, with each step on a NEW line separated by \\n (e.g. "Given: ...\\nStep 1: ...\\nStep 2: ...\\nTherefore, the correct option is (A)."). Never cram the whole solution into one paragraph.
-3. Avoid duplicate or near-duplicate questions.
+3. Format ALL mathematical expressions, powers, subscripts, roots, and fractions using proper LaTeX inside $...$ (for example: $(k^2 + 1)$, $\\dfrac{p^2 - 1}{p^2 + 1}$). NEVER write raw "/" for fractions or unwrapped "^" powers in questions, options, or explanations.
+4. Avoid duplicate or near-duplicate questions.
 4. Return STRICT JSON ONLY (no markdown prose outside JSON) matching this exact structure:
 {
   "title": "${category} ${subject} - ${topic} (${difficulty} Practice Test)",
@@ -650,6 +651,60 @@ export async function approveAllPendingDrafts(overrides = {}) {
     failedCount: failures.length,
     failures,
   };
+}
+
+/**
+ * Updates an existing draft (title, metadata, questions, explanations, etc.) before approval.
+ */
+export async function updateAgentDraft(draftId, updates = {}) {
+  const { data: existing, error: fetchErr } = await supabase
+    .from(DRAFTS_TABLE)
+    .select("*")
+    .eq("id", draftId)
+    .single();
+
+  if (fetchErr || !existing) {
+    throw new Error("Draft test series not found.");
+  }
+
+  const nextQuestions = Array.isArray(updates.questions) ? updates.questions : existing.questions || [];
+  const totalMarks = nextQuestions.reduce((sum, q) => sum + (Number(q?.marks) || 4), 0);
+  const passingMarks =
+    updates.passing_marks !== undefined || updates.passingMarks !== undefined
+      ? Number(updates.passing_marks ?? updates.passingMarks)
+      : Math.round(totalMarks * 0.4);
+
+  const patch = {
+    title: String(updates.title ?? existing.title ?? "").trim() || existing.title,
+    description: String(updates.description ?? existing.description ?? "").trim(),
+    category: String(updates.category ?? existing.category ?? "NEET").trim() || "NEET",
+    subject: String(updates.subject ?? existing.subject ?? "General").trim() || "General",
+    topic: String(updates.topic ?? existing.topic ?? "General").trim() || "General",
+    difficulty: ["Easy", "Medium", "Hard"].includes(updates.difficulty)
+      ? updates.difficulty
+      : existing.difficulty || "Medium",
+    duration_minutes: Math.max(
+      5,
+      Math.min(240, Number(updates.duration_minutes ?? updates.durationMinutes ?? existing.duration_minutes ?? 30))
+    ),
+    total_marks: totalMarks || existing.total_marks || 0,
+    passing_marks: passingMarks,
+    instructions: String(updates.instructions ?? existing.instructions ?? "").trim(),
+    questions: nextQuestions,
+    updated_at: new Date().toISOString(),
+  };
+
+  const { data: updated, error: updErr } = await supabase
+    .from(DRAFTS_TABLE)
+    .update(patch)
+    .eq("id", draftId)
+    .select("*")
+    .single();
+
+  if (updErr) throw new Error(updErr.message);
+
+  await logAgentEvent("info", `Edited draft "${patch.title}" (${nextQuestions.length} Qs).`, { draftId });
+  return updated;
 }
 
 /**

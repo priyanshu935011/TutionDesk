@@ -5,6 +5,7 @@ import {
   runOneAgentCycle,
   approveAgentDraft,
   approveAllPendingDrafts,
+  updateAgentDraft,
   rejectAgentDraft,
   logAgentEvent,
 } from "../services/agentService.js";
@@ -219,6 +220,25 @@ export const deleteQueueItem = async (req, res) => {
     if (error) throw new Error(error.message);
     return res.json({ success: true });
   } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * PUT /api/agents/drafts/:id
+ * Saves edits (title, category, subject, topic, difficulty, duration, questions, explanations) to a draft.
+ */
+export const updateDraft = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const draft = await updateAgentDraft(id, req.body || {});
+    return res.json({
+      success: true,
+      message: "Draft updated successfully.",
+      draft,
+    });
+  } catch (error) {
+    console.error("[AgentController] updateDraft error:", error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
