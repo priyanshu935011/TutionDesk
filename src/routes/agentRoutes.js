@@ -1,5 +1,5 @@
 import express from "express";
-import protect, { superAdminOnly } from "../middleware/authMiddleware.js";
+import protect from "../middleware/authMiddleware.js";
 import {
   getAgentOverview,
   saveAgentConfig,
@@ -16,8 +16,22 @@ import {
 
 const router = express.Router();
 
+const requireSuperAdmin = (req, res, next) => {
+  if (
+    req.user?.isSuperAdmin ||
+    req.user?.role === "super_admin" ||
+    req.user?.role === "tech_admin"
+  ) {
+    return next();
+  }
+  return res.status(403).json({
+    success: false,
+    message: "Super Admin access required.",
+  });
+};
+
 // All 24/7 Test Series Agent endpoints are Super Admin only
-router.use(protect, superAdminOnly);
+router.use(protect, requireSuperAdmin);
 
 router.get("/overview", getAgentOverview);
 router.put("/config", saveAgentConfig);
