@@ -445,20 +445,40 @@ export const updateSubject = async (req, res) => {
   }
 };
 
+const resolveCategoryDocOrName = async (rawId) => {
+  const decoded = decodeURIComponent(String(rawId || "")).trim();
+  if (!decoded) return { cat: null, catName: "", catKey: "" };
+  const decodedLower = decoded.toLowerCase();
+  try {
+    const allCats = await TestSeriesCategory.find({});
+    const matched = (allCats || []).find(
+      (c) =>
+        String(c._id || "") === decoded ||
+        String(c.id || "") === decoded ||
+        String(c.name || "").trim().toLowerCase() === decodedLower
+    );
+    if (matched) {
+      return {
+        cat: matched,
+        catName: String(matched.name || decoded).trim(),
+        catKey: String(matched.name || decoded).trim().toLowerCase(),
+      };
+    }
+  } catch (_) {}
+  return { cat: null, catName: decoded, catKey: decodedLower };
+};
+
 export const deleteSubject = async (req, res) => {
   try {
     const { id, subjectName } = req.params;
     const { deleteTests } = req.query;
 
-    const cat = await TestSeriesCategory.findOne({
-      $or: [{ _id: id }, { id: id }, { name: id }],
-    });
-    if (!cat) {
-      return res.status(404).json({ message: "Category not found" });
+    const { cat, catName, catKey } = await resolveCategoryDocOrName(id);
+    if (!catName) {
+      return res.status(400).json({ message: "Category is required" });
     }
 
     const targetSub = decodeURIComponent(subjectName).trim();
-    const catKey = cat.name.toLowerCase().trim();
 
     const taxonomy = readCategoryTaxonomy();
     if (taxonomy[catKey] && Array.isArray(taxonomy[catKey].subjects)) {
@@ -468,17 +488,19 @@ export const deleteSubject = async (req, res) => {
       writeCategoryTaxonomy(taxonomy);
     }
 
-    try {
-      cat.subjects = taxonomy[catKey]?.subjects || [];
-      await cat.save();
-    } catch (_) {}
+    if (cat) {
+      try {
+        cat.subjects = taxonomy[catKey]?.subjects || [];
+        await cat.save();
+      } catch (_) {}
+    }
 
     // Permanently delete all test series belonging to this category + subject (case-insensitive)
     // unless caller explicitly asks to keep tests (`deleteTests=false`).
     if (deleteTests === "false" || deleteTests === false) {
       try {
         await TestSeries.updateMany(
-          { category: cat.name, subject: targetSub },
+          { category: catName, subject: targetSub },
           { $set: { subject: "General" } }
         );
       } catch (_) {}
@@ -635,16 +657,13 @@ export const deleteTopic = async (req, res) => {
     const { id, subjectName, topicName } = req.params;
     const { deleteTests } = req.query;
 
-    const cat = await TestSeriesCategory.findOne({
-      $or: [{ _id: id }, { id: id }, { name: id }],
-    });
-    if (!cat) {
-      return res.status(404).json({ message: "Category not found" });
+    const { cat, catName, catKey } = await resolveCategoryDocOrName(id);
+    if (!catName) {
+      return res.status(400).json({ message: "Category is required" });
     }
 
     const targetSub = decodeURIComponent(subjectName).trim();
     const targetTopic = decodeURIComponent(topicName).trim();
-    const catKey = cat.name.toLowerCase().trim();
 
     const taxonomy = readCategoryTaxonomy();
     if (taxonomy[catKey] && Array.isArray(taxonomy[catKey].subjects)) {
@@ -659,25 +678,40 @@ export const deleteTopic = async (req, res) => {
       }
     }
 
-    try {
-      cat.subjects = taxonomy[catKey]?.subjects || [];
-      await cat.save();
-    } catch (_) {}
-
-    if (deleteTests === "true" || deleteTests === true) {
+    if (cat) {
       try {
-        await TestSeries.deleteMany({
-          category: cat.name,
-          subject: targetSub,
-          topic: targetTopic,
-        });
+        cat.subjects = taxonomy[catKey]?.subjects || [];
+        await cat.save();
+      } catch (_) {}
+    }
+
+    if (deleteTests === "false" || deleteTests === false) {
+      try {
+        await TestSeries.updateMany(
+          { category: catName, subject: targetSub, topic: targetTopic },
+          { $set: { topic: "General" } }
+        );
       } catch (_) {}
     } else {
       try {
-        await TestSeries.updateMany(
-          { category: cat.name, subject: targetSub, topic: targetTopic },
-          { $set: { topic: "General" } }
-        );
+        const allTests = await TestSeries.find({});
+        const idsToDelete = (allTests || [])
+          .filter(
+            (t) =>
+              String(t.category || "").trim().toLowerCase() === catKey &&
+              String(t.subject || "General").trim().toLowerCase() === targetSub.toLowerCase() &&
+              String(t.topic || "General").trim().toLowerCase() === targetTopic.toLowerCase()
+          )
+          .map((t) => t._id || t.id)
+          .filter(Boolean);
+
+        if (idsToDelete.length > 0) {
+          await TestSeries.deleteMany({ _id: { $in: idsToDelete } });
+        }
+      } catch (delErr) {
+        console.warn("deleteTopic cascading test deletion warning:", delErr.message);
+      }
+    }
       } catch (_) {}
     }
 
