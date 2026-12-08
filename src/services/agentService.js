@@ -594,26 +594,28 @@ export async function approveAgentDraft(draftId, overrides = {}) {
 
   if (updErr) throw new Error(updErr.message);
 
-  const cfg = await getAgentConfig();
-  await supabase
-    .from(CONFIG_TABLE)
-    .update({
-      total_approved: Number(cfg.total_approved || 0) + 1,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", "default");
+  if (!overrides._bulkMode) {
+    const cfg = await getAgentConfig();
+    await supabase
+      .from(CONFIG_TABLE)
+      .update({
+        total_approved: Number(cfg.total_approved || 0) + 1,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", "default");
 
-  await logAgentEvent("success", `Approved & published "${title}" to Main Test Series.`, {
-    draftId,
-    publishedTestId: publishedId,
-  });
+    await logAgentEvent("success", `Approved & published "${title}" to Main Test Series.`, {
+      draftId,
+      publishedTestId: publishedId,
+    });
+  }
 
   return { draft: updatedDraft, publishedTest: createdTest, publishedTestId: publishedId };
 }
 
 /**
  * Approves ALL drafts (or a specific list of `draftIds`) currently in `pending_review`
- * and publishes each to Main Test Series with optional overrides (e.g. `category`).
+ * and publishes each to Main Test Series in parallel batches so 100+ drafts never time out.
  */
 export async function approveAllPendingDrafts(overrides = {}) {
   const targetIds = Array.isArray(overrides?.draftIds)
@@ -638,7 +640,7 @@ export async function approveAllPendingDrafts(overrides = {}) {
     return { approvedCount: 0, failedCount: 0, failures: [] };
   }
 
-  const cleanOverrides = { ...overrides };
+  const cleanOverrides = { ...overrides, _bulkMode: true };
   delete cleanOverrides.draftIds;
   if (!cleanOverrides.category || !String(cleanOverrides.category).trim()) {
     delete cleanOverrides.category;
@@ -646,14 +648,37 @@ export async function approveAllPendingDrafts(overrides = {}) {
 
   let approvedCount = 0;
   const failures = [];
+  const BATCH_SIZE = 8;
 
-  for (const item of list) {
+  for (let i = 0; i < list.length; i += BATCH_SIZE) {
+    const batch = list.slice(i, i + BATCH_SIZE);
+    const results = await Promise.allSettled(
+      batch.map((item) => approveAgentDraft(item.id, cleanOverrides))
+    );
+    results.forEach((res, idx) => {
+      if (res.status === "fulfilled") {
+        approvedCount += 1;
+      } else {
+        failures.push({
+          id: batch[idx].id,
+          title: batch[idx].title,
+          error: res.reason?.message || "Approval failed",
+        });
+      }
+    });
+  }
+
+  if (approvedCount > 0) {
     try {
-      await approveAgentDraft(item.id, cleanOverrides);
-      approvedCount += 1;
-    } catch (err) {
-      failures.push({ id: item.id, title: item.title, error: err.message });
-    }
+      const cfg = await getAgentConfig();
+      await supabase
+        .from(CONFIG_TABLE)
+        .update({
+          total_approved: Number(cfg.total_approved || 0) + approvedCount,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", "default");
+    } catch (_) {}
   }
 
   const scopeLabel = targetIds.length > 0 ? "Selected approve" : "Bulk approve";
