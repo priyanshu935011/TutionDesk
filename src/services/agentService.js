@@ -279,7 +279,7 @@ Requirements:
 4. Avoid duplicate or near-duplicate questions.
 4. Return STRICT JSON ONLY (no markdown prose outside JSON) matching this exact structure:
 {
-  "title": "${category} ${subject} - ${topic} (${difficulty} Practice Test)",
+  "title": "${topic} (${difficulty} Practice Test)",
   "description": "1-2 sentence overview of what concepts this test covers.",
   "instructions": "Standard exam instructions mentioning marks and negative marking.",
   "questions": [
