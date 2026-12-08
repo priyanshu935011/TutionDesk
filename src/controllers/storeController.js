@@ -131,35 +131,75 @@ export const productMatchesCategory = (productCategory, targetCategory) => {
   return goals.some((g) => g.toLowerCase() === target);
 };
 
+const mapSupabaseProductRow = (r) => ({
+  _id: r.id,
+  id: r.id,
+  title: r.title || "",
+  description: r.description || "",
+  price: Number(r.price ?? 0),
+  mrp: Number(r.mrp ?? r.price ?? 0),
+  productType: r.product_type || "test_series",
+  category: r.category || "General",
+  categories: parseGoalCategories(r.category),
+  subject: r.subject || "",
+  topic: r.topic || "",
+  thumbnail: optimizeCloudinaryUrl(r.thumbnail || ""),
+  images: Array.isArray(r.images) ? r.images.map(optimizeCloudinaryUrl) : [],
+  isDigital: r.is_digital !== false,
+  isFree: Boolean(r.is_free) || Number(r.price ?? 0) === 0,
+  status: r.status || "active",
+  featured: Boolean(r.featured),
+  testSeriesIds: extractCleanIds(r.test_series_ids),
+  notesPdfUrl: r.notes_pdf_url || "",
+  notesTitle: r.notes_title || "",
+  notesType: r.notes_type || "Chapter Notes",
+  allowPreview: Boolean(r.allow_preview),
+  previewPages: r.preview_pages || "",
+  digitalFileUrl: r.digital_file_url || "",
+  bundleItems: extractCleanIds(r.bundle_items),
+  stockQuantity: r.stock_quantity ?? 100,
+  weightKg: r.weight_kg ?? 0.5,
+  sku: r.sku || "",
+  rating: r.rating !== undefined && r.rating !== null ? Number(r.rating) : null,
+  studentsEnrolled: r.students_enrolled !== undefined && r.students_enrolled !== null ? Number(r.students_enrolled) : null,
+  createdBy: r.created_by || null,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+const fetchAllProductsPaginated = async ({ type, status, search, sortFeaturedFirst = false } = {}) => {
+  const allRows = [];
+  const pageSize = 1000;
+  for (let offset = 0; offset < 5000; offset += pageSize) {
+    let q = supabase.from("products").select("*");
+    if (sortFeaturedFirst) {
+      q = q.order("featured", { ascending: false }).order("created_at", { ascending: false });
+    } else {
+      q = q.order("created_at", { ascending: false });
+    }
+    if (type && type !== "all") q = q.eq("product_type", type);
+    if (status && status !== "all") q = q.eq("status", status);
+    if (search && search.trim()) q = q.ilike("title", `%${search.trim()}%`);
+
+    const { data: chunk, error } = await q.range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    if (!chunk || chunk.length === 0) break;
+    allRows.push(...chunk);
+    if (chunk.length < pageSize) break;
+  }
+  return allRows.map(mapSupabaseProductRow);
+};
+
 export const getAdminProducts = async (req, res) => {
   try {
     const { type, category, status, search } = req.query;
-    const filter = {};
-
-    if (type && type !== "all") filter.productType = type;
-    if (status && status !== "all") filter.status = status;
-    if (search && search.trim()) {
-      filter.title = { $regex: search.trim(), $options: "i" };
-    }
-
-    const products = await Product.find(filter).sort({ createdAt: -1 });
+    const products = await fetchAllProductsPaginated({ type, status, search });
     const filteredProducts =
       category && category !== "all"
-        ? (products || []).filter((p) => productMatchesCategory(p.category, category))
-        : products || [];
+        ? products.filter((p) => productMatchesCategory(p.category, category))
+        : products;
 
-    const formatted = filteredProducts.map((p) => {
-      const pObj = typeof p.toObject === "function" ? p.toObject() : { ...p };
-      pObj.categories = parseGoalCategories(pObj.category);
-      pObj.testSeriesIds = extractCleanIds(pObj.testSeriesIds || pObj.test_series_ids);
-      pObj.bundleItems = extractCleanIds(pObj.bundleItems || pObj.bundle_items);
-      pObj.thumbnail = optimizeCloudinaryUrl(pObj.thumbnail);
-      if (Array.isArray(pObj.images)) {
-        pObj.images = pObj.images.map(optimizeCloudinaryUrl);
-      }
-      return pObj;
-    });
-    res.json({ products: formatted });
+    res.json({ products: filteredProducts });
   } catch (err) {
     console.error("getAdminProducts error:", err);
     res.status(500).json({ message: "Failed to fetch products", error: err.message });
@@ -929,23 +969,22 @@ export const getStoreProducts = async (req, res) => {
       category.trim() !== ""
         ? category.trim()
         : "";
-    if (type && type !== "all") filter.productType = type;
-    if (subject && subject.trim() && subject !== "all") {
-      filter.subject = { $regex: new RegExp(`^${subject.trim()}$`, "i") };
-    }
-    if (search && search.trim()) {
-      filter.title = { $regex: search.trim(), $options: "i" };
-    }
+    const rawActiveProducts = await fetchAllProductsPaginated({
+      status: "active",
+      type,
+      search,
+      sortFeaturedFirst: true,
+    });
+    const subjectLower = subject && subject.trim() && subject !== "all" ? subject.trim().toLowerCase() : "";
+    const products = rawActiveProducts.filter((p) => {
+      if (requestedCategory && !productMatchesCategory(p.category, requestedCategory)) return false;
+      if (subjectLower && String(p.subject || "").trim().toLowerCase() !== subjectLower) return false;
+      return true;
+    });
 
-    const rawProducts = await Product.find(filter).sort({ featured: -1, createdAt: -1 });
-    const products = requestedCategory
-      ? (rawProducts || []).filter((p) => productMatchesCategory(p.category, requestedCategory))
-      : rawProducts || [];
-
-    // Derive list of unique categories
-    const allActive = await Product.find({ status: "active" });
+    // Derive list of unique categories from fetched active products (no duplicate DB scan needed)
     const categoriesSet = new Set(["All"]);
-    allActive.forEach((p) => {
+    rawActiveProducts.forEach((p) => {
       parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
     });
 
