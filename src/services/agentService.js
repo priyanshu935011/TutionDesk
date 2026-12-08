@@ -622,20 +622,23 @@ export async function approveAllPendingDrafts(overrides = {}) {
     ? overrides.draftIds.map((id) => String(id).trim()).filter(Boolean)
     : [];
 
-  let query = supabase
+  const targetIdSet = new Set(targetIds);
+
+  // Avoid `.in("id", targetIds)` in the PostgREST URL query string, which exceeds
+  // URL length limits (~8 KB) when 150+ UUIDs are selected at once.
+  const { data: pendingDrafts, error } = await supabase
     .from(DRAFTS_TABLE)
     .select("id, title")
     .eq("status", "pending_review")
-    .order("created_at", { ascending: true });
+    .order("created_at", { ascending: true })
+    .limit(2000);
 
-  if (targetIds.length > 0) {
-    query = query.in("id", targetIds);
-  }
-
-  const { data: pendingDrafts, error } = await query;
   if (error) throw new Error(error.message);
 
-  const list = pendingDrafts || [];
+  const list =
+    targetIdSet.size > 0
+      ? (pendingDrafts || []).filter((d) => targetIdSet.has(String(d.id)))
+      : pendingDrafts || [];
   if (list.length === 0) {
     return { approvedCount: 0, failedCount: 0, failures: [] };
   }
