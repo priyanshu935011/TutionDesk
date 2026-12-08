@@ -274,7 +274,7 @@ ${comprehensionNote}
 Requirements:
 1. Every question must be exam-relevant, unambiguous, and have exactly ONE verified correct answer (for single_choice / comprehension).
 2. Provide a clean, notebook-style step-by-step "explanation" for every question, with each step on a NEW line separated by \\n (e.g. "Given: ...\\nStep 1: ...\\nStep 2: ...\\nTherefore, the correct option is (A)."). Never cram the whole solution into one paragraph.
-3. Format ALL mathematical expressions, powers, subscripts, roots, and fractions using proper LaTeX inside $...$ (for example: $(k^2 + 1)$, $\\dfrac{p^2 - 1}{p^2 + 1}$). NEVER write raw "/" for fractions or unwrapped "^" powers in questions, options, or explanations.
+3. Format ALL mathematical expressions, powers, subscripts, roots, and fractions using proper LaTeX inside $...$ (for example: $(k^2 + 1)$, $\\dfrac{p^2 - 1}{p^2 + 1}$). NEVER write raw "/" for fractions or unwrapped "^" powers in questions, options, or explanations. For currency amounts, write plain "USD 5,000" or "₹5,000" outside LaTeX — NEVER put "\\$" inside $...$ math delimiters.
 4. Avoid duplicate or near-duplicate questions.
 4. Return STRICT JSON ONLY (no markdown prose outside JSON) matching this exact structure:
 {
