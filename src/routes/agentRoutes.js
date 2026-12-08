@@ -9,6 +9,7 @@ import {
   enqueueTopics,
   retryQueueItem,
   deleteQueueItem,
+  getDraftById,
   updateDraft,
   approveDraft,
   approveAllDrafts,
@@ -47,8 +48,9 @@ router.post("/queue", enqueueTopics);
 router.post("/queue/:id/retry", retryQueueItem);
 router.delete("/queue/:id", deleteQueueItem);
 
-// Review Drafts (Edit, Approve -> moves into Main Test Series, Reject -> archives)
+// Review Drafts (Get full draft, Edit, Approve -> moves into Main Test Series, Reject -> archives)
 router.post("/drafts/approve-all", approveAllDrafts);
+router.get("/drafts/:id", getDraftById);
 router.put("/drafts/:id", updateDraft);
 router.post("/drafts/:id/approve", approveDraft);
 router.post("/drafts/:id/reject", rejectDraft);

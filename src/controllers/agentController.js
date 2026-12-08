@@ -47,21 +47,21 @@ export const getAgentOverview = async (req, res) => {
     ] = await Promise.all([
       supabase
         .from(QUEUE_TABLE)
-        .select("*")
+        .select("id, category, subject, topic, difficulty, question_count, duration_minutes, include_comprehension, priority, status, attempts, error_message, created_at")
         .in("status", ["pending", "processing", "failed"])
         .order("priority", { ascending: false })
         .order("created_at", { ascending: false })
-        .limit(1000),
+        .limit(300),
       supabase
         .from(DRAFTS_TABLE)
-        .select("*")
+        .select("id, queue_id, title, description, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, validation_report, status, rejection_reason, published_test_id, reviewed_at, created_at, updated_at")
         .order("created_at", { ascending: false })
-        .limit(500),
+        .limit(200),
       supabase
         .from(LOGS_TABLE)
-        .select("*")
+        .select("id, level, message, created_at")
         .order("created_at", { ascending: false })
-        .limit(80),
+        .limit(60),
       supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).in("status", ["pending", "processing"]),
       supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).eq("status", "completed"),
       supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).eq("status", "failed"),
@@ -237,6 +237,29 @@ export const deleteQueueItem = async (req, res) => {
     if (error) throw new Error(error.message);
     return res.json({ success: true });
   } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * GET /api/agents/drafts/:id
+ * Fetches a single draft including its full `questions` JSONB array for Review / Edit Modal.
+ */
+export const getDraftById = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data, error } = await supabase
+      .from(DRAFTS_TABLE)
+      .select("*")
+      .eq("id", id)
+      .single();
+
+    if (error || !data) {
+      return res.status(404).json({ success: false, message: "Draft not found." });
+    }
+    return res.json({ success: true, draft: data });
+  } catch (error) {
+    console.error("[AgentController] getDraftById error:", error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
