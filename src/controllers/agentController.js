@@ -34,9 +34,13 @@ export const getAgentOverview = async (req, res) => {
       });
     }
 
+    const draftMetadataCols =
+      "id, queue_id, title, description, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, validation_report, status, rejection_reason, published_test_id, reviewed_at, created_at, updated_at";
+
     const [
       queueRes,
-      draftsRes,
+      pendingDraftsRes,
+      reviewedDraftsRes,
       logsRes,
       pendingQueueCountRes,
       completedQueueCountRes,
@@ -54,9 +58,16 @@ export const getAgentOverview = async (req, res) => {
         .limit(1000),
       supabase
         .from(DRAFTS_TABLE)
-        .select("id, queue_id, title, description, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, validation_report, status, rejection_reason, published_test_id, reviewed_at, created_at, updated_at")
+        .select(draftMetadataCols)
+        .eq("status", "pending_review")
         .order("created_at", { ascending: false })
-        .limit(200),
+        .limit(1000),
+      supabase
+        .from(DRAFTS_TABLE)
+        .select(draftMetadataCols)
+        .in("status", ["approved", "rejected"])
+        .order("created_at", { ascending: false })
+        .limit(300),
       supabase
         .from(LOGS_TABLE)
         .select("id, level, message, created_at")
@@ -71,7 +82,7 @@ export const getAgentOverview = async (req, res) => {
     ]);
 
     const queue = queueRes.data || [];
-    const drafts = draftsRes.data || [];
+    const drafts = [...(pendingDraftsRes.data || []), ...(reviewedDraftsRes.data || [])];
     const logs = logsRes.data || [];
 
     const stats = {
