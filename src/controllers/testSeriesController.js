@@ -712,8 +712,6 @@ export const deleteTopic = async (req, res) => {
         console.warn("deleteTopic cascading test deletion warning:", delErr.message);
       }
     }
-      } catch (_) {}
-    }
 
     res.json({ message: "Chapter/Topic deleted successfully" });
   } catch (error) {
