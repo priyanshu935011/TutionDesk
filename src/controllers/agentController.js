@@ -51,7 +51,7 @@ export const getAgentOverview = async (req, res) => {
         .in("status", ["pending", "processing", "failed"])
         .order("priority", { ascending: false })
         .order("created_at", { ascending: false })
-        .limit(300),
+        .limit(1000),
       supabase
         .from(DRAFTS_TABLE)
         .select("id, queue_id, title, description, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, validation_report, status, rejection_reason, published_test_id, reviewed_at, created_at, updated_at")
