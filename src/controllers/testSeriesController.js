@@ -473,17 +473,33 @@ export const deleteSubject = async (req, res) => {
       await cat.save();
     } catch (_) {}
 
-    if (deleteTests === "true" || deleteTests === true) {
-      try {
-        await TestSeries.deleteMany({ category: cat.name, subject: targetSub });
-      } catch (_) {}
-    } else {
+    // Permanently delete all test series belonging to this category + subject (case-insensitive)
+    // unless caller explicitly asks to keep tests (`deleteTests=false`).
+    if (deleteTests === "false" || deleteTests === false) {
       try {
         await TestSeries.updateMany(
           { category: cat.name, subject: targetSub },
           { $set: { subject: "General" } }
         );
       } catch (_) {}
+    } else {
+      try {
+        const allCatTests = await TestSeries.find({});
+        const idsToDelete = (allCatTests || [])
+          .filter(
+            (t) =>
+              String(t.category || "").trim().toLowerCase() === catKey &&
+              String(t.subject || "General").trim().toLowerCase() === targetSub.toLowerCase()
+          )
+          .map((t) => t._id || t.id)
+          .filter(Boolean);
+
+        if (idsToDelete.length > 0) {
+          await TestSeries.deleteMany({ _id: { $in: idsToDelete } });
+        }
+      } catch (delErr) {
+        console.warn("deleteSubject cascading test deletion warning:", delErr.message);
+      }
     }
 
     res.json({ message: "Subject deleted successfully" });
