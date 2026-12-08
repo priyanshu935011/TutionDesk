@@ -48,6 +48,7 @@ export const getAgentOverview = async (req, res) => {
       supabase
         .from(QUEUE_TABLE)
         .select("*")
+        .in("status", ["pending", "processing", "failed"])
         .order("priority", { ascending: false })
         .order("created_at", { ascending: false })
         .limit(1000),
