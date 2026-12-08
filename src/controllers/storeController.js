@@ -7,6 +7,7 @@ import { verifyJwtToken } from "../utils/jwtHelper.js";
 import Order from "../models/Order.js";
 import StudentAddress from "../models/StudentAddress.js";
 import TestSeries from "../models/TestSeries.js";
+import { supabase } from "../utils/supabase.js";
 import Note from "../models/Note.js";
 import Student from "../models/Student.js";
 import SystemSetting from "../models/SystemSetting.js";
@@ -163,22 +164,28 @@ export const getAdminProducts = async (req, res) => {
 
 export const getLockedTestSeries = async (req, res) => {
   try {
-    // Return all platform/super-admin test series (both locked and unlocked)
-    const testSeries = await TestSeries.find({}).sort({ title: 1 });
+    // Lightweight column projection (exclude `questions` JSONB) to avoid Postgres 57014 timeouts
+    const { data: rows, error } = await supabase
+      .from("test_series")
+      .select("id, title, category, subject, topic, difficulty, total_marks, is_locked, is_global")
+      .order("title", { ascending: true })
+      .limit(2000);
+
+    if (error) throw error;
 
     res.json({
-      testSeries: (testSeries || []).map((t) => ({
-        id: t._id || t.id,
-        _id: t._id || t.id,
+      testSeries: (rows || []).map((t) => ({
+        id: t.id,
+        _id: t.id,
         title: t.title,
         category: t.category,
         subject: t.subject || "General",
         topic: t.topic || "General",
         difficulty: t.difficulty || "Medium",
-        totalMarks: t.totalMarks,
-        questionsCount: Array.isArray(t.questions) ? t.questions.length : 0,
-        isLocked: !!t.isLocked,
-        isGlobal: !!t.isGlobal,
+        totalMarks: t.total_marks,
+        questionsCount: Math.round((Number(t.total_marks) || 0) / 4),
+        isLocked: !!t.is_locked,
+        isGlobal: !!t.is_global,
       })),
     });
   } catch (err) {

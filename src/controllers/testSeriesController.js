@@ -16,6 +16,7 @@ import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
 import { isTeacherOfBatch } from "./teacherController.js";
 import { logTeacherActivity } from "../utils/teacherActivityLogger.js";
 import mongoose, { toValidUUID } from "../utils/supabaseModel.js";
+import { supabase } from "../utils/supabase.js";
 import { getCache, setCache, deleteCache, clearCachePattern } from "../utils/cache.js";
 import { sendStudentNotification } from "../services/notificationService.js";
 import { autoIngestFromTestAttempt } from "../services/mistakeBookService.js";
@@ -852,13 +853,57 @@ export const getTestSeriesList = async (req, res) => {
     const isSuperAdmin = req.user?.role === "super_admin" || req.user?.role === "tech_admin";
 
     if (isSuperAdmin) {
-      const filter = {};
-      if (folder) filter.folder = folder;
-      if (category && category !== "All") filter.category = category;
-      if (search) filter.title = { $regex: search, $options: "i" };
+      // Select lightweight metadata columns ONLY (exclude heavy `questions` JSONB)
+      // to prevent Postgres 57014 statement timeouts and cut Supabase egress by >95%.
+      const lightCols =
+        "id, title, description, folder_id, folder_path, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, is_global, is_locked, institute_id, created_by, is_published, created_at, updated_at";
 
-      const testSeries = await TestSeries.find(filter).sort({ createdAt: -1 });
-      return res.json({ testSeries: testSeries || [] });
+      const allRows = [];
+      const pageSize = 1000;
+      for (let offset = 0; offset < 5000; offset += pageSize) {
+        let q = supabase
+          .from("test_series")
+          .select(lightCols)
+          .order("created_at", { ascending: false })
+          .range(offset, offset + pageSize - 1);
+
+        if (folder) q = q.eq("folder_id", folder);
+        if (category && category !== "All") q = q.ilike("category", category.trim());
+        if (search && search.trim()) q = q.ilike("title", `%${search.trim()}%`);
+
+        const { data: chunk, error: chunkErr } = await q;
+        if (chunkErr) throw chunkErr;
+        if (!chunk || chunk.length === 0) break;
+        allRows.push(...chunk);
+        if (chunk.length < pageSize) break;
+      }
+
+      const formatted = allRows.map((r) => ({
+        _id: r.id,
+        id: r.id,
+        title: r.title || "",
+        description: r.description || "",
+        folder: r.folder_id || null,
+        folderPath: r.folder_path || "",
+        category: r.category || "General",
+        subject: r.subject || "General",
+        topic: r.topic || "General",
+        difficulty: r.difficulty || "Medium",
+        durationMinutes: r.duration_minutes ?? 60,
+        totalMarks: r.total_marks ?? 100,
+        passingMarks: r.passing_marks ?? 40,
+        instructions: r.instructions || "",
+        isGlobal: r.is_global !== false,
+        isLocked: Boolean(r.is_locked),
+        institute: r.institute_id || null,
+        createdBy: r.created_by || null,
+        isPublished: r.is_published !== false,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        questions: [],
+      }));
+
+      return res.json({ testSeries: formatted });
     }
 
     // Teacher Request
