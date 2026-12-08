@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { supabase } from "../utils/supabase.js";
 import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
 import TestSeries from "../models/TestSeries.js";
+import { ensureStoreProductForTestSeries } from "./storeSyncService.js";
 
 const CONFIG_TABLE = "agent_test_series_config";
 const QUEUE_TABLE = "agent_test_series_queue";
@@ -570,6 +571,13 @@ export async function approveAgentDraft(draftId, overrides = {}) {
   });
 
   const publishedId = String(createdTest._id || createdTest.id);
+
+  // Automatically add newly approved Test Series to the Store using global Easy/Medium/Hard pricing
+  try {
+    await ensureStoreProductForTestSeries(createdTest);
+  } catch (storeErr) {
+    console.warn("[TestSeriesAgent] Auto-add to Store warning:", storeErr.message);
+  }
 
   const { data: updatedDraft, error: updErr } = await supabase
     .from(DRAFTS_TABLE)

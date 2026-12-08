@@ -6,6 +6,8 @@ import { verifyJwtToken } from "../utils/jwtHelper.js";
 import {
   getAdminProducts,
   getLockedTestSeries,
+  getAdminTestSeriesPricing,
+  syncAdminTestSeriesToStore,
   createAdminProduct,
   updateAdminProduct,
   deleteAdminProduct,
@@ -88,6 +90,8 @@ router.use("/admin", protect);
 // Products
 router.get("/admin/products", getAdminProducts);
 router.get("/admin/locked-test-series", getLockedTestSeries);
+router.get("/admin/test-series-pricing", getAdminTestSeriesPricing);
+router.post("/admin/sync-test-series", syncAdminTestSeriesToStore);
 router.post("/admin/products", productUpload, createAdminProduct);
 router.put("/admin/products/:id", productUpload, updateAdminProduct);
 router.delete("/admin/products/:id", deleteAdminProduct);

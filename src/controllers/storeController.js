@@ -20,6 +20,10 @@ import {
   getEffectivePurchasedProductIds,
   invalidateStudentPassCaches,
 } from "../services/passAccessService.js";
+import {
+  getTestSeriesDifficultyPricing,
+  syncAllTestSeriesToStore,
+} from "../services/storeSyncService.js";
 
 const getBaseUrl = (environment) => {
   return environment === "production"
@@ -191,6 +195,34 @@ export const getLockedTestSeries = async (req, res) => {
   } catch (err) {
     console.error("getLockedTestSeries error:", err);
     res.status(500).json({ message: "Failed to fetch test series", error: err.message });
+  }
+};
+
+export const getAdminTestSeriesPricing = async (req, res) => {
+  try {
+    const pricing = await getTestSeriesDifficultyPricing();
+    return res.json({ success: true, pricing });
+  } catch (err) {
+    console.error("getAdminTestSeriesPricing error:", err);
+    return res.status(500).json({ message: "Failed to fetch pricing", error: err.message });
+  }
+};
+
+export const syncAdminTestSeriesToStore = async (req, res) => {
+  try {
+    const { pricing, updateExistingPrices = true } = req.body || {};
+    const result = await syncAllTestSeriesToStore({
+      pricing,
+      updateExistingPrices: updateExistingPrices !== false,
+    });
+    return res.json({
+      success: true,
+      message: `Synced ${result.totalTestSeries} test series: ${result.createdCount} added to Store, ${result.updatedCount} prices updated.`,
+      ...result,
+    });
+  } catch (err) {
+    console.error("syncAdminTestSeriesToStore error:", err);
+    return res.status(500).json({ message: "Failed to sync test series to store", error: err.message });
   }
 };
 
