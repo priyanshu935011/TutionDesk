@@ -8,6 +8,7 @@ import {
   updateAgentDraft,
   rejectAgentDraft,
   logAgentEvent,
+  wakeTestSeriesAgentLoop,
 } from "../services/agentService.js";
 
 const QUEUE_TABLE = "agent_test_series_queue";
@@ -37,28 +38,20 @@ export const getAgentOverview = async (req, res) => {
     const draftMetadataCols =
       "id, queue_id, title, description, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, validation_report, status, rejection_reason, published_test_id, reviewed_at, created_at, updated_at";
 
-    const [
-      queueRes,
-      pendingDraftsRes,
-      reviewedDraftsRes,
-      logsRes,
-      pendingQueueCountRes,
-      completedQueueCountRes,
-      failedQueueCountRes,
-      pendingReviewCountRes,
-      approvedCountRes,
-      rejectedCountRes,
-    ] = await Promise.all([
+    const [queueRes, pendingDraftsRes, reviewedDraftsRes, logsRes] = await Promise.all([
       supabase
         .from(QUEUE_TABLE)
-        .select("id, category, subject, topic, difficulty, question_count, duration_minutes, include_comprehension, priority, status, attempts, error_message, created_at")
+        .select(
+          "id, category, subject, topic, difficulty, question_count, duration_minutes, include_comprehension, priority, status, attempts, error_message, created_at",
+          { count: "exact" }
+        )
         .in("status", ["pending", "processing", "failed"])
         .order("priority", { ascending: false })
         .order("created_at", { ascending: false })
         .limit(1000),
       supabase
         .from(DRAFTS_TABLE)
-        .select(draftMetadataCols)
+        .select(draftMetadataCols, { count: "exact" })
         .eq("status", "pending_review")
         .order("created_at", { ascending: false })
         .limit(1000),
@@ -73,25 +66,24 @@ export const getAgentOverview = async (req, res) => {
         .select("id, level, message, created_at")
         .order("created_at", { ascending: false })
         .limit(60),
-      supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).in("status", ["pending", "processing"]),
-      supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).eq("status", "completed"),
-      supabase.from(QUEUE_TABLE).select("id", { count: "exact", head: true }).eq("status", "failed"),
-      supabase.from(DRAFTS_TABLE).select("id", { count: "exact", head: true }).eq("status", "pending_review"),
-      supabase.from(DRAFTS_TABLE).select("id", { count: "exact", head: true }).eq("status", "approved"),
-      supabase.from(DRAFTS_TABLE).select("id", { count: "exact", head: true }).eq("status", "rejected"),
     ]);
 
     const queue = queueRes.data || [];
-    const drafts = [...(pendingDraftsRes.data || []), ...(reviewedDraftsRes.data || [])];
+    const pendingDrafts = pendingDraftsRes.data || [];
+    const reviewedDrafts = reviewedDraftsRes.data || [];
+    const drafts = [...pendingDrafts, ...reviewedDrafts];
     const logs = logsRes.data || [];
 
+    const failedInQueue = queue.filter((q) => q.status === "failed").length;
+    const totalActiveQueue = queueRes.count ?? queue.length;
+
     const stats = {
-      pendingQueue: pendingQueueCountRes.count ?? queue.filter((q) => q.status === "pending" || q.status === "processing").length,
-      completedQueue: completedQueueCountRes.count ?? queue.filter((q) => q.status === "completed").length,
-      failedQueue: failedQueueCountRes.count ?? queue.filter((q) => q.status === "failed").length,
-      pendingReview: pendingReviewCountRes.count ?? drafts.filter((d) => d.status === "pending_review").length,
-      approved: approvedCountRes.count ?? drafts.filter((d) => d.status === "approved").length,
-      rejected: rejectedCountRes.count ?? drafts.filter((d) => d.status === "rejected").length,
+      pendingQueue: Math.max(0, totalActiveQueue - failedInQueue),
+      completedQueue: Number(config.total_generated || 0),
+      failedQueue: failedInQueue,
+      pendingReview: pendingDraftsRes.count ?? pendingDrafts.length,
+      approved: Number(config.total_approved ?? reviewedDrafts.filter((d) => d.status === "approved").length),
+      rejected: Number(config.total_rejected ?? reviewedDrafts.filter((d) => d.status === "rejected").length),
     };
 
     return res.json({
@@ -129,6 +121,7 @@ export const saveAgentConfig = async (req, res) => {
 export const startAgent = async (req, res) => {
   try {
     const updated = await updateAgentConfig({ is_running: true, last_error: "" });
+    wakeTestSeriesAgentLoop();
     await logAgentEvent("success", "24/7 Test Series Agent STARTED by Super Admin.");
     return res.json({ success: true, message: "Test Series Agent started.", config: updated });
   } catch (error) {

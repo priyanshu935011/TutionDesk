@@ -788,21 +788,26 @@ export async function rejectAgentDraft(draftId, reason = "") {
   return updatedDraft;
 }
 
+let _scheduleNextFn = null;
+
 /**
  * Starts the continuous 24/7 polling loop (used by standalone Railway worker
  * `testSeriesAgentWorker.js` and optionally in-process if enabled).
+ * Uses 5-minute idle backoff when paused, queue is empty, or daily limit is reached
+ * to minimize Supabase PostgREST log ingestion.
  */
 export function startTestSeriesAgentLoop() {
   if (_loopTimer) return;
 
   const scheduleNext = async () => {
-    let waitMs = 60_000;
+    let waitMs = 300_000; // Default 5 min when paused / idle
     try {
       const cfg = await getAgentConfig();
-      const intervalSec = Math.max(15, Number(cfg.interval_seconds || 120));
-      waitMs = intervalSec * 1000;
       if (cfg.is_running && !cfg._schemaMissing) {
-        await runOneAgentCycle({ forceRun: false });
+        const intervalSec = Math.max(15, Number(cfg.interval_seconds || 120));
+        const res = await runOneAgentCycle({ forceRun: false });
+        // If a job ran, use configured interval; if idle/skipped (empty queue or daily cap), back off to 5 mins
+        waitMs = res?.skipped ? Math.max(300_000, intervalSec * 1000) : intervalSec * 1000;
       }
     } catch (err) {
       console.warn("[TestSeriesAgent] loop tick warning:", err.message);
@@ -810,8 +815,24 @@ export function startTestSeriesAgentLoop() {
     _loopTimer = setTimeout(scheduleNext, waitMs);
   };
 
+  _scheduleNextFn = scheduleNext;
   console.log("🤖 [TestSeriesAgent] 24/7 background loop started.");
   _loopTimer = setTimeout(scheduleNext, 10_000);
+}
+
+/**
+ * Immediately wakes the background loop (e.g., right after Super Admin clicks Start).
+ */
+export function wakeTestSeriesAgentLoop() {
+  if (!_scheduleNextFn) {
+    startTestSeriesAgentLoop();
+    return;
+  }
+  if (_loopTimer) {
+    clearTimeout(_loopTimer);
+    _loopTimer = null;
+  }
+  _loopTimer = setTimeout(_scheduleNextFn, 1_500);
 }
 
 export function stopTestSeriesAgentLoop() {

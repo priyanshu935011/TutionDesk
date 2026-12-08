@@ -9,6 +9,25 @@ import { verifyJwtToken } from "../utils/jwtHelper.js";
 import redisClient from "../config/redis.js";
 import { checkAccountBanStatus, SUPPORT_EMAIL } from "../services/banService.js";
 
+// Lightweight in-memory throttle/cache to drastically cut Supabase PostgREST log ingestion
+const _lastActiveWriteMap = new Map(); // userId -> lastWriteMs
+const LAST_ACTIVE_THROTTLE_MS = 5 * 60 * 1000; // Write lastActiveAt at most once per 5 mins per user
+const _banStatusCache = new Map(); // key -> { status, expiresAt }
+const BAN_CACHE_TTL_MS = 60 * 1000; // Cache ban check for 60s
+
+const getCachedBanStatus = async (params) => {
+  const key = `${params.userId || ""}|${params.studentId || ""}|${params.phone || ""}|${params.email || ""}`;
+  const now = Date.now();
+  const cached = _banStatusCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.status;
+  }
+  const status = await checkAccountBanStatus(params);
+  if (_banStatusCache.size > 1000) _banStatusCache.clear();
+  _banStatusCache.set(key, { status, expiresAt: now + BAN_CACHE_TTL_MS });
+  return status;
+};
+
 const protect = async (req, res, next) => {
   const authHeader = req.headers.authorization;
 
@@ -41,8 +60,8 @@ const protect = async (req, res, next) => {
       return next();
     }
 
-    // Enforce Ban / Restriction across all protected routes immediately
-    const banStatus = await checkAccountBanStatus({
+    // Enforce Ban / Restriction across all protected routes immediately (60s cached)
+    const banStatus = await getCachedBanStatus({
       userId: decoded.id || decoded._id || "",
       studentId: decoded.studentId || "",
       phone: decoded.phone || decoded.parentPhone || "",
@@ -337,7 +356,14 @@ const protect = async (req, res, next) => {
     
     // Do NOT count or log activity if dashboard is accessed via super admin ID
     if (!isSuperAdminAccess && req.user && req.user._id) {
-      User.updateOne({ _id: req.user._id }, { lastActiveAt: new Date() }).catch(() => {});
+      const uidStr = String(req.user._id);
+      const nowMs = Date.now();
+      const lastWritten = _lastActiveWriteMap.get(uidStr) || 0;
+      if (nowMs - lastWritten >= LAST_ACTIVE_THROTTLE_MS) {
+        if (_lastActiveWriteMap.size > 2000) _lastActiveWriteMap.clear();
+        _lastActiveWriteMap.set(uidStr, nowMs);
+        User.updateOne({ _id: req.user._id }, { lastActiveAt: new Date() }).catch(() => {});
+      }
       if (redisClient && redisClient.isReady) {
         redisClient.set(`active:user:${req.user._id}`, req.user.role || "teacher", { EX: 300 }).catch(() => {});
       }
@@ -384,8 +410,8 @@ export const optionalAuth = async (req, res, next) => {
       return next();
     }
 
-    // Enforce Ban / Restriction across all protected routes immediately
-    const banStatus = await checkAccountBanStatus({
+    // Enforce Ban / Restriction across all protected routes immediately (60s cached)
+    const banStatus = await getCachedBanStatus({
       userId: decoded.id || decoded._id || "",
       studentId: decoded.studentId || "",
       phone: decoded.phone || decoded.parentPhone || "",
