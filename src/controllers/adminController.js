@@ -67,7 +67,9 @@ import {
 const getAdminEmails = async () => {
   try {
     const adminUsers = await User.find({ role: { $in: ["super_admin", "institute_admin"] } }).select("email");
-    const adminEmails = adminUsers.map(u => u.email.toLowerCase()).filter(Boolean);
+    const adminEmails = (adminUsers || [])
+      .map((u) => (u?.email ? String(u.email).trim().toLowerCase() : ""))
+      .filter(Boolean);
     if (process.env.SUPER_ADMIN_EMAIL) {
       adminEmails.push(process.env.SUPER_ADMIN_EMAIL.toLowerCase());
     }
