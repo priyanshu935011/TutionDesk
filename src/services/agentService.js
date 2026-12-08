@@ -98,7 +98,7 @@ export async function updateAgentConfig(updates = {}) {
   if (updates.is_running !== undefined) allowed.is_running = Boolean(updates.is_running);
   if (updates.isRunning !== undefined) allowed.is_running = Boolean(updates.isRunning);
   if (updates.daily_limit !== undefined || updates.dailyLimit !== undefined) {
-    allowed.daily_limit = Math.max(1, Math.min(200, Number(updates.daily_limit ?? updates.dailyLimit) || 10));
+    allowed.daily_limit = Math.max(1, Math.min(1000, Number(updates.daily_limit ?? updates.dailyLimit) || 10));
   }
   if (updates.interval_seconds !== undefined || updates.intervalSeconds !== undefined) {
     allowed.interval_seconds = Math.max(15, Math.min(3600, Number(updates.interval_seconds ?? updates.intervalSeconds) || 120));
