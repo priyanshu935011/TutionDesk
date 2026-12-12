@@ -1179,71 +1179,580 @@ export const getAdminTeachers = async (req, res) => {
 
 export const getAdminStudents = async (req, res) => {
   try {
+    const isPaginatedRequest =
+      req.query.paginated === "true" ||
+      req.query.page !== undefined ||
+      req.query.limit !== undefined ||
+      req.query.segment !== undefined ||
+      req.query.search !== undefined;
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
+    const offset = (page - 1) * limit;
+    const segment = String(req.query.segment || "all").toLowerCase(); // "institute" | "direct" | "all"
+    const rawSearch = String(req.query.search || "").trim();
+    const safeSearch = rawSearch.replace(/[%(),]/g, " ").trim();
+
     const adminEmails = await getAdminEmails();
-    const allStudents = await Student.find({ email: { $nin: adminEmails } })
-      .populate({
-        path: "batch",
-        select: "name teacher",
-        populate: {
-          path: "teacher",
-          select: "name email",
-        },
-      })
-      .sort({ lastActiveAt: -1, createdAt: -1 });
+    const adminEmailSet = new Set(
+      (adminEmails || []).filter(Boolean).map((e) => String(e).toLowerCase().trim())
+    );
 
-    const demoInstitutes = await Institute.find().select("_id isDemoAccount adminEmail");
-    const demoInstMap = (demoInstitutes || []).reduce((map, inst) => {
-      const isDemo = Boolean(inst.isDemoAccount) || Boolean(inst.adminEmail && inst.adminEmail.toLowerCase().includes("demo"));
-      map[String(inst._id)] = isDemo;
-      return map;
-    }, {});
+    // Fetch institutes once to resolve names, filter demo institutes, and support tuition name search
+    const { data: instRows } = await supabase
+      .from("institutes")
+      .select("id, name, is_demo_account, admin_email");
 
-    const realStudents = allStudents.filter((student) => {
-      if (student.isDemoAccount) return false;
-      const instId = String(student.user);
-      if (demoInstMap[instId]) return false;
+    const instNameMap = new Map();
+    const demoInstIds = [];
+    const matchingInstIds = [];
+    const searchLower = safeSearch.toLowerCase();
+
+    for (const inst of instRows || []) {
+      const idStr = String(inst.id);
+      const isDemo =
+        Boolean(inst.is_demo_account) ||
+        Boolean(inst.admin_email && String(inst.admin_email).toLowerCase().includes("demo"));
+      if (isDemo) {
+        demoInstIds.push(idStr);
+      } else {
+        instNameMap.set(idStr, inst.name || "Institute");
+        if (searchLower && String(inst.name || "").toLowerCase().includes(searchLower)) {
+          matchingInstIds.push(idStr);
+        }
+      }
+    }
+
+    const buildStudentQuery = (targetSegment, { headOnly = false } = {}) => {
+      const selectCols = headOnly
+        ? "id"
+        : "id, institute_id, batch_id, name, phone, parent_name, parent_phone, email, address, enrollment_number, joined_on, due_date, total_fees, paid_amount, pending_amount, fee_plan_type, last_active_at, created_at, is_archived, is_demo_account, batch_name, dashboard_type, goal, target_goal, plan_tier, is_banned, ban_reason, target_exam, custom_fields";
+
+      let q = supabase
+        .from("students")
+        .select(selectCols, { count: "exact", head: headOnly })
+        .or("is_demo_account.is.null,is_demo_account.eq.false");
+
+      if (targetSegment === "institute") {
+        q = q.not("institute_id", "is", null);
+        if (demoInstIds.length > 0) {
+          q = q.not("institute_id", "in", `(${demoInstIds.join(",")})`);
+        }
+      } else if (targetSegment === "direct") {
+        q = q.is("institute_id", null);
+      }
+
+      if (safeSearch) {
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeSearch);
+        const orClauses = [
+          `name.ilike.%${safeSearch}%`,
+          `phone.ilike.%${safeSearch}%`,
+          `email.ilike.%${safeSearch}%`,
+          `enrollment_number.ilike.%${safeSearch}%`,
+          `goal.ilike.%${safeSearch}%`,
+          `target_goal.ilike.%${safeSearch}%`,
+          `batch_name.ilike.%${safeSearch}%`,
+        ];
+        if (isUuid) {
+          orClauses.push(`id.eq.${safeSearch}`);
+        }
+        if (matchingInstIds.length > 0 && targetSegment !== "direct") {
+          orClauses.push(`institute_id.in.(${matchingInstIds.slice(0, 50).join(",")})`);
+        }
+        q = q.or(orClauses.join(","));
+      }
+
+      if (!headOnly) {
+        q = q
+          .order("last_active_at", { ascending: false, nullsFirst: false })
+          .order("created_at", { ascending: false });
+        if (isPaginatedRequest) {
+          q = q.range(offset, offset + limit - 1);
+        } else {
+          q = q.limit(200);
+        }
+      }
+      return q;
+    };
+
+    const [listRes, instCountRes, directCountRes, banRegistry] = await Promise.all([
+      buildStudentQuery(segment, { headOnly: false }),
+      isPaginatedRequest ? buildStudentQuery("institute", { headOnly: true }) : Promise.resolve({ count: 0 }),
+      isPaginatedRequest ? buildStudentQuery("direct", { headOnly: true }) : Promise.resolve({ count: 0 }),
+      loadBanRegistry(),
+    ]);
+
+    if (listRes.error) {
+      throw listRes.error;
+    }
+
+    const rows = (listRes.data || []).filter((s) => {
+      const email = String(s.email || "").toLowerCase().trim();
+      if (email && adminEmailSet.has(email)) return false;
+      if (s.institute_id && demoInstIds.includes(String(s.institute_id))) return false;
       return true;
     });
 
-    const banRegistry = await loadBanRegistry();
-    const studentsWithDetails = await Promise.all(
-      realStudents.map(async (student) => {
-        const institute = student.user
-          ? await Institute.findById(student.user).select("name")
-          : null;
-        const sObj = student.toJSON();
-        const sId = String(sObj._id || sObj.id || "");
-        const sPhone = String(sObj.phone || "").replace(/\D/g, "").slice(-10);
-        const sEmail = String(sObj.email || "").trim().toLowerCase();
-        const banEntry =
-          banRegistry.byId[sId] ||
-          (sPhone.length >= 10 ? banRegistry.byPhone[sPhone] : null) ||
-          (sEmail ? banRegistry.byEmail[sEmail] : null) ||
-          null;
-        const isBanned = Boolean(sObj.isBanned || sObj.is_banned || banEntry);
+    // Batch-resolve batch names in 1 query for the current page only
+    const batchIds = [...new Set(rows.map((r) => r.batch_id).filter(Boolean).map(String))];
+    const batchMap = new Map();
+    if (batchIds.length > 0) {
+      const { data: batchRows } = await supabase
+        .from("batches")
+        .select("id, name")
+        .in("id", batchIds);
+      for (const b of batchRows || []) {
+        batchMap.set(String(b.id), { _id: b.id, id: b.id, name: b.name });
+      }
+    }
 
-        const isDirectStudent = Boolean(
-          !institute ||
-          sObj.isDirectStudent === true ||
-          sObj.student_type === "independent_direct" ||
-          sObj.student_type === "direct" ||
-          sObj.studentType === "independent_direct" ||
-          sObj.studentType === "direct"
-        );
+    const studentsWithDetails = rows.map((s) => {
+      const sId = String(s.id);
+      const instId = s.institute_id ? String(s.institute_id) : null;
+      const instName = instId ? instNameMap.get(instId) || null : null;
+      const isDirectStudent = !instId || !instName;
+      const sPhone = String(s.phone || "").replace(/\D/g, "").slice(-10);
+      const sEmail = String(s.email || "").trim().toLowerCase();
+      const banEntry =
+        banRegistry.byId[sId] ||
+        (sPhone.length >= 10 ? banRegistry.byPhone[sPhone] : null) ||
+        (sEmail ? banRegistry.byEmail[sEmail] : null) ||
+        null;
+      const isBanned = Boolean(s.is_banned || banEntry);
+      const totalFees = Number(s.total_fees || 0);
+      const paidAmount = Number(s.paid_amount || 0);
+      const pendingAmount =
+        s.pending_amount !== null && s.pending_amount !== undefined
+          ? Number(s.pending_amount)
+          : Math.max(0, totalFees - paidAmount);
+      const resolvedBatch = s.batch_id
+        ? batchMap.get(String(s.batch_id)) || (s.batch_name ? { _id: s.batch_id, name: s.batch_name } : null)
+        : s.batch_name
+        ? { name: s.batch_name }
+        : null;
 
-        return {
-          ...sObj,
-          isBanned,
-          banReason: sObj.banReason || sObj.ban_reason || banEntry?.reason || "",
-          isDirectStudent,
-          instituteName: institute ? institute.name : "Direct (ClassTech App)",
-        };
-      })
-    );
+      return {
+        _id: s.id,
+        id: s.id,
+        user: instId,
+        institute_id: instId,
+        name: s.name,
+        phone: s.phone,
+        parentName: s.parent_name || "",
+        parentPhone: s.parent_phone || "",
+        email: s.email || "",
+        address: s.address || "",
+        enrollmentNumber: s.enrollment_number,
+        joinedOn: s.joined_on,
+        dueDate: s.due_date,
+        totalFees,
+        paidAmount,
+        pendingAmount,
+        feePlanType: s.fee_plan_type || "monthly",
+        lastActiveAt: s.last_active_at,
+        createdAt: s.created_at,
+        isArchived: Boolean(s.is_archived),
+        dashboardType: s.dashboard_type || "new",
+        dashboard_type: s.dashboard_type || "new",
+        goal: s.goal || "",
+        targetGoal: s.target_goal || s.goal || "",
+        target_goal: s.target_goal || s.goal || "",
+        targetExam: s.target_exam || "",
+        planTier: s.plan_tier || "free",
+        plan_tier: s.plan_tier || "free",
+        customFields: s.custom_fields || {},
+        batch: resolvedBatch,
+        isBanned,
+        banReason: s.ban_reason || banEntry?.reason || "",
+        isDirectStudent,
+        instituteName: instName || "Direct (ClassTech App)",
+      };
+    });
 
-    return res.json(studentsWithDetails);
+    if (!isPaginatedRequest) {
+      return res.json(studentsWithDetails);
+    }
+
+    const total = Number(listRes.count ?? studentsWithDetails.length);
+    const instituteTotal = Number(instCountRes.count ?? 0);
+    const directTotal = Number(directCountRes.count ?? 0);
+    const hasMore = offset + rows.length < total;
+
+    return res.json({
+      students: studentsWithDetails,
+      total,
+      instituteTotal,
+      directTotal,
+      page,
+      limit,
+      hasMore,
+    });
   } catch (error) {
+    console.error("getAdminStudents error:", error);
     return res.status(500).json({ message: "Could not fetch students list" });
+  }
+};
+
+export const globalAdminSearch = async (req, res) => {
+  try {
+    const rawQuery = String(req.query.q || "").trim();
+    if (rawQuery.length < 2) {
+      return res.json({
+        query: rawQuery,
+        total: 0,
+        results: {
+          institutes: [],
+          students: [],
+          teachers: [],
+          orders: [],
+          transactions: [],
+          passes: [],
+          premium: [],
+          products: [],
+          testSeries: [],
+        },
+      });
+    }
+
+    const safeQ = rawQuery.replace(/[%(),]/g, " ").trim();
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeQ);
+    const maxPerGroup = Math.min(12, Math.max(3, parseInt(req.query.limit, 10) || 6));
+
+    const [
+      institutesRes,
+      studentsRes,
+      teachersRes,
+      ordersRes,
+      transactionsRes,
+      passesRes,
+      productsRes,
+      testSeriesRes,
+    ] = await Promise.allSettled([
+      // 1. Institutes / Tuitions
+      (() => {
+        const clauses = [
+          `name.ilike.%${safeQ}%`,
+          `admin_email.ilike.%${safeQ}%`,
+          `admin_phone.ilike.%${safeQ}%`,
+          `city.ilike.%${safeQ}%`,
+          `subscription_plan.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("institutes")
+          .select("id, name, admin_email, admin_phone, city, status, subscription_plan, tuition_type")
+          .or("is_demo_account.is.null,is_demo_account.eq.false")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 2. Students (Direct & Institute-linked)
+      (() => {
+        const clauses = [
+          `name.ilike.%${safeQ}%`,
+          `phone.ilike.%${safeQ}%`,
+          `email.ilike.%${safeQ}%`,
+          `enrollment_number.ilike.%${safeQ}%`,
+          `goal.ilike.%${safeQ}%`,
+          `target_goal.ilike.%${safeQ}%`,
+          `plan_tier.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("students")
+          .select("id, institute_id, name, phone, email, enrollment_number, goal, target_goal, plan_tier, last_active_at, is_banned")
+          .or("is_demo_account.is.null,is_demo_account.eq.false")
+          .or(clauses.join(","))
+          .order("last_active_at", { ascending: false, nullsFirst: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 3. Teachers / Staff
+      (() => {
+        const clauses = [
+          `name.ilike.%${safeQ}%`,
+          `email.ilike.%${safeQ}%`,
+          `phone.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("users")
+          .select("id, name, email, phone, role, institute_id, last_active_at")
+          .not("role", "in", "(super_admin,tech_admin)")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 4. Store Orders (by Order ID, Cashfree Order ID, Payment ID, student name/phone/email)
+      (() => {
+        const clauses = [
+          `order_number.ilike.%${safeQ}%`,
+          `cf_order_id.ilike.%${safeQ}%`,
+          `payment_id.ilike.%${safeQ}%`,
+          `student_name.ilike.%${safeQ}%`,
+          `student_phone.ilike.%${safeQ}%`,
+          `student_email.ilike.%${safeQ}%`,
+          `status.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("orders")
+          .select("id, order_number, cf_order_id, payment_id, student_name, student_phone, total_amount, status, payment_status, created_at")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 5. Cashfree Institute / Wallet Transactions
+      (() => {
+        const clauses = [
+          `cf_order_id.ilike.%${safeQ}%`,
+          `institute_name.ilike.%${safeQ}%`,
+          `plan.ilike.%${safeQ}%`,
+          `type.ilike.%${safeQ}%`,
+          `status.ilike.%${safeQ}%`,
+          `subscription_id.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("cashfree_payments")
+          .select("id, cf_order_id, institute_id, institute_name, plan, amount, type, status, created_at")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 6. ClassTech Passes
+      (() => {
+        const clauses = [
+          `pass_title.ilike.%${safeQ}%`,
+          `order_id.ilike.%${safeQ}%`,
+          `cf_order_id.ilike.%${safeQ}%`,
+          `payment_id.ilike.%${safeQ}%`,
+          `status.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`, `student_id.eq.${safeQ}`);
+        return supabase
+          .from("student_classtech_passes")
+          .select("id, student_id, pass_title, price, order_id, cf_order_id, payment_id, status, valid_from, valid_until, created_at")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 7. Store Products
+      (() => {
+        const clauses = [
+          `title.ilike.%${safeQ}%`,
+          `subject.ilike.%${safeQ}%`,
+          `topic.ilike.%${safeQ}%`,
+          `category.ilike.%${safeQ}%`,
+          `product_type.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("products")
+          .select("id, title, subject, topic, category, product_type, price, mrp, is_active")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+
+      // 8. Test Series
+      (() => {
+        const clauses = [
+          `title.ilike.%${safeQ}%`,
+          `subject.ilike.%${safeQ}%`,
+          `topic.ilike.%${safeQ}%`,
+          `category.ilike.%${safeQ}%`,
+          `difficulty.ilike.%${safeQ}%`,
+        ];
+        if (isUuid) clauses.push(`id.eq.${safeQ}`);
+        return supabase
+          .from("test_series")
+          .select("id, title, subject, topic, category, difficulty, is_published, created_at")
+          .or(clauses.join(","))
+          .order("created_at", { ascending: false })
+          .limit(maxPerGroup);
+      })(),
+    ]);
+
+    const unwrap = (settled) =>
+      settled.status === "fulfilled" && !settled.value?.error && Array.isArray(settled.value?.data)
+        ? settled.value.data
+        : [];
+
+    const institutes = unwrap(institutesRes).map((i) => ({
+      id: i.id,
+      title: i.name || "Institute",
+      subtitle: [i.city, i.admin_phone, i.admin_email].filter(Boolean).join(" • "),
+      badge: i.subscription_plan || i.status || "active",
+      status: i.status,
+      raw: i,
+    }));
+
+    const studentRows = unwrap(studentsRes);
+    const students = studentRows.map((s) => ({
+      id: s.id,
+      title: s.name || "Student",
+      subtitle: [s.enrollment_number, s.phone, s.target_goal || s.goal].filter(Boolean).join(" • "),
+      badge: s.institute_id ? "Institute" : "Direct",
+      planTier: s.plan_tier || "free",
+      isDirectStudent: !s.institute_id,
+      raw: s,
+    }));
+
+    // Also find passes owned by matched students so searching a student's name/phone surfaces their Pass
+    let passRows = unwrap(passesRes);
+    if (studentRows.length > 0 && passRows.length < maxPerGroup) {
+      try {
+        const matchedStudentIds = studentRows.map((s) => String(s.id));
+        const { data: extraPasses } = await supabase
+          .from("student_classtech_passes")
+          .select("id, student_id, pass_title, price, order_id, cf_order_id, payment_id, status, valid_from, valid_until, created_at")
+          .in("student_id", matchedStudentIds)
+          .limit(maxPerGroup);
+        if (Array.isArray(extraPasses)) {
+          const seenPassIds = new Set(passRows.map((p) => String(p.id)));
+          for (const p of extraPasses) {
+            if (!seenPassIds.has(String(p.id))) {
+              passRows.push(p);
+              seenPassIds.add(String(p.id));
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Resolve student names for passes
+    const passStudentIds = [...new Set(passRows.map((p) => p.student_id).filter(Boolean).map(String))];
+    const passStudentMap = new Map();
+    if (passStudentIds.length > 0) {
+      try {
+        const { data: pStudents } = await supabase
+          .from("students")
+          .select("id, name, phone")
+          .in("id", passStudentIds);
+        for (const ps of pStudents || []) {
+          passStudentMap.set(String(ps.id), ps);
+        }
+      } catch (_) {}
+    }
+
+    const passes = passRows.slice(0, maxPerGroup).map((p) => {
+      const owner = passStudentMap.get(String(p.student_id));
+      return {
+        id: p.id,
+        title: p.pass_title || "ClassTech Pass",
+        subtitle: [
+          owner ? `${owner.name}${owner.phone ? ` (${owner.phone})` : ""}` : p.student_id,
+          p.cf_order_id || p.order_id,
+          p.price ? `₹${p.price}` : null,
+        ]
+          .filter(Boolean)
+          .join(" • "),
+        badge: p.status || "active",
+        raw: p,
+      };
+    });
+
+    // Premium students (either matched students with non-free plan_tier, or if searching "premium"/"pro"/"elite")
+    const premiumStudentRows = studentRows.filter(
+      (s) => s.plan_tier && String(s.plan_tier).toLowerCase() !== "free"
+    );
+    const premium = premiumStudentRows.slice(0, maxPerGroup).map((s) => ({
+      id: s.id,
+      title: `${s.name || "Student"} (${String(s.plan_tier).toUpperCase()})`,
+      subtitle: [s.phone, s.email, s.target_goal || s.goal].filter(Boolean).join(" • "),
+      badge: String(s.plan_tier || "premium").toUpperCase(),
+      raw: s,
+    }));
+
+    const teachers = unwrap(teachersRes).map((t) => ({
+      id: t.id,
+      title: t.name || "Teacher",
+      subtitle: [t.email, t.phone].filter(Boolean).join(" • "),
+      badge: t.role || "teacher",
+      raw: t,
+    }));
+
+    const orders = unwrap(ordersRes).map((o) => ({
+      id: o.id,
+      title: o.order_number || o.cf_order_id || `Order #${String(o.id).slice(0, 8)}`,
+      subtitle: [
+        o.student_name,
+        o.student_phone,
+        o.total_amount !== undefined ? `₹${o.total_amount}` : null,
+      ]
+        .filter(Boolean)
+        .join(" • "),
+      badge: o.payment_status || o.status || "order",
+      raw: o,
+    }));
+
+    const transactions = unwrap(transactionsRes).map((tx) => ({
+      id: tx.id,
+      title: tx.cf_order_id || tx.institute_name || "Transaction",
+      subtitle: [
+        tx.institute_name,
+        tx.plan || tx.type,
+        tx.amount !== undefined ? `₹${tx.amount}` : null,
+      ]
+        .filter(Boolean)
+        .join(" • "),
+      badge: tx.status || "pending",
+      raw: tx,
+    }));
+
+    const products = unwrap(productsRes).map((p) => ({
+      id: p.id,
+      title: p.title || "Product",
+      subtitle: [p.category, p.subject, p.topic, p.price !== undefined ? `₹${p.price}` : null]
+        .filter(Boolean)
+        .join(" • "),
+      badge: p.product_type || "product",
+      raw: p,
+    }));
+
+    const testSeries = unwrap(testSeriesRes).map((ts) => ({
+      id: ts.id,
+      title: ts.title || "Test Series",
+      subtitle: [ts.category, ts.subject, ts.topic].filter(Boolean).join(" • "),
+      badge: ts.difficulty || (ts.is_published ? "published" : "draft"),
+      raw: ts,
+    }));
+
+    const total =
+      institutes.length +
+      students.length +
+      teachers.length +
+      orders.length +
+      transactions.length +
+      passes.length +
+      premium.length +
+      products.length +
+      testSeries.length;
+
+    return res.json({
+      query: rawQuery,
+      total,
+      results: {
+        institutes,
+        students,
+        teachers,
+        orders,
+        transactions,
+        passes,
+        premium,
+        products,
+        testSeries,
+      },
+    });
+  } catch (error) {
+    console.error("globalAdminSearch error:", error);
+    return res.status(500).json({ message: "Global search failed" });
   }
 };
 
