@@ -232,6 +232,38 @@ export const retryQueueItem = async (req, res) => {
 };
 
 /**
+ * POST /api/agents/queue/retry-all
+ * Resets ALL failed and stuck processing queue items back to pending in one shot.
+ */
+export const retryAllQueueItems = async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from(QUEUE_TABLE)
+      .update({
+        status: "pending",
+        attempts: 0,
+        error_message: "",
+        updated_at: new Date().toISOString(),
+      })
+      .in("status", ["failed", "processing"])
+      .select("id");
+
+    if (error) throw new Error(error.message);
+    const count = (data || []).length;
+    if (count > 0) {
+      await logAgentEvent("info", `Reset ${count} failed/processing queue job(s) back to pending.`);
+    }
+    return res.json({
+      success: true,
+      count,
+      message: count > 0 ? `Reset ${count} job(s) back to pending.` : "No failed or processing jobs to retry.",
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
  * DELETE /api/agents/queue/:id
  */
 export const deleteQueueItem = async (req, res) => {

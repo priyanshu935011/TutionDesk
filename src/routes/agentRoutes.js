@@ -8,6 +8,7 @@ import {
   triggerSingleRun,
   enqueueTopics,
   retryQueueItem,
+  retryAllQueueItems,
   deleteQueueItem,
   getDraftById,
   updateDraft,
@@ -45,6 +46,7 @@ router.post("/run-once", triggerSingleRun);
 
 // Topic Queue
 router.post("/queue", enqueueTopics);
+router.post("/queue/retry-all", retryAllQueueItems);
 router.post("/queue/:id/retry", retryQueueItem);
 router.delete("/queue/:id", deleteQueueItem);
 
