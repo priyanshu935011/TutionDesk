@@ -958,8 +958,7 @@ export const getStudentPurchasedProductIds = async (req) => {
 
 export const getStoreProducts = async (req, res) => {
   try {
-    const { category, type, search, subject } = req.query;
-    const filter = { status: "active" };
+    const { category, type, search, subject, topic, price, sort, page, limit } = req.query;
 
     const requestedCategory =
       category &&
@@ -969,30 +968,134 @@ export const getStoreProducts = async (req, res) => {
       category.trim() !== ""
         ? category.trim()
         : "";
-    const rawActiveProducts = await fetchAllProductsPaginated({
-      status: "active",
-      type,
-      search,
-      sortFeaturedFirst: true,
-    });
-    const subjectLower = subject && subject.trim() && subject !== "all" ? subject.trim().toLowerCase() : "";
-    const products = rawActiveProducts.filter((p) => {
-      if (requestedCategory && !productMatchesCategory(p.category, requestedCategory)) return false;
-      if (subjectLower && String(p.subject || "").trim().toLowerCase() !== subjectLower) return false;
-      return true;
-    });
+    const subjectFilter = subject && subject.trim() && subject.trim().toLowerCase() !== "all" ? subject.trim() : "";
+    const topicFilter = topic && topic.trim() && topic.trim().toLowerCase() !== "all" ? topic.trim() : "";
+    const searchFilter = search && search.trim() ? search.trim() : "";
+    const typeFilter = type && type.trim() && type.trim().toLowerCase() !== "all" ? type.trim().toLowerCase() : "";
+    const priceFilter = price && price.trim() && price.trim().toLowerCase() !== "all" ? price.trim().toLowerCase() : "";
+    const sortFilter = sort && sort.trim() ? sort.trim().toLowerCase() : "recommended";
 
-    // Derive list of unique categories from fetched active products (no duplicate DB scan needed)
+    const isPaginated = page !== undefined || limit !== undefined;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 24));
+
+    let products = [];
+    let totalCount = 0;
+    let hasMore = false;
     const categoriesSet = new Set(["All"]);
-    rawActiveProducts.forEach((p) => {
-      parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
-    });
+
+    if (isPaginated) {
+      // Fast DB-level paginated query — never scans all 1000+ rows into memory
+      const from = (pageNum - 1) * limitNum;
+      const to = from + limitNum - 1;
+
+      let query = supabase
+        .from("products")
+        .select("*", { count: "exact" })
+        .eq("status", "active");
+
+      if (requestedCategory) {
+        const escapedCat = requestedCategory.replace(/[%_]/g, "\\$&");
+        query = query.ilike("category", `%${escapedCat}%`);
+      }
+      if (subjectFilter) {
+        const escapedSub = subjectFilter.replace(/[%_]/g, "\\$&");
+        query = query.ilike("subject", `%${escapedSub}%`);
+      }
+      if (topicFilter) {
+        const escapedTopic = topicFilter.replace(/[%_]/g, "\\$&");
+        query = query.ilike("topic", `%${escapedTopic}%`);
+      }
+
+      if (typeFilter === "free") {
+        query = query.or("is_free.eq.true,price.eq.0");
+      } else if (typeFilter === "test_series" || typeFilter === "test series") {
+        query = query.eq("product_type", "test_series");
+      } else if (typeFilter === "notes") {
+        query = query.eq("product_type", "notes");
+      } else if (typeFilter === "bundle" || typeFilter === "bundles") {
+        query = query.eq("product_type", "bundle");
+      } else if (typeFilter) {
+        query = query.eq("product_type", typeFilter);
+      }
+
+      if (priceFilter === "free") {
+        query = query.or("is_free.eq.true,price.eq.0");
+      } else if (priceFilter === "under_99") {
+        query = query.gt("price", 0).lte("price", 99);
+      } else if (priceFilter === "100_to_499") {
+        query = query.gte("price", 100).lte("price", 499);
+      } else if (priceFilter === "above_500") {
+        query = query.gt("price", 499);
+      }
+
+      if (searchFilter) {
+        const q = searchFilter.replace(/[%_,()]/g, " ").trim();
+        if (q) {
+          query = query.or(
+            `title.ilike.%${q}%,description.ilike.%${q}%,subject.ilike.%${q}%,topic.ilike.%${q}%,category.ilike.%${q}%`
+          );
+        }
+      }
+
+      if (sortFilter === "price_asc") {
+        query = query.order("price", { ascending: true }).order("created_at", { ascending: false });
+      } else if (sortFilter === "price_desc") {
+        query = query.order("price", { ascending: false }).order("created_at", { ascending: false });
+      } else if (sortFilter === "newest") {
+        query = query.order("created_at", { ascending: false });
+      } else {
+        query = query.order("featured", { ascending: false }).order("created_at", { ascending: false });
+      }
+
+      const { data: rows, count, error } = await query.range(from, to);
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      products = (rows || []).map(mapSupabaseProductRow);
+      totalCount = count ?? products.length;
+      hasMore = from + products.length < totalCount;
+      products.forEach((p) => {
+        parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
+      });
+    } else {
+      const rawActiveProducts = await fetchAllProductsPaginated({
+        status: "active",
+        type,
+        search,
+        sortFeaturedFirst: true,
+      });
+      const subjectLower = subjectFilter.toLowerCase();
+      const topicLower = topicFilter.toLowerCase();
+      products = rawActiveProducts.filter((p) => {
+        if (requestedCategory && !productMatchesCategory(p.category, requestedCategory)) return false;
+        if (subjectLower && String(p.subject || "").trim().toLowerCase() !== subjectLower) return false;
+        if (topicLower && String(p.topic || "").trim().toLowerCase() !== topicLower) return false;
+        return true;
+      });
+      totalCount = products.length;
+      hasMore = false;
+      rawActiveProducts.forEach((p) => {
+        parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
+      });
+    }
 
     const studentId = getStudentIdFromReq(req);
-    const activePass = await getStudentActivePass(studentId);
+    const [activePass, purchasedSet, setting] = await Promise.all([
+      getStudentActivePass(studentId),
+      getStudentPurchasedProductIds(req),
+      SystemSetting.findOne({ key: "store_settings" }),
+    ]);
     const hasActivePass = !!activePass;
 
-    const purchasedSet = await getStudentPurchasedProductIds(req);
+    // Also include goals from store_settings in categories list
+    if (Array.isArray(setting?.value?.goalsList)) {
+      setting.value.goalsList.forEach((g) => {
+        if (g?.title) categoriesSet.add(String(g.title).trim());
+      });
+    }
+
     const formattedProducts = (products || []).map((p) => {
       const pObj = typeof p.toObject === "function" ? p.toObject() : { ...p };
       const pidStr = String(pObj._id || pObj.id || "");
@@ -1005,8 +1108,6 @@ export const getStoreProducts = async (req, res) => {
       return pObj;
     });
 
-    // Pass settings
-    const setting = await SystemSetting.findOne({ key: "store_settings" });
     const passDefaults = {
       isEnabled: true,
       title: "ClassTech All-Access Pass",
@@ -1028,6 +1129,10 @@ export const getStoreProducts = async (req, res) => {
 
     res.json({
       products: formattedProducts,
+      total: totalCount,
+      page: isPaginated ? pageNum : 1,
+      limit: isPaginated ? limitNum : formattedProducts.length,
+      hasMore,
       categories: Array.from(categoriesSet),
       hasActivePass,
       studentPass: activePass || null,
