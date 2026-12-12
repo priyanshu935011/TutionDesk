@@ -1756,6 +1756,400 @@ export const globalAdminSearch = async (req, res) => {
   }
 };
 
+const resolveTimeframeStart = (timeframe = "today") => {
+  const now = new Date();
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const tf = String(timeframe || "today").toLowerCase();
+  if (tf === "today") return start;
+  if (tf === "week" || tf === "7d") {
+    start.setDate(start.getDate() - 6);
+    return start;
+  }
+  if (tf === "month" || tf === "30d") {
+    start.setDate(start.getDate() - 29);
+    return start;
+  }
+  if (tf === "quarter" || tf === "90d") {
+    start.setDate(start.getDate() - 89);
+    return start;
+  }
+  if (tf === "6months" || tf === "6m") {
+    start.setMonth(start.getMonth() - 5);
+    start.setDate(1);
+    return start;
+  }
+  if (tf === "yearly" || tf === "year" || tf === "1y") {
+    start.setMonth(start.getMonth() - 11);
+    start.setDate(1);
+    return start;
+  }
+  return start;
+};
+
+const buildChartBuckets = (chartTimeframe = "7d") => {
+  const tf = String(chartTimeframe || "7d").toLowerCase();
+  const now = new Date();
+  const buckets = [];
+  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+  if (tf === "today") {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    for (let h = 0; h < 24; h += 3) {
+      const bStart = new Date(start);
+      bStart.setHours(h, 0, 0, 0);
+      const bEnd = new Date(start);
+      bEnd.setHours(h + 3, 0, 0, 0);
+      buckets.push({
+        key: `h-${h}`,
+        label: `${String(h).padStart(2, "0")}:00`,
+        startMs: bStart.getTime(),
+        endMs: bEnd.getTime(),
+        students: 0,
+        directStudents: 0,
+        revenue: 0,
+        purchases: 0,
+      });
+    }
+    return { start: buckets[0].startMs, buckets };
+  }
+
+  if (tf === "7d" || tf === "week" || tf === "30d" || tf === "month") {
+    const days = tf === "30d" || tf === "month" ? 30 : 7;
+    for (let i = days - 1; i >= 0; i--) {
+      const d = new Date(now);
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - i);
+      const next = new Date(d);
+      next.setDate(next.getDate() + 1);
+      const label =
+        days === 7
+          ? i === 0
+            ? "Today"
+            : `${dayNames[d.getDay()]} ${d.getDate()}`
+          : `${d.getDate()} ${monthNames[d.getMonth()]}`;
+      buckets.push({
+        key: d.toISOString().slice(0, 10),
+        label,
+        startMs: d.getTime(),
+        endMs: next.getTime(),
+        students: 0,
+        directStudents: 0,
+        revenue: 0,
+        purchases: 0,
+      });
+    }
+    return { start: buckets[0].startMs, buckets };
+  }
+
+  if (tf === "90d" || tf === "quarter") {
+    const weeks = 13;
+    for (let i = weeks - 1; i >= 0; i--) {
+      const d = new Date(now);
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - i * 7 - 6);
+      const next = new Date(d);
+      next.setDate(next.getDate() + 7);
+      buckets.push({
+        key: `w-${i}`,
+        label: `${d.getDate()} ${monthNames[d.getMonth()]}`,
+        startMs: d.getTime(),
+        endMs: next.getTime(),
+        students: 0,
+        directStudents: 0,
+        revenue: 0,
+        purchases: 0,
+      });
+    }
+    return { start: buckets[0].startMs, buckets };
+  }
+
+  // 6m or 1y -> monthly buckets
+  const months = tf === "1y" || tf === "yearly" || tf === "year" ? 12 : 6;
+  for (let i = months - 1; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1, 0, 0, 0, 0);
+    const next = new Date(now.getFullYear(), now.getMonth() - i + 1, 1, 0, 0, 0, 0);
+    buckets.push({
+      key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`,
+      label: `${monthNames[d.getMonth()]} ${String(d.getFullYear()).slice(-2)}`,
+      startMs: d.getTime(),
+      endMs: next.getTime(),
+      students: 0,
+      directStudents: 0,
+      revenue: 0,
+      purchases: 0,
+    });
+  }
+  return { start: buckets[0].startMs, buckets };
+};
+
+export const getStudentHomepageAnalytics = async (req, res) => {
+  try {
+    const timeframe = String(req.query.timeframe || "today").toLowerCase();
+    const chartTimeframe = String(req.query.chartTimeframe || "7d").toLowerCase();
+
+    const kpiStart = resolveTimeframeStart(timeframe);
+    const kpiStartIso = kpiStart.toISOString();
+
+    const { start: chartStartMs, buckets } = buildChartBuckets(chartTimeframe);
+    const chartStartIso = new Date(chartStartMs).toISOString();
+
+    const isPaidOrder = (o) => {
+      const ps = String(o.payment_status || "").toLowerCase();
+      const st = String(o.status || "").toLowerCase();
+      return (
+        ps === "paid" ||
+        ps === "success" ||
+        ps === "completed" ||
+        st === "paid" ||
+        st === "completed" ||
+        st === "confirmed" ||
+        st === "delivered"
+      );
+    };
+
+    const isSubOrder = (o) => {
+      const itemsStr = JSON.stringify(o.items || "").toLowerCase();
+      const orderNum = String(o.order_number || o.cf_order_id || "").toLowerCase();
+      return (
+        itemsStr.includes("premium") ||
+        itemsStr.includes("pass") ||
+        itemsStr.includes("subscription") ||
+        orderNum.includes("pass") ||
+        orderNum.includes("prem")
+      );
+    };
+
+    const [
+      kpiStudentsRes,
+      kpiOrdersRes,
+      kpiPassesRes,
+      kpiAttemptsRes,
+      chartStudentsRes,
+      chartOrdersRes,
+      chartPassesRes,
+      allStudentsSnapshotRes,
+      activePassesCountRes,
+    ] = await Promise.allSettled([
+      // 1. KPI: New students in timeframe
+      supabase
+        .from("students")
+        .select("id, institute_id, plan_tier, created_at")
+        .or("is_demo_account.is.null,is_demo_account.eq.false")
+        .gte("created_at", kpiStartIso),
+
+      // 2. KPI: Store / student orders in timeframe
+      supabase
+        .from("orders")
+        .select("id, total_amount, status, payment_status, items, order_number, cf_order_id, created_at")
+        .gte("created_at", kpiStartIso),
+
+      // 3. KPI: ClassTech Passes purchased in timeframe
+      supabase
+        .from("student_classtech_passes")
+        .select("id, price, status, order_id, cf_order_id, created_at")
+        .gte("created_at", kpiStartIso),
+
+      // 4. KPI: Test series attempts in timeframe
+      supabase
+        .from("test_series_attempts")
+        .select("id", { count: "exact", head: true })
+        .gte("created_at", kpiStartIso),
+
+      // 5. Chart: New students in chartTimeframe
+      supabase
+        .from("students")
+        .select("id, institute_id, created_at")
+        .or("is_demo_account.is.null,is_demo_account.eq.false")
+        .gte("created_at", chartStartIso),
+
+      // 6. Chart: Orders in chartTimeframe
+      supabase
+        .from("orders")
+        .select("id, total_amount, status, payment_status, created_at")
+        .gte("created_at", chartStartIso),
+
+      // 7. Chart: Passes in chartTimeframe
+      supabase
+        .from("student_classtech_passes")
+        .select("id, price, status, order_id, cf_order_id, created_at")
+        .gte("created_at", chartStartIso),
+
+      // 8. Student distribution snapshot (goal, plan_tier, direct vs institute)
+      supabase
+        .from("students")
+        .select("id, institute_id, goal, target_goal, plan_tier")
+        .or("is_demo_account.is.null,is_demo_account.eq.false")
+        .limit(5000),
+
+      // 9. Active ClassTech passes count
+      supabase
+        .from("student_classtech_passes")
+        .select("id", { count: "exact", head: true })
+        .eq("status", "active"),
+    ]);
+
+    const unwrap = (r) =>
+      r.status === "fulfilled" && !r.value?.error && Array.isArray(r.value?.data) ? r.value.data : [];
+
+    // KPI aggregations
+    const kpiStudents = unwrap(kpiStudentsRes);
+    const newStudentsCount = kpiStudents.length;
+    const newDirectStudentsCount = kpiStudents.filter((s) => !s.institute_id).length;
+    const newInstituteStudentsCount = newStudentsCount - newDirectStudentsCount;
+
+    const kpiOrdersAll = unwrap(kpiOrdersRes);
+    const kpiPaidOrders = kpiOrdersAll.filter(isPaidOrder);
+    const paidOrderIds = new Set(
+      kpiPaidOrders
+        .flatMap((o) => [o.id, o.cf_order_id, o.order_number])
+        .filter(Boolean)
+        .map(String)
+    );
+
+    const kpiPasses = unwrap(kpiPassesRes).filter(
+      (p) => String(p.status || "").toLowerCase() !== "cancelled"
+    );
+
+    // Avoid double-counting passes that already appear in `orders`
+    const standalonePasses = kpiPasses.filter((p) => {
+      const oid = p.order_id ? String(p.order_id) : "";
+      const cfid = p.cf_order_id ? String(p.cf_order_id) : "";
+      return !(oid && paidOrderIds.has(oid)) && !(cfid && paidOrderIds.has(cfid));
+    });
+
+    const ordersRevenue = kpiPaidOrders.reduce((sum, o) => sum + Number(o.total_amount || 0), 0);
+    const standalonePassRevenue = standalonePasses.reduce((sum, p) => sum + Number(p.price || 0), 0);
+    const totalRevenue = Math.round(ordersRevenue + standalonePassRevenue);
+    const totalTransactions = kpiPaidOrders.length + standalonePasses.length;
+
+    const subOrdersCount = kpiPaidOrders.filter(isSubOrder).length;
+    const subscriptionsPurchased = Math.max(kpiPasses.length, subOrdersCount) + (subOrdersCount > 0 && standalonePasses.length > 0 ? standalonePasses.length : 0);
+    const storeProductOrders = Math.max(0, kpiPaidOrders.length - subOrdersCount);
+    const testAttemptsCount =
+      kpiAttemptsRes.status === "fulfilled" && !kpiAttemptsRes.value?.error
+        ? Number(kpiAttemptsRes.value?.count || 0)
+        : 0;
+
+    // Chart bucketing
+    const placeInBucket = (tsMs) => {
+      for (let i = 0; i < buckets.length; i++) {
+        if (tsMs >= buckets[i].startMs && tsMs < buckets[i].endMs) {
+          return buckets[i];
+        }
+      }
+      return null;
+    };
+
+    for (const s of unwrap(chartStudentsRes)) {
+      const ts = new Date(s.created_at).getTime();
+      const b = placeInBucket(ts);
+      if (b) {
+        b.students += 1;
+        if (!s.institute_id) b.directStudents += 1;
+      }
+    }
+
+    const chartPaidOrders = unwrap(chartOrdersRes).filter(isPaidOrder);
+    const chartOrderIds = new Set(
+      chartPaidOrders.flatMap((o) => [o.id, o.cf_order_id]).filter(Boolean).map(String)
+    );
+    for (const o of chartPaidOrders) {
+      const ts = new Date(o.created_at).getTime();
+      const b = placeInBucket(ts);
+      if (b) {
+        b.revenue += Number(o.total_amount || 0);
+        b.purchases += 1;
+      }
+    }
+
+    for (const p of unwrap(chartPassesRes)) {
+      if (String(p.status || "").toLowerCase() === "cancelled") continue;
+      const oid = p.order_id ? String(p.order_id) : "";
+      const cfid = p.cf_order_id ? String(p.cf_order_id) : "";
+      if ((oid && chartOrderIds.has(oid)) || (cfid && chartOrderIds.has(cfid))) continue;
+      const ts = new Date(p.created_at).getTime();
+      const b = placeInBucket(ts);
+      if (b) {
+        b.revenue += Number(p.price || 0);
+        b.purchases += 1;
+      }
+    }
+
+    // Student distribution (Goal, Plan Tier, Direct vs Institute)
+    const snapshot = unwrap(allStudentsSnapshotRes);
+    const goalCounts = new Map();
+    let totalDirect = 0;
+    let totalInstituteLinked = 0;
+    let totalPremiumStudents = 0;
+    let totalFreeStudents = 0;
+
+    for (const s of snapshot) {
+      if (s.institute_id) totalInstituteLinked += 1;
+      else totalDirect += 1;
+
+      const tier = String(s.plan_tier || "free").toLowerCase();
+      if (tier && tier !== "free") totalPremiumStudents += 1;
+      else totalFreeStudents += 1;
+
+      const goalName = String(s.target_goal || s.goal || "Unassigned").trim() || "Unassigned";
+      goalCounts.set(goalName, (goalCounts.get(goalName) || 0) + 1);
+    }
+
+    const goalDistribution = Array.from(goalCounts.entries())
+      .map(([goal, count]) => ({
+        goal,
+        count,
+        percent: snapshot.length ? Math.round((count / snapshot.length) * 100) : 0,
+      }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+
+    const activePassesCount =
+      activePassesCountRes.status === "fulfilled" && !activePassesCountRes.value?.error
+        ? Number(activePassesCountRes.value?.count || 0)
+        : 0;
+
+    return res.json({
+      timeframe,
+      chartTimeframe,
+      kpis: {
+        newStudents: newStudentsCount,
+        newDirectStudents: newDirectStudentsCount,
+        newInstituteStudents: newInstituteStudentsCount,
+        revenue: totalRevenue,
+        transactionsCount: totalTransactions,
+        subscriptionsPurchased,
+        passesSold: kpiPasses.length,
+        storeOrders: storeProductOrders,
+        testAttempts: testAttemptsCount,
+      },
+      series: buckets.map((b) => ({
+        key: b.key,
+        label: b.label,
+        students: b.students,
+        directStudents: b.directStudents,
+        revenue: Math.round(b.revenue),
+        purchases: b.purchases,
+      })),
+      breakdown: {
+        totalStudents: snapshot.length,
+        totalDirect,
+        totalInstituteLinked,
+        totalPremiumStudents,
+        totalFreeStudents,
+        activePassesCount,
+        goalDistribution,
+      },
+    });
+  } catch (error) {
+    console.error("getStudentHomepageAnalytics error:", error);
+    return res.status(500).json({ message: "Could not load student homepage analytics" });
+  }
+};
+
 export const updateAdminTeacher = async (req, res) => {
   try {
     const { name, email, password } = req.body;

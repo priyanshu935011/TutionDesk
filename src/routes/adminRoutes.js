@@ -18,6 +18,7 @@ import {
   getAdminTeachers,
   getAdminStudents,
   globalAdminSearch,
+  getStudentHomepageAnalytics,
   toggleAccountBanStatus,
   updateAdminTeacher,
   deleteAdminTeacher,
@@ -140,6 +141,7 @@ router.post("/switch-student/:id", switchSuperAdminStudent);
 router.get("/organizations", getAdminOrganizations);
 router.get("/overview", getAdminOverview);
 router.get("/global-search", globalAdminSearch);
+router.get("/student-homepage-analytics", getStudentHomepageAnalytics);
 router.get("/active-today-users", getActiveTodayUsers);
 router.get("/uptime", getUptimeOverview);
 router.get("/system-logs", getSystemLogs);
