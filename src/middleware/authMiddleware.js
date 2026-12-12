@@ -4,7 +4,7 @@ import Institute from "../models/Institute.js";
 import User from "../models/User.js";
 import Student from "../models/Student.js";
 import UptimeEvent from "../models/UptimeEvent.js";
-import { updateConcurrentPeak } from "../utils/activityTracker.js";
+import { updateConcurrentPeak, recordActiveSession } from "../utils/activityTracker.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";
 import redisClient from "../config/redis.js";
 import { checkAccountBanStatus, SUPPORT_EMAIL } from "../services/banService.js";
@@ -354,18 +354,27 @@ const protect = async (req, res, next) => {
 
     next();
     
-    // Do NOT count or log activity if dashboard is accessed via super admin ID
-    if (!isSuperAdminAccess && req.user && req.user._id) {
+    // Do NOT count or log activity if dashboard is accessed via super admin ID or demo account
+    const isDemoUser = Boolean(req.user?.isDemoAccount || req.user?.is_demo_account);
+    if (!isSuperAdminAccess && !isDemoUser && req.user && req.user._id) {
       const uidStr = String(req.user._id);
+      const userRole = String(req.user.role || "teacher").toLowerCase();
       const nowMs = Date.now();
+
+      recordActiveSession(uidStr, userRole);
+
       const lastWritten = _lastActiveWriteMap.get(uidStr) || 0;
       if (nowMs - lastWritten >= LAST_ACTIVE_THROTTLE_MS) {
         if (_lastActiveWriteMap.size > 2000) _lastActiveWriteMap.clear();
         _lastActiveWriteMap.set(uidStr, nowMs);
-        User.updateOne({ _id: req.user._id }, { lastActiveAt: new Date() }).catch(() => {});
+        if (userRole === "student") {
+          Student.updateOne({ _id: req.user._id }, { lastActiveAt: new Date() }).catch(() => {});
+        } else {
+          User.updateOne({ _id: req.user._id }, { lastActiveAt: new Date() }).catch(() => {});
+        }
       }
       if (redisClient && redisClient.isReady) {
-        redisClient.set(`active:user:${req.user._id}`, req.user.role || "teacher", { EX: 300 }).catch(() => {});
+        redisClient.set(`active:user:${userRole}:${req.user._id}`, userRole, { EX: 300 }).catch(() => {});
       }
       updateConcurrentPeak().catch(() => {});
     }

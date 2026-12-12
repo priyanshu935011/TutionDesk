@@ -36,6 +36,7 @@ import { clearCachePattern } from "../utils/cache.js";
 import sarvamService from "../services/sarvamService.js";
 import { clearAiGlobalSettingsCache } from "../services/aiService.js";
 import { logActivity } from "../utils/activityLogger.js";
+import { getLiveActiveCount, syncAndGetConcurrentPeak } from "../utils/activityTracker.js";
 import ActivityLog from "../models/ActivityLog.js";
 import AiHarvestLog from "../models/AiHarvestLog.js";
 import SystemLog from "../models/SystemLog.js";
@@ -231,65 +232,51 @@ export const getAdminOverview = async (req, res) => {
     const now = Date.now();
     const sevenDays = 1000 * 60 * 60 * 24 * 7;
 
-    // Active Now: count users/students active in the last 5 minutes (excluding demo)
-    let activeNow = 0;
-    if (redisClient.isReady) {
-      let count = 0;
-      for await (const key of redisClient.scanIterator({
-        MATCH: "active:user:*",
-        COUNT: 500,
-      })) {
-        count++;
-      }
-      activeNow = count;
-    } else {
-      const fiveMinsAgo = new Date(now - 5 * 60 * 1000);
-      const [activeUsersNow, activeStudentsNowResult] = await Promise.all([
-        User.countDocuments({
-          lastActiveAt: { $gte: fiveMinsAgo },
-          isDemoAccount: { $ne: true },
-          email: { $nin: adminEmails },
-          role: { $nin: ["super_admin", "tech_admin"] },
-        }),
-        Student.aggregate([
-          { $match: { lastActiveAt: { $gte: fiveMinsAgo }, email: { $nin: adminEmails }, isDemoAccount: { $ne: true } } },
-          { $group: { _id: "$enrollmentNumber" } },
-          { $count: "count" }
-        ]),
-      ]);
-      const activeStudentsNow = activeStudentsNowResult[0]?.count || 0;
-      activeNow = activeUsersNow + activeStudentsNow;
-    }
+    // Active Now: real-time 5m in-memory + Redis + 10m DB fallback (excludes super/tech admins & demo)
+    const activeNow = await getLiveActiveCount({ adminEmails });
 
-    // Active Today: count users/students active since midnight (excluding super admin & demo)
+    // Active Today: count unique non-demo users/students active since midnight (handles NULL emails safely)
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
-    const [activeUsersToday, activeStudentsTodayResult] = await Promise.all([
-      User.countDocuments({
-        lastActiveAt: { $gte: startOfToday },
-        isDemoAccount: { $ne: true },
-        email: { $nin: adminEmails },
-        role: { $nin: ["super_admin", "tech_admin"] },
-      }),
-      Student.aggregate([
-        { $match: { lastActiveAt: { $gte: startOfToday }, email: { $nin: adminEmails }, isDemoAccount: { $ne: true } } },
-        { $group: { _id: "$enrollmentNumber" } },
-        { $count: "count" }
-      ]),
-    ]);
-    const activeStudentsToday = activeStudentsTodayResult[0]?.count || 0;
-    const activeToday = activeUsersToday + activeStudentsToday;
-
-    // Peak Concurrent: read from SystemMetric
-    let highestConcurrent = activeNow;
+    const startOfTodayIso = startOfToday.toISOString();
+    const adminEmailSet = new Set(
+      (adminEmails || []).filter(Boolean).map((e) => String(e).toLowerCase().trim())
+    );
+    let activeToday = activeNow;
     try {
-      const peakMetric = await SystemMetric.findOne({ key: "highestConcurrentActiveUsers" });
-      if (peakMetric) {
-        highestConcurrent = Number(peakMetric.value || 0);
+      const [todayUsersRes, todayStudentsRes] = await Promise.all([
+        supabase
+          .from("users")
+          .select("id, email, role, is_demo_account")
+          .gte("last_active_at", startOfTodayIso),
+        supabase
+          .from("students")
+          .select("id, email, enrollment_number, is_demo_account")
+          .gte("last_active_at", startOfTodayIso),
+      ]);
+      const todayUserIds = new Set();
+      for (const u of todayUsersRes.data || []) {
+        const role = String(u.role || "").toLowerCase();
+        const email = String(u.email || "").toLowerCase().trim();
+        if (u.is_demo_account) continue;
+        if (role === "super_admin" || role === "tech_admin") continue;
+        if (email && adminEmailSet.has(email)) continue;
+        todayUserIds.add(String(u.id));
       }
+      const todayStudentKeys = new Set();
+      for (const s of todayStudentsRes.data || []) {
+        const email = String(s.email || "").toLowerCase().trim();
+        if (s.is_demo_account) continue;
+        if (email && adminEmailSet.has(email)) continue;
+        todayStudentKeys.add(String(s.enrollment_number || s.id));
+      }
+      activeToday = Math.max(activeNow, todayUserIds.size + todayStudentKeys.size);
     } catch (e) {
-      console.warn("Could not query highestConcurrentActiveUsers from system_metrics:", e.message);
+      console.warn("Could not query activeToday cleanly:", e.message);
     }
+
+    // Peak Concurrent: sync with activeNow so peak is always >= activeNow and persisted
+    const highestConcurrent = await syncAndGetConcurrentPeak(activeNow);
 
     // Growth Analytics signup trends (last 6 months, excluding demo)
     const sixMonthsAgo = new Date();
@@ -1235,11 +1222,21 @@ export const getAdminStudents = async (req, res) => {
           null;
         const isBanned = Boolean(sObj.isBanned || sObj.is_banned || banEntry);
 
+        const isDirectStudent = Boolean(
+          !institute ||
+          sObj.isDirectStudent === true ||
+          sObj.student_type === "independent_direct" ||
+          sObj.student_type === "direct" ||
+          sObj.studentType === "independent_direct" ||
+          sObj.studentType === "direct"
+        );
+
         return {
           ...sObj,
           isBanned,
           banReason: sObj.banReason || sObj.ban_reason || banEntry?.reason || "",
-          instituteName: institute ? institute.name : "Unknown",
+          isDirectStudent,
+          instituteName: institute ? institute.name : "Direct (ClassTech App)",
         };
       })
     );
