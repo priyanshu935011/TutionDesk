@@ -131,6 +131,60 @@ export const productMatchesCategory = (productCategory, targetCategory) => {
   return goals.some((g) => g.toLowerCase() === target);
 };
 
+export const inferProductDifficulty = (row = {}) => {
+  const explicit = String(row.difficulty || "").trim();
+  if (explicit) {
+    const low = explicit.toLowerCase();
+    if (low === "easy") return "Easy";
+    if (low === "medium" || low === "moderate") return "Medium";
+    if (low === "hard" || low === "difficult") return "Hard";
+  }
+  const pType = String(row.product_type || row.productType || "").toLowerCase();
+  if (pType && pType !== "test_series") return "";
+  const haystack = `${row.title || ""} ${row.description || ""}`;
+  if (/\(\s*hard\b|\bhard\s*(?:practice|test|level|difficulty)\b/i.test(haystack)) return "Hard";
+  if (/\(\s*medium\b|\bmedium\s*(?:practice|test|level|difficulty)\b|\bmoderate\b/i.test(haystack)) return "Medium";
+  if (/\(\s*easy\b|\beasy\s*(?:practice|test|level|difficulty)\b/i.test(haystack)) return "Easy";
+  if (/\bhard\b/i.test(String(row.title || ""))) return "Hard";
+  if (/\bmedium\b/i.test(String(row.title || ""))) return "Medium";
+  if (/\beasy\b/i.test(String(row.title || ""))) return "Easy";
+  return "";
+};
+
+const seededShuffle = (arr, seedInput) => {
+  const out = [...arr];
+  let s = (Math.abs(parseInt(seedInput, 10) || 1) % 2147483647) || 1;
+  const nextRand = () => {
+    s = (s * 48271) % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+};
+
+const gcd = (a, b) => {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x;
+};
+
+const pickCoprimeStep = (seedNum, mod) => {
+  if (mod <= 2) return 1;
+  let step = (seedNum % (mod - 1)) + 1;
+  while (gcd(step, mod) !== 1) {
+    step = (step % (mod - 1)) + 1;
+  }
+  return step;
+};
+
 const mapSupabaseProductRow = (r) => ({
   _id: r.id,
   id: r.id,
@@ -139,6 +193,7 @@ const mapSupabaseProductRow = (r) => ({
   price: Number(r.price ?? 0),
   mrp: Number(r.mrp ?? r.price ?? 0),
   productType: r.product_type || "test_series",
+  difficulty: inferProductDifficulty(r),
   category: r.category || "General",
   categories: parseGoalCategories(r.category),
   subject: r.subject || "",
@@ -958,7 +1013,7 @@ export const getStudentPurchasedProductIds = async (req) => {
 
 export const getStoreProducts = async (req, res) => {
   try {
-    const { category, type, search, subject, topic, price, sort, page, limit } = req.query;
+    const { category, type, search, subject, topic, price, sort, page, limit, seed } = req.query;
 
     const requestedCategory =
       category &&
@@ -974,6 +1029,8 @@ export const getStoreProducts = async (req, res) => {
     const typeFilter = type && type.trim() && type.trim().toLowerCase() !== "all" ? type.trim().toLowerCase() : "";
     const priceFilter = price && price.trim() && price.trim().toLowerCase() !== "all" ? price.trim().toLowerCase() : "";
     const sortFilter = sort && sort.trim() ? sort.trim().toLowerCase() : "recommended";
+    const seedNum = seed !== undefined && String(seed).trim() !== "" ? Math.abs(parseInt(seed, 10) || 0) : 0;
+    const useSeededShuffle = seedNum > 0 && sortFilter === "recommended" && !searchFilter;
 
     const isPaginated = page !== undefined || limit !== undefined;
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -984,81 +1041,111 @@ export const getStoreProducts = async (req, res) => {
     let hasMore = false;
     const categoriesSet = new Set(["All"]);
 
-    if (isPaginated) {
-      // Fast DB-level paginated query — never scans all 1000+ rows into memory
-      const from = (pageNum - 1) * limitNum;
-      const to = from + limitNum - 1;
-
-      let query = supabase
-        .from("products")
-        .select("*", { count: "exact" })
-        .eq("status", "active");
-
+    const applyProductFilters = (baseQuery) => {
+      let q = baseQuery.eq("status", "active");
       if (requestedCategory) {
         const escapedCat = requestedCategory.replace(/[%_]/g, "\\$&");
-        query = query.ilike("category", `%${escapedCat}%`);
+        q = q.ilike("category", `%${escapedCat}%`);
       }
       if (subjectFilter) {
         const escapedSub = subjectFilter.replace(/[%_]/g, "\\$&");
-        query = query.ilike("subject", `%${escapedSub}%`);
+        q = q.ilike("subject", `%${escapedSub}%`);
       }
       if (topicFilter) {
         const escapedTopic = topicFilter.replace(/[%_]/g, "\\$&");
-        query = query.ilike("topic", `%${escapedTopic}%`);
+        q = q.ilike("topic", `%${escapedTopic}%`);
       }
 
       if (typeFilter === "free") {
-        query = query.or("is_free.eq.true,price.eq.0");
+        q = q.or("is_free.eq.true,price.eq.0");
       } else if (typeFilter === "test_series" || typeFilter === "test series") {
-        query = query.eq("product_type", "test_series");
+        q = q.eq("product_type", "test_series");
       } else if (typeFilter === "notes") {
-        query = query.eq("product_type", "notes");
+        q = q.eq("product_type", "notes");
       } else if (typeFilter === "bundle" || typeFilter === "bundles") {
-        query = query.eq("product_type", "bundle");
+        q = q.eq("product_type", "bundle");
       } else if (typeFilter) {
-        query = query.eq("product_type", typeFilter);
+        q = q.eq("product_type", typeFilter);
       }
 
       if (priceFilter === "free") {
-        query = query.or("is_free.eq.true,price.eq.0");
+        q = q.or("is_free.eq.true,price.eq.0");
       } else if (priceFilter === "under_99") {
-        query = query.gt("price", 0).lte("price", 99);
+        q = q.gt("price", 0).lte("price", 99);
       } else if (priceFilter === "100_to_499") {
-        query = query.gte("price", 100).lte("price", 499);
+        q = q.gte("price", 100).lte("price", 499);
       } else if (priceFilter === "above_500") {
-        query = query.gt("price", 499);
+        q = q.gt("price", 499);
       }
 
       if (searchFilter) {
-        const q = searchFilter.replace(/[%_,()]/g, " ").trim();
-        if (q) {
-          query = query.or(
-            `title.ilike.%${q}%,description.ilike.%${q}%,subject.ilike.%${q}%,topic.ilike.%${q}%,category.ilike.%${q}%`
+        const cleanSearch = searchFilter.replace(/[%_,()]/g, " ").trim();
+        if (cleanSearch) {
+          q = q.or(
+            `title.ilike.%${cleanSearch}%,description.ilike.%${cleanSearch}%,subject.ilike.%${cleanSearch}%,topic.ilike.%${cleanSearch}%,category.ilike.%${cleanSearch}%`
           );
         }
       }
+      return q;
+    };
 
-      if (sortFilter === "price_asc") {
-        query = query.order("price", { ascending: true }).order("created_at", { ascending: false });
-      } else if (sortFilter === "price_desc") {
-        query = query.order("price", { ascending: false }).order("created_at", { ascending: false });
-      } else if (sortFilter === "newest") {
-        query = query.order("created_at", { ascending: false });
-      } else {
-        query = query.order("featured", { ascending: false }).order("created_at", { ascending: false });
+    if (isPaginated) {
+      let from = (pageNum - 1) * limitNum;
+      let to = from + limitNum - 1;
+      let knownTotal = null;
+
+      if (useSeededShuffle) {
+        // Lightweight HEAD count query so we can map pageNum -> a random bijective page across the full catalog
+        const { count: exactCount, error: countErr } = await applyProductFilters(
+          supabase.from("products").select("id", { count: "exact", head: true })
+        );
+        if (!countErr && typeof exactCount === "number") {
+          knownTotal = exactCount;
+          const totalPages = Math.max(1, Math.ceil(exactCount / limitNum));
+          if (pageNum > totalPages) {
+            products = [];
+            totalCount = exactCount;
+            hasMore = false;
+          } else {
+            const step = pickCoprimeStep(seedNum, totalPages);
+            const mappedPageIdx = (seedNum + (pageNum - 1) * step) % totalPages;
+            from = mappedPageIdx * limitNum;
+            to = from + limitNum - 1;
+          }
+        }
       }
 
-      const { data: rows, count, error } = await query.range(from, to);
-      if (error) {
-        throw new Error(error.message);
-      }
+      if (knownTotal === null || pageNum <= Math.max(1, Math.ceil(knownTotal / limitNum))) {
+        let query = applyProductFilters(
+          supabase.from("products").select("*", { count: knownTotal === null ? "exact" : undefined })
+        );
 
-      products = (rows || []).map(mapSupabaseProductRow);
-      totalCount = count ?? products.length;
-      hasMore = from + products.length < totalCount;
-      products.forEach((p) => {
-        parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
-      });
+        if (sortFilter === "price_asc") {
+          query = query.order("price", { ascending: true }).order("created_at", { ascending: false });
+        } else if (sortFilter === "price_desc") {
+          query = query.order("price", { ascending: false }).order("created_at", { ascending: false });
+        } else if (sortFilter === "newest") {
+          query = query.order("created_at", { ascending: false });
+        } else if (useSeededShuffle) {
+          // Stable deterministic base ordering by id so bijective page mapping never shifts mid-session
+          query = query.order("id", { ascending: true });
+        } else {
+          query = query.order("featured", { ascending: false }).order("created_at", { ascending: false });
+        }
+
+        const { data: rows, count, error } = await query.range(from, to);
+        if (error) {
+          throw new Error(error.message);
+        }
+
+        const mapped = (rows || []).map(mapSupabaseProductRow);
+        products = useSeededShuffle ? seededShuffle(mapped, seedNum + pageNum * 31) : mapped;
+        totalCount = knownTotal ?? count ?? products.length;
+        hasMore = pageNum * limitNum < totalCount;
+        products.forEach((p) => {
+          parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
+        });
+      }
     } else {
       const rawActiveProducts = await fetchAllProductsPaginated({
         status: "active",
@@ -1158,7 +1245,7 @@ export const getStoreProductById = async (req, res) => {
     if (cleanTestSeriesIds.length > 0) {
       attachedTestSeries = await TestSeries.find({
         _id: { $in: cleanTestSeriesIds },
-      }).select("title category totalMarks durationMinutes");
+      }).select("title category totalMarks durationMinutes difficulty");
     }
 
     const studentId = getStudentIdFromReq(req);
@@ -1168,6 +1255,9 @@ export const getStoreProductById = async (req, res) => {
     const purchasedSet = await getStudentPurchasedProductIds(req);
     const pObj = typeof product.toObject === "function" ? product.toObject() : { ...product };
     const pidStr = String(pObj._id || pObj.id || "");
+    pObj.difficulty =
+      inferProductDifficulty(pObj) ||
+      inferProductDifficulty({ difficulty: attachedTestSeries?.[0]?.difficulty, title: attachedTestSeries?.[0]?.title });
     pObj.isPurchased = purchasedSet.has(pidStr);
     pObj.allowPreview = pObj.allowPreview === true || pObj.allow_preview === true;
     pObj.previewPages = String(pObj.previewPages ?? pObj.preview_pages ?? "").trim();

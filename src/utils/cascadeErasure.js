@@ -27,6 +27,8 @@ import StaffAttendance from "../models/StaffAttendance.js";
 import ConsentRecord from "../models/ConsentRecord.js";
 import DataAccessLog from "../models/DataAccessLog.js";
 import DirectRegistration from "../models/DirectRegistration.js";
+import StudentPass from "../models/StudentPass.js";
+import { invalidateStudentPassCaches } from "../services/passAccessService.js";
 import cloudinary from "./cloudinary.js";
 import { supabase } from "./supabase.js";
 import { clearCachePattern, deleteCache } from "./cache.js";
@@ -79,18 +81,72 @@ export async function cascadeDeleteStudent({
 
   const student = studentDoc || (await Student.findById(sId).catch(() => null));
   const enrollmentNumber = student?.enrollmentNumber || "";
-  const phone = student?.phone || "";
-  const parentPhone = student?.parentPhone || "";
+  const phone = String(student?.phone || "").trim();
+  const parentPhone = String(student?.parentPhone || "").trim();
+  const email = String(student?.email || "").trim().toLowerCase();
   const instituteId = String(student?.user || student?.institute || "");
 
-  // 1. Delete primary student document
+  // Normalize 10-digit phone variants for thorough lookup across users / direct_registrations / passes
+  const phoneDigits = phone.replace(/\D/g, "");
+  const phone10 = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
+  const phoneVariants = Array.from(
+    new Set([phone, phone10, phone10 ? `+91${phone10}` : "", phone10 ? `91${phone10}` : ""].filter(Boolean))
+  );
+
+  // 1. Delete primary student document (both ORM and direct Supabase fallback)
   await Student.findByIdAndDelete(sId).catch(() => null);
+  try {
+    await supabase.from("students").delete().eq("id", sId);
+  } catch (_) {}
   purgeStudentMetadataEntry(sId);
 
-  // 2. Delete Supabase attendance & handle Supabase payments (anonymize if paid tax record)
+  // 1b. Delete associated student User account (role=student) and DirectRegistration records
+  //     so re-registration starts completely fresh with onboarding and zero leftover premium status
   try {
-    await supabase.from("attendance").delete().eq("student_id", sId);
+    if (email) {
+      await User.deleteMany({ email, role: "student" }).catch(() => {});
+      await supabase.from("users").delete().ilike("email", email).eq("role", "student");
+    }
+    for (const pVar of phoneVariants) {
+      await User.deleteMany({ phone: pVar, role: "student" }).catch(() => {});
+      await supabase.from("users").delete().eq("phone", pVar).eq("role", "student");
+    }
+    if (phoneVariants.length > 0) {
+      await DirectRegistration.deleteMany({
+        $or: [
+          { studentId: sId },
+          { phone: { $in: phoneVariants } },
+          ...(email ? [{ email }] : []),
+        ],
+      }).catch(() => {});
+      await supabase.from("direct_registrations").delete().eq("student_id", sId);
+      for (const pVar of phoneVariants) {
+        await supabase.from("direct_registrations").delete().eq("phone", pVar);
+      }
+    }
   } catch (_) {}
+
+  // 2. Delete Supabase attendance, passes, premium packages, streaks, doubts, flashcards, and handle payments
+  const supabaseCleanups = [
+    supabase.from("attendance").delete().eq("student_id", sId),
+    supabase.from("student_passes").delete().eq("student_id", sId),
+    supabase.from("student_packages").delete().eq("student_id", sId),
+    supabase.from("student_entitlements").delete().eq("student_id", sId),
+    supabase.from("student_streaks").delete().eq("student_id", sId),
+    supabase.from("student_doubts").delete().eq("student_id", sId),
+    supabase.from("flashcard_reviews").delete().eq("student_id", sId),
+    supabase.from("ai_harvest_logs").delete().eq("user_id", sId),
+    supabase.from("notifications").delete().eq("student_id", sId),
+    supabase.from("test_series_attempts").delete().eq("student_id", sId),
+    supabase.from("student_addresses").delete().eq("student_id", sId),
+  ];
+  if (phoneVariants.length > 0) {
+    for (const pVar of phoneVariants) {
+      supabaseCleanups.push(supabase.from("student_passes").delete().eq("phone", pVar));
+      supabaseCleanups.push(supabase.from("student_packages").delete().eq("phone", pVar));
+    }
+  }
+  await Promise.allSettled(supabaseCleanups.map((p) => Promise.resolve(p).catch(() => {})));
 
   try {
     if (retainTaxLedger) {
@@ -103,13 +159,14 @@ export async function cascadeDeleteStudent({
     }
   } catch (_) {}
 
-  // 3. Cascade delete academic, video, notification, address, and AI logs
+  // 3. Cascade delete academic, video, notification, address, passes, entitlements, and AI logs
   const deletions = [
     TestResult.deleteMany({ student: sId }).catch(() => {}),
     TestSeriesAttempt.deleteMany({ student: sId }).catch(() => {}),
     VideoWatchLog.deleteMany({ student: sId }).catch(() => {}),
     Notification.deleteMany({ student: sId }).catch(() => {}),
     StudentAddress.deleteMany({ studentId: sId }).catch(() => {}),
+    StudentPass.deleteMany({ studentId: sId }).catch(() => {}),
     AiUsageLog.deleteMany({ userId: sId }).catch(() => {}),
     AiHarvestLog.deleteMany({ user: sId }).catch(() => {}),
     StudentMistakeBook.deleteMany({ studentId: sId }).catch(() => {}),
@@ -118,12 +175,14 @@ export async function cascadeDeleteStudent({
     AiDoubtHistory.deleteMany({ studentId: sId }).catch(() => {}),
   ];
 
-  // Scrub shipping/student PII on store orders while keeping invoice totals for GST compliance
+  // Scrub shipping/student PII and unlink studentId on store orders so re-registered accounts
+  // never inherit previous purchases or pass unlocks
   deletions.push(
     Order.updateMany(
       { studentId: sId },
       {
         $set: {
+          studentId: `erased_${sId}`,
           studentName: "[Erased User]",
           studentEmail: "",
           studentPhone: "",
@@ -132,6 +191,17 @@ export async function cascadeDeleteStudent({
       }
     ).catch(() => {})
   );
+  try {
+    await supabase
+      .from("orders")
+      .update({
+        student_id: null,
+        student_name: "[Erased User]",
+        student_email: "",
+        student_phone: "",
+      })
+      .eq("student_id", sId);
+  } catch (_) {}
 
   // Scrub recipient & message content from WhatsApp logs referencing student's phones
   const phonesToScrub = [phone, parentPhone].map((p) => String(p || "").trim()).filter(Boolean);
@@ -161,14 +231,17 @@ export async function cascadeDeleteStudent({
 
   await Promise.allSettled(deletions);
 
-  // 4. Clear caches & active sessions
+  // 4. Clear caches & active sessions (including pass/entitlement caches)
   try {
+    await invalidateStudentPassCaches(sId).catch(() => {});
     if (enrollmentNumber) {
       await deleteCache(`student:dashboard:${enrollmentNumber}`);
       if (redisClient?.isReady) {
         await redisClient.del(`active_session:student:${enrollmentNumber}`);
       }
     }
+    await deleteCache(`student:entitlement:${sId}`).catch(() => {});
+    await deleteCache(`student:plan:${sId}`).catch(() => {});
     await clearCachePattern("teacher:dashboard:*");
     await clearCachePattern("teacher:students:*");
     await clearCachePattern("teacher:batches:*");
