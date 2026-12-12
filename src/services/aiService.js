@@ -22,6 +22,118 @@ import {
 } from "../utils/supabaseModel.js";
 import { createStudentPiiTokenizer } from "../utils/aiPiiTokenizer.js";
 
+// Fix unescaped LaTeX backslashes inside JSON strings BEFORE JSON.parse
+// Prevents JSON.parse from turning \nu -> <newline>u, \neq -> <newline>eq,
+// \frac -> <formfeed>rac, \theta/\tan/\times/\text -> <tab>..., \bar/\beta -> <bs>..., \right/\rho -> <cr>...
+function sanitizeJsonLatexEscapes(jsonStr) {
+  if (!jsonStr || typeof jsonStr !== "string") return jsonStr;
+  let out = "";
+  let inString = false;
+  let i = 0;
+
+  // LaTeX commands whose first letter collides with JSON escapes (\b, \f, \n, \r, \t)
+  const LATEX_AFTER_B = /^(?:ar(?![a-zA-Z])|eta\b|inom\b|oxed\b|egin\b|ig[lrm]?\b|igg[lrm]?\b|ullet\b|ecause\b|oldsymbol\b|f(?![a-zA-Z])|ot\b|ackslash\b)/;
+  const LATEX_AFTER_F = /^(?:rac\b|orall\b|lat\b|rown\b)/;
+  const LATEX_AFTER_N = /^(?:u(?![a-zA-Z])|eq\b|e(?=\s|[-+0-9(\\$])|abla\b|ot\b|otin\b|i\b|atural\b|ewline\b|exists\b|mid\b|parallel\b|less\b|gtr\b)/;
+  const LATEX_AFTER_R = /^(?:ight|ho\b|angle\b|m(?![a-zA-Z])|ef\b|floor\b|ceil\b|vert\b|Vert\b|e\b)/;
+  const LATEX_AFTER_T = /^(?:heta\b|an\b|anh\b|au\b|imes\b|ext|o(?![a-zA-Z])|frac\b|riangle|herefore\b|ilde\b|op\b|iny\b|t(?![a-zA-Z]))/;
+
+  while (i < jsonStr.length) {
+    const ch = jsonStr[i];
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "\\") {
+      const next = jsonStr[i + 1];
+      if (next === undefined) {
+        out += "\\\\";
+        i++;
+        continue;
+      }
+      // Already escaped backslash, quote, or slash
+      if (next === "\\" || next === '"' || next === "/") {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      // Valid unicode escape \uXXXX
+      if (next === "u" && /^[0-9a-fA-F]{4}/.test(jsonStr.slice(i + 2, i + 6))) {
+        out += jsonStr.slice(i, i + 6);
+        i += 6;
+        continue;
+      }
+      const rest = jsonStr.slice(i + 2);
+      if (
+        (next === "b" && LATEX_AFTER_B.test(rest)) ||
+        (next === "f" && LATEX_AFTER_F.test(rest)) ||
+        (next === "n" && LATEX_AFTER_N.test(rest)) ||
+        (next === "r" && LATEX_AFTER_R.test(rest)) ||
+        (next === "t" && LATEX_AFTER_T.test(rest))
+      ) {
+        out += "\\\\" + next;
+        i += 2;
+        continue;
+      }
+      // Valid JSON escape (\b, \f, \n, \r, \t) not matching a LaTeX command
+      if (next === "b" || next === "f" || next === "n" || next === "r" || next === "t") {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      // Any other single backslash inside JSON string (e.g. \alpha, \pi, \dfrac, \Delta, \sqrt, \$) is invalid JSON -> double-escape it
+      out += "\\\\" + next;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+// Repairs any control characters that slipped into parsed strings from corrupted LaTeX escapes
+export function repairCorruptedLatex(str) {
+  if (!str || typeof str !== "string") return str;
+  let s = str;
+  // Control chars from \b, \f, \t, \r
+  s = s.replace(/\x08(?=ar(?![a-zA-Z])|eta\b|inom\b|oxed\b|egin\b|ig|ullet\b|ecause\b|oldsymbol\b)/g, "\\b");
+  s = s.replace(/\x0C(?=rac\b|orall\b)/g, "\\f");
+  s = s.replace(/\t(?=heta\b|an\b|anh\b|au\b|imes\b|ext|o(?![a-zA-Z])|frac\b|riangle|herefore\b|ilde\b|op\b)/g, "\\t");
+  s = s.replace(/\r(?!\n)(?=ight|ho\b|angle\b|floor\b|ceil\b)/g, "\\r");
+  // Corrupted \neq and \nabla (newline + eq / abla)
+  s = s.replace(/\r?\neq(?=\s|[-+0-9(\\$])/g, " \\neq");
+  s = s.replace(/\r?\nabla\b/g, "\\nabla");
+  // Corrupted \nu (newline + lone `u` in math context, never English words like "using" / "under")
+  s = s.replace(/(\\(?:bar|vec|hat|tilde|dot|overline)\s*\{)\s*\r?\n+\s*u\b/g, "$1\\nu");
+  s = s.replace(/(?<=[\$\{\(\[=<>+\-*/0-9\\]|\\pi|\\dfrac\{|\bh|\b2|\b1\.5|\b0\.75)\s*\r?\n+\s*u(?=['_\^}\)\]\$<>=,\s*+\-/]|$)(?![a-zA-Z])/g, "\\nu");
+  s = s.replace(/\r?\n+u(?=['_\^}\)\]\$]|(?:\s*[=<>]\s*\\?[a-zA-Z0-9]))/g, "\\nu");
+  return s;
+}
+
+function tryParseSanitizedJson(candidate) {
+  if (!candidate) return null;
+  const sanitized = sanitizeJsonLatexEscapes(candidate);
+  try {
+    return JSON.parse(sanitized);
+  } catch (_) {}
+  try {
+    return JSON.parse(candidate);
+  } catch (_) {}
+  return null;
+}
+
 // Safe JSON parser for LLM responses
 export function extractJsonFromText(text) {
   if (!text) return null;
@@ -29,28 +141,24 @@ export function extractJsonFromText(text) {
   // Check for ```json ... ``` or ``` ... ```
   const jsonBlockMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   if (jsonBlockMatch && jsonBlockMatch[1]) {
-    try {
-      return JSON.parse(jsonBlockMatch[1].trim());
-    } catch (_) {}
+    const res = tryParseSanitizedJson(jsonBlockMatch[1].trim());
+    if (res !== null) return res;
   }
   // Try raw parse
-  try {
-    return JSON.parse(cleaned);
-  } catch (_) {}
+  const rawRes = tryParseSanitizedJson(cleaned);
+  if (rawRes !== null) return rawRes;
   // Try finding first { and last } or first [ and last ]
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    try {
-      return JSON.parse(cleaned.substring(firstBrace, lastBrace + 1));
-    } catch (_) {}
+    const objRes = tryParseSanitizedJson(cleaned.substring(firstBrace, lastBrace + 1));
+    if (objRes !== null) return objRes;
   }
   const firstBracket = cleaned.indexOf("[");
   const lastBracket = cleaned.lastIndexOf("]");
   if (firstBracket !== -1 && lastBracket > firstBracket) {
-    try {
-      return JSON.parse(cleaned.substring(firstBracket, lastBracket + 1));
-    } catch (_) {}
+    const arrRes = tryParseSanitizedJson(cleaned.substring(firstBracket, lastBracket + 1));
+    if (arrRes !== null) return arrRes;
   }
   return null;
 }

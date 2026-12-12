@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { supabase } from "../utils/supabase.js";
-import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
+import { callGeminiRaw, extractJsonFromText, repairCorruptedLatex } from "./aiService.js";
 import TestSeries from "../models/TestSeries.js";
 import { ensureStoreProductForTestSeries } from "./storeSyncService.js";
 
@@ -146,7 +146,7 @@ function validateAndNormalizeQuestions(rawQuestions, { marksPerQuestion = 4, neg
     const q = rawQuestions[i];
     if (!q || typeof q !== "object") continue;
 
-    const stem = String(q.question || q.text || "").trim();
+    const stem = repairCorruptedLatex(String(q.question || q.text || "").trim());
     if (stem.length < 8) {
       warnings.push(`Skipped Q${i + 1}: question text too short.`);
       continue;
@@ -168,11 +168,11 @@ function validateAndNormalizeQuestions(rawQuestions, { marksPerQuestion = 4, neg
     const letters = ["A", "B", "C", "D", "E"];
     const normalizedOptions = rawOpts.slice(0, 5).map((opt, idx) => {
       if (typeof opt === "string") {
-        return { id: letters[idx], text: opt.trim(), imageUrl: "" };
+        return { id: letters[idx], text: repairCorruptedLatex(opt.trim()), imageUrl: "" };
       }
       return {
         id: String(opt?.id || letters[idx]).trim().toUpperCase(),
-        text: String(opt?.text || opt?.label || "").trim(),
+        text: repairCorruptedLatex(String(opt?.text || opt?.label || "").trim()),
         imageUrl: String(opt?.imageUrl || "").trim(),
       };
     }).filter((o) => o.text.length > 0);
@@ -207,8 +207,8 @@ function validateAndNormalizeQuestions(rawQuestions, { marksPerQuestion = 4, neg
     }
 
     const rawType = String(q.type || "single_choice").toLowerCase().trim();
-    const passageText = String(q.passageText || "").trim();
-    const passageTitle = String(q.passageTitle || "").trim();
+    const passageText = repairCorruptedLatex(String(q.passageText || "").trim());
+    const passageTitle = repairCorruptedLatex(String(q.passageTitle || "").trim());
     const hasPassage = passageText.length > 20;
 
     let type = "single_choice";
@@ -233,7 +233,7 @@ function validateAndNormalizeQuestions(rawQuestions, { marksPerQuestion = 4, neg
       correctAnswers,
       marks: Number(q.marks ?? marksPerQuestion) || marksPerQuestion,
       negativeMarks: Number(q.negativeMarks ?? negativeMarks) || 0,
-      explanation: String(q.explanation || "").trim(),
+      explanation: repairCorruptedLatex(String(q.explanation || "").trim()),
     });
   }
 
