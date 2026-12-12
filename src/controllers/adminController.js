@@ -2150,6 +2150,141 @@ export const getStudentHomepageAnalytics = async (req, res) => {
   }
 };
 
+const mapBillRow = (r) => ({
+  id: r.id,
+  invoiceNumber: r.invoice_number,
+  instituteId: r.institute_id || null,
+  clientName: r.client_name || "",
+  clientEmail: r.client_email || "",
+  clientPhone: r.client_phone || "",
+  clientAddress: r.client_address || "",
+  clientGstin: r.client_gstin || "",
+  issueDate: r.issue_date || "",
+  status: r.status || "unpaid",
+  gstRate: Number(r.gst_rate ?? 18),
+  notes: r.notes || "",
+  items: Array.isArray(r.items) ? r.items : [],
+  subtotal: Number(r.subtotal ?? 0),
+  taxAmount: Number(r.tax_amount ?? 0),
+  totalAmount: Number(r.total_amount ?? 0),
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+export const getAdminBills = async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from("admin_bills")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(500);
+    if (error) throw error;
+    return res.json({ bills: (data || []).map(mapBillRow) });
+  } catch (error) {
+    console.error("getAdminBills error:", error);
+    return res.status(500).json({ message: error?.message || "Could not load bills" });
+  }
+};
+
+export const createAdminBill = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const items = Array.isArray(body.items) ? body.items : [];
+    const subtotal = items.reduce(
+      (sum, it) => sum + Number(it.quantity || 0) * Number(it.rate || 0),
+      0
+    );
+    const gstRate = Number(body.gstRate ?? 18);
+    const taxAmount = Math.round((subtotal * gstRate) / 100);
+    const totalAmount = Math.round(subtotal + taxAmount);
+
+    const payload = {
+      invoice_number: String(body.invoiceNumber || `INV-${Date.now()}`).trim(),
+      institute_id: body.instituteId || null,
+      client_name: String(body.clientName || "").trim(),
+      client_email: String(body.clientEmail || "").trim(),
+      client_phone: String(body.clientPhone || "").trim(),
+      client_address: String(body.clientAddress || "").trim(),
+      client_gstin: String(body.clientGstin || "").trim(),
+      issue_date: body.issueDate || new Date().toISOString().split("T")[0],
+      status: body.status || "unpaid",
+      gst_rate: gstRate,
+      notes: String(body.notes || "").trim(),
+      items,
+      subtotal,
+      tax_amount: taxAmount,
+      total_amount: totalAmount,
+      created_by: req.user?.email || "super_admin",
+    };
+
+    const { data, error } = await supabase
+      .from("admin_bills")
+      .insert([payload])
+      .select("*")
+      .single();
+    if (error) throw error;
+    return res.status(201).json({ bill: mapBillRow(data) });
+  } catch (error) {
+    console.error("createAdminBill error:", error);
+    return res.status(500).json({ message: error?.message || "Could not save bill" });
+  }
+};
+
+export const updateAdminBill = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const body = req.body || {};
+    const updateData = { updated_at: new Date().toISOString() };
+
+    if (body.invoiceNumber !== undefined) updateData.invoice_number = String(body.invoiceNumber).trim();
+    if (body.instituteId !== undefined) updateData.institute_id = body.instituteId || null;
+    if (body.clientName !== undefined) updateData.client_name = String(body.clientName).trim();
+    if (body.clientEmail !== undefined) updateData.client_email = String(body.clientEmail).trim();
+    if (body.clientPhone !== undefined) updateData.client_phone = String(body.clientPhone).trim();
+    if (body.clientAddress !== undefined) updateData.client_address = String(body.clientAddress).trim();
+    if (body.clientGstin !== undefined) updateData.client_gstin = String(body.clientGstin).trim();
+    if (body.issueDate !== undefined) updateData.issue_date = body.issueDate;
+    if (body.status !== undefined) updateData.status = body.status;
+    if (body.gstRate !== undefined) updateData.gst_rate = Number(body.gstRate);
+    if (body.notes !== undefined) updateData.notes = String(body.notes).trim();
+    if (Array.isArray(body.items)) {
+      const subtotal = body.items.reduce(
+        (sum, it) => sum + Number(it.quantity || 0) * Number(it.rate || 0),
+        0
+      );
+      const gstRate = Number(body.gstRate ?? 18);
+      updateData.items = body.items;
+      updateData.subtotal = subtotal;
+      updateData.tax_amount = Math.round((subtotal * gstRate) / 100);
+      updateData.total_amount = Math.round(subtotal + updateData.tax_amount);
+    }
+
+    const { data, error } = await supabase
+      .from("admin_bills")
+      .update(updateData)
+      .eq("id", id)
+      .select("*")
+      .single();
+    if (error) throw error;
+    return res.json({ bill: mapBillRow(data) });
+  } catch (error) {
+    console.error("updateAdminBill error:", error);
+    return res.status(500).json({ message: error?.message || "Could not update bill" });
+  }
+};
+
+export const deleteAdminBill = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { error } = await supabase.from("admin_bills").delete().eq("id", id);
+    if (error) throw error;
+    return res.json({ success: true, id });
+  } catch (error) {
+    console.error("deleteAdminBill error:", error);
+    return res.status(500).json({ message: error?.message || "Could not delete bill" });
+  }
+};
+
 export const updateAdminTeacher = async (req, res) => {
   try {
     const { name, email, password } = req.body;

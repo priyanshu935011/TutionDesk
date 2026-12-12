@@ -19,6 +19,10 @@ import {
   getAdminStudents,
   globalAdminSearch,
   getStudentHomepageAnalytics,
+  getAdminBills,
+  createAdminBill,
+  updateAdminBill,
+  deleteAdminBill,
   toggleAccountBanStatus,
   updateAdminTeacher,
   deleteAdminTeacher,
@@ -142,6 +146,10 @@ router.get("/organizations", getAdminOrganizations);
 router.get("/overview", getAdminOverview);
 router.get("/global-search", globalAdminSearch);
 router.get("/student-homepage-analytics", getStudentHomepageAnalytics);
+router.get("/bills", getAdminBills);
+router.post("/bills", createAdminBill);
+router.put("/bills/:id", updateAdminBill);
+router.delete("/bills/:id", deleteAdminBill);
 router.get("/active-today-users", getActiveTodayUsers);
 router.get("/uptime", getUptimeOverview);
 router.get("/system-logs", getSystemLogs);

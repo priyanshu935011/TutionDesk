@@ -849,8 +849,12 @@ export const deleteFolder = async (req, res) => {
 
 export const getTestSeriesList = async (req, res) => {
   try {
-    const { folder, category, search } = req.query;
+    const { folder, category, subject, topic, search } = req.query;
     const isSuperAdmin = req.user?.role === "super_admin" || req.user?.role === "tech_admin";
+    const isPaginated =
+      req.query.paginated === "true" ||
+      req.query.page !== undefined ||
+      req.query.limit !== undefined;
 
     if (isSuperAdmin) {
       // Select lightweight metadata columns ONLY (exclude heavy `questions` JSONB)
@@ -858,27 +862,7 @@ export const getTestSeriesList = async (req, res) => {
       const lightCols =
         "id, title, description, folder_id, folder_path, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks, instructions, is_global, is_locked, institute_id, created_by, is_published, created_at, updated_at";
 
-      const allRows = [];
-      const pageSize = 1000;
-      for (let offset = 0; offset < 5000; offset += pageSize) {
-        let q = supabase
-          .from("test_series")
-          .select(lightCols)
-          .order("created_at", { ascending: false })
-          .range(offset, offset + pageSize - 1);
-
-        if (folder) q = q.eq("folder_id", folder);
-        if (category && category !== "All") q = q.ilike("category", category.trim());
-        if (search && search.trim()) q = q.ilike("title", `%${search.trim()}%`);
-
-        const { data: chunk, error: chunkErr } = await q;
-        if (chunkErr) throw chunkErr;
-        if (!chunk || chunk.length === 0) break;
-        allRows.push(...chunk);
-        if (chunk.length < pageSize) break;
-      }
-
-      const formatted = allRows.map((r) => ({
+      const formatRow = (r) => ({
         _id: r.id,
         id: r.id,
         title: r.title || "",
@@ -901,9 +885,72 @@ export const getTestSeriesList = async (req, res) => {
         createdAt: r.created_at,
         updatedAt: r.updated_at,
         questions: [],
-      }));
+      });
 
-      return res.json({ testSeries: formatted });
+      if (isPaginated) {
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
+        const offset = (page - 1) * limit;
+        const safeSearch = String(search || "").replace(/[%(),]/g, " ").trim();
+
+        let q = supabase
+          .from("test_series")
+          .select(lightCols, { count: "exact" })
+          .order("created_at", { ascending: false });
+
+        if (folder) q = q.eq("folder_id", folder);
+        if (category && category !== "All") q = q.ilike("category", category.trim());
+        if (subject && subject !== "All") q = q.ilike("subject", subject.trim());
+        if (topic && topic !== "All") q = q.ilike("topic", topic.trim());
+        if (safeSearch) {
+          q = q.or(
+            [
+              `title.ilike.%${safeSearch}%`,
+              `subject.ilike.%${safeSearch}%`,
+              `topic.ilike.%${safeSearch}%`,
+              `category.ilike.%${safeSearch}%`,
+              `difficulty.ilike.%${safeSearch}%`,
+            ].join(",")
+          );
+        }
+
+        const { data: rows, error, count } = await q.range(offset, offset + limit - 1);
+        if (error) throw error;
+
+        const formatted = (rows || []).map(formatRow);
+        const total = Number(count ?? formatted.length);
+        return res.json({
+          testSeries: formatted,
+          total,
+          page,
+          limit,
+          hasMore: offset + formatted.length < total,
+        });
+      }
+
+      const allRows = [];
+      const pageSize = 1000;
+      for (let offset = 0; offset < 5000; offset += pageSize) {
+        let q = supabase
+          .from("test_series")
+          .select(lightCols)
+          .order("created_at", { ascending: false })
+          .range(offset, offset + pageSize - 1);
+
+        if (folder) q = q.eq("folder_id", folder);
+        if (category && category !== "All") q = q.ilike("category", category.trim());
+        if (subject && subject !== "All") q = q.ilike("subject", subject.trim());
+        if (topic && topic !== "All") q = q.ilike("topic", topic.trim());
+        if (search && search.trim()) q = q.ilike("title", `%${search.trim()}%`);
+
+        const { data: chunk, error: chunkErr } = await q;
+        if (chunkErr) throw chunkErr;
+        if (!chunk || chunk.length === 0) break;
+        allRows.push(...chunk);
+        if (chunk.length < pageSize) break;
+      }
+
+      return res.json({ testSeries: allRows.map(formatRow) });
     }
 
     // Teacher Request

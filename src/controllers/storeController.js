@@ -248,6 +248,54 @@ const fetchAllProductsPaginated = async ({ type, status, search, sortFeaturedFir
 export const getAdminProducts = async (req, res) => {
   try {
     const { type, category, status, search } = req.query;
+    const isPaginated =
+      req.query.paginated === "true" ||
+      req.query.page !== undefined ||
+      req.query.limit !== undefined;
+
+    if (isPaginated) {
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
+      const offset = (page - 1) * limit;
+      const safeSearch = String(search || "").replace(/[%(),]/g, " ").trim();
+      const safeCategory = String(category || "").replace(/[%(),]/g, " ").trim();
+
+      let q = supabase
+        .from("products")
+        .select("*", { count: "exact" })
+        .order("created_at", { ascending: false });
+
+      if (type && type !== "all") q = q.eq("product_type", type);
+      if (status && status !== "all") q = q.eq("status", status);
+      if (safeCategory && safeCategory.toLowerCase() !== "all") {
+        q = q.ilike("category", `%${safeCategory}%`);
+      }
+      if (safeSearch) {
+        q = q.or(
+          [
+            `title.ilike.%${safeSearch}%`,
+            `subject.ilike.%${safeSearch}%`,
+            `topic.ilike.%${safeSearch}%`,
+            `category.ilike.%${safeSearch}%`,
+            `sku.ilike.%${safeSearch}%`,
+          ].join(",")
+        );
+      }
+
+      const { data: rows, error, count } = await q.range(offset, offset + limit - 1);
+      if (error) throw error;
+
+      const mapped = (rows || []).map(mapSupabaseProductRow);
+      const total = Number(count ?? mapped.length);
+      return res.json({
+        products: mapped,
+        total,
+        page,
+        limit,
+        hasMore: offset + mapped.length < total,
+      });
+    }
+
     const products = await fetchAllProductsPaginated({ type, status, search });
     const filteredProducts =
       category && category !== "all"
