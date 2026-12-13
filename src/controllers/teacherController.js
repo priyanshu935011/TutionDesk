@@ -2938,9 +2938,12 @@ export const updateBrandingSettings = async (req, res) => {
 
     const updateFields = {
       brandingEnabled: brandingEnabled !== false,
+      branding_enabled: brandingEnabled !== false,
       name: name ? name.trim() : "Classtech",
       themeColor: themeColor || "#4C3FBE",
+      theme_color: themeColor || "#4C3FBE",
       logoUrl: logoUrl || null,
+      logo_url: logoUrl || null,
     };
 
     let institute = null;

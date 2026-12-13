@@ -993,9 +993,18 @@ class SupabaseDocument {
       this.salesPerson = this.createdBy;
       this.createdByName = data.created_by_name || meta.createdByName || meta.staffName || this.createdByName || "";
       this.staffName = this.createdByName;
-      this.brandingEnabled = meta.brandingEnabled ?? this.brandingEnabled ?? false;
-      this.themeColor = meta.themeColor ?? this.themeColor ?? "#6366f1";
-      this.logoUrl = meta.logoUrl ?? this.logoUrl ?? null;
+      this.brandingEnabled = (data.branding_enabled !== undefined && data.branding_enabled !== null)
+        ? Boolean(data.branding_enabled)
+        : (meta.brandingEnabled ?? this.brandingEnabled ?? false);
+      this.branding_enabled = this.brandingEnabled;
+      this.themeColor = (data.theme_color !== undefined && data.theme_color !== null && data.theme_color !== "")
+        ? data.theme_color
+        : (meta.themeColor ?? this.themeColor ?? "#6366f1");
+      this.theme_color = this.themeColor;
+      this.logoUrl = (data.logo_url !== undefined && data.logo_url !== null)
+        ? data.logo_url
+        : (meta.logoUrl ?? this.logoUrl ?? null);
+      this.logo_url = this.logoUrl;
       this.maxVideoStorageGb = Number(data.max_video_storage_gb ?? meta.maxVideoStorageGb ?? this.maxVideoStorageGb ?? 50);
       this.max_video_storage_gb = this.maxVideoStorageGb;
       this.testSeriesFeatureEnabled = Boolean(data.test_series_feature_enabled ?? meta.testSeriesFeatureEnabled ?? this.testSeriesFeatureEnabled ?? false);
@@ -1341,6 +1350,9 @@ class SupabaseDocument {
       delete payload.registrationSource;
       delete payload.is_direct_registration;
       delete payload.isDirectRegistration;
+      if (this.brandingEnabled !== undefined) payload.branding_enabled = Boolean(this.brandingEnabled);
+      if (this.logoUrl !== undefined) payload.logo_url = this.logoUrl;
+      if (this.themeColor !== undefined) payload.theme_color = this.themeColor;
     }
 
     if (this._tableName === "users") {
@@ -3129,6 +3141,9 @@ class SupabaseModel {
       delete payload.registrationSource;
       delete payload.is_direct_registration;
       delete payload.isDirectRegistration;
+      if (this.brandingEnabled !== undefined) payload.branding_enabled = Boolean(this.brandingEnabled);
+      if (this.logoUrl !== undefined) payload.logo_url = this.logoUrl;
+      if (this.themeColor !== undefined) payload.theme_color = this.themeColor;
     }
 
     if (this.tableName === "users") {

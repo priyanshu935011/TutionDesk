@@ -178,6 +178,10 @@ const hydrateInstitute = async (institute, adminEmails = []) => {
   instObj.payoutApprovedBy = institute.payoutApprovedBy || null;
   instObj.studentDashboardType = institute.studentDashboardType || institute.student_dashboard_type || "new";
   instObj.student_dashboard_type = instObj.studentDashboardType;
+  instObj.brandingEnabled = Boolean(institute.brandingEnabled ?? institute.branding_enabled ?? false);
+  instObj.branding_enabled = instObj.brandingEnabled;
+  instObj.logoUrl = institute.logoUrl ?? institute.logo_url ?? "";
+  instObj.logo_url = instObj.logoUrl;
 
   return {
     ...instObj,
@@ -617,8 +621,10 @@ export const createInstitute = async (req, res) => {
       maxLeadFileSizeMb: Number(maxLeadFileSizeMb || 10),
       studentDashboardType: req.body.studentDashboardType || req.body.student_dashboard_type || req.body.dashboard_type || "new",
       student_dashboard_type: req.body.studentDashboardType || req.body.student_dashboard_type || req.body.dashboard_type || "new",
-      brandingEnabled: brandingEnabled !== false,
+      brandingEnabled: Boolean(brandingEnabled),
+      branding_enabled: Boolean(brandingEnabled),
       logoUrl: logoUrl || null,
+      logo_url: logoUrl || null,
       themeColor: themeColor || "#6366f1",
       allowedFeatures: allowedFeatures || ["attendance", "notes", "marks", "tests", "whatsapp", "finances", "upi"],
       testSeriesFeatureEnabled: testSeriesFeatureEnabled !== undefined ? Boolean(testSeriesFeatureEnabled) : (allowedFeatures?.includes("test_series") || false),
@@ -805,8 +811,39 @@ export const updateInstitute = async (req, res) => {
       institute.recorded_lectures_feature_enabled = Boolean(req.body.recorded_lectures_feature_enabled);
     }
     if (releaseVideosFeatureEnabled !== undefined) institute.releaseVideosFeatureEnabled = Boolean(releaseVideosFeatureEnabled);
-    if (brandingEnabled !== undefined) institute.brandingEnabled = Boolean(brandingEnabled);
-    if (logoUrl !== undefined) institute.logoUrl = logoUrl;
+    if (brandingEnabled !== undefined || logoUrl !== undefined) {
+      const sbBrandingUpdate = {};
+      if (brandingEnabled !== undefined) {
+        institute.brandingEnabled = Boolean(brandingEnabled);
+        institute.branding_enabled = Boolean(brandingEnabled);
+        sbBrandingUpdate.branding_enabled = Boolean(brandingEnabled);
+      }
+      if (logoUrl !== undefined) {
+        institute.logoUrl = logoUrl || "";
+        institute.logo_url = logoUrl || "";
+        sbBrandingUpdate.logo_url = logoUrl || "";
+      }
+      try {
+        const sbRow = await getSupabaseInstituteRow(String(req.params.id));
+        if (sbRow && sbRow.id && Object.keys(sbBrandingUpdate).length > 0) {
+          await supabase.from("institutes").update(sbBrandingUpdate).eq("id", sbRow.id);
+        }
+      } catch (sbErr) {
+        console.error("[Supabase updateInstitute branding error]", sbErr.message);
+      }
+      try {
+        const instMeta = readInstitutesMetadata();
+        const instKey = String(institute._id || institute.id || req.params.id);
+        if (instKey) {
+          instMeta[instKey] = {
+            ...(instMeta[instKey] || {}),
+            ...(brandingEnabled !== undefined ? { brandingEnabled: Boolean(brandingEnabled) } : {}),
+            ...(logoUrl !== undefined ? { logoUrl: logoUrl || "" } : {}),
+          };
+          writeInstitutesMetadata(instMeta);
+        }
+      } catch (_) {}
+    }
     if (themeColor !== undefined) institute.themeColor = themeColor;
     if (allowedFeatures !== undefined) institute.allowedFeatures = allowedFeatures;
     if (testSeriesFeatureEnabled !== undefined) {
