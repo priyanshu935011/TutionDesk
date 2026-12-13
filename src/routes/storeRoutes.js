@@ -2,6 +2,7 @@ import express from "express";
 import multer from "multer";
 import protect from "../middleware/authMiddleware.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
+import { edgeCache } from "../middleware/edgeCacheMiddleware.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";
 import {
   getAdminProducts,
@@ -66,10 +67,10 @@ const studentAuth = (req, res, next) => {
 };
 
 // ---------------- PUBLIC / STORE FRONT (Accessible to students/visitors) ----------------
-router.get("/products", getStoreProducts);
-router.get("/products/:id", getStoreProductById);
-router.get("/settings", getStoreSettings);
-router.get("/pass/details", getClassTechPassDetails);
+router.get("/products", edgeCache({ maxAge: 30, sMaxAge: 180, staleWhileRevalidate: 1800 }), getStoreProducts);
+router.get("/products/:id", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getStoreProductById);
+router.get("/settings", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getStoreSettings);
+router.get("/pass/details", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getClassTechPassDetails);
 
 // ---------------- STUDENT PROTECTED STORE ROUTES ----------------
 router.get("/student/orders", studentAuth, getStudentOrders);

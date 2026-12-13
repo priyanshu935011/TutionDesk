@@ -107,6 +107,80 @@ export const clearCachePattern = async (pattern) => {
   }
 };
 
+// In-flight promise registry for Singleflight (request coalescing)
+const inFlightRequests = new Map();
+
+/**
+ * Stale-While-Revalidate + Singleflight cache helper (L1 RAM + L2 Upstash Redis).
+ * - If fresh cached value exists: returns immediately (<1 ms).
+ * - If stale cached value exists: returns stale data immediately and refreshes ONCE in background.
+ * - If cold miss: coalesces concurrent callers into a single fetcher promise.
+ */
+export const getOrSetSWR = async (
+  key,
+  fetcher,
+  { ttlSeconds = 120, staleSeconds = 600 } = {}
+) => {
+  try {
+    const cached = await getCache(key);
+    if (cached && cached.__swr === true) {
+      const isFresh = Date.now() < Number(cached.freshUntil || 0);
+      if (!isFresh && !inFlightRequests.has(key)) {
+        const bgRefresh = Promise.resolve()
+          .then(fetcher)
+          .then(async (freshVal) => {
+            if (freshVal !== undefined) {
+              await setCache(
+                key,
+                {
+                  __swr: true,
+                  data: freshVal,
+                  freshUntil: Date.now() + ttlSeconds * 1000,
+                },
+                staleSeconds
+              );
+            }
+            return freshVal;
+          })
+          .catch(() => cached.data)
+          .finally(() => {
+            inFlightRequests.delete(key);
+          });
+        inFlightRequests.set(key, bgRefresh);
+      }
+      return cached.data;
+    }
+  } catch (_) {}
+
+  if (inFlightRequests.has(key)) {
+    return inFlightRequests.get(key);
+  }
+
+  const promise = Promise.resolve()
+    .then(fetcher)
+    .then(async (freshVal) => {
+      if (freshVal !== undefined) {
+        await setCache(
+          key,
+          {
+            __swr: true,
+            data: freshVal,
+            freshUntil: Date.now() + ttlSeconds * 1000,
+          },
+          staleSeconds
+        );
+      }
+      return freshVal;
+    })
+    .finally(() => {
+      inFlightRequests.delete(key);
+    });
+
+  inFlightRequests.set(key, promise);
+  return promise;
+};
+
 export const flushMemoryCache = () => {
   memoryCache.clear();
+  inFlightRequests.clear();
 };

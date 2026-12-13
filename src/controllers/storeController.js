@@ -14,7 +14,7 @@ import SystemSetting from "../models/SystemSetting.js";
 import cloudinary from "../utils/cloudinary.js";
 import { getCashfreeConfig, checkCashfreeOrderStatus } from "./paymentController.js";
 import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
-import { clearCachePattern, deleteCache } from "../utils/cache.js";
+import { clearCachePattern, deleteCache, getOrSetSWR } from "../utils/cache.js";
 import {
   getStudentPassAccessState,
   getEffectivePurchasedProductIds,
@@ -1061,7 +1061,8 @@ export const getStudentPurchasedProductIds = async (req) => {
 
 export const getStoreProducts = async (req, res) => {
   try {
-    const { category, type, search, subject, topic, price, sort, page, limit, seed } = req.query;
+    const { category, type, search, subject, topic, price, sort, page, limit, seed, cursor } = req.query;
+    const cursorVal = cursor && String(cursor).trim() ? String(cursor).trim() : "";
 
     const requestedCategory =
       category &&
@@ -1181,7 +1182,14 @@ export const getStoreProducts = async (req, res) => {
           query = query.order("featured", { ascending: false }).order("created_at", { ascending: false });
         }
 
-        const { data: rows, count, error } = await query.range(from, to);
+        if (cursorVal && !useSeededShuffle && sortFilter === "newest") {
+          query = query.lt("created_at", cursorVal);
+        }
+
+        const { data: rows, count, error } =
+          cursorVal && !useSeededShuffle && sortFilter === "newest"
+            ? await query.limit(limitNum)
+            : await query.range(from, to);
         if (error) {
           throw new Error(error.message);
         }
@@ -1220,7 +1228,11 @@ export const getStoreProducts = async (req, res) => {
     const [activePass, purchasedSet, setting] = await Promise.all([
       getStudentActivePass(studentId),
       getStudentPurchasedProductIds(req),
-      SystemSetting.findOne({ key: "store_settings" }),
+      getOrSetSWR(
+        "store:settings:doc",
+        () => SystemSetting.findOne({ key: "store_settings" }),
+        { ttlSeconds: 300, staleSeconds: 3600 }
+      ),
     ]);
     const hasActivePass = !!activePass;
 
@@ -1262,12 +1274,14 @@ export const getStoreProducts = async (req, res) => {
     const savedPass = setting?.value?.classtechPass || {};
     const passConfig = { ...passDefaults, ...savedPass };
 
+    const lastFormatted = formattedProducts.length > 0 ? formattedProducts[formattedProducts.length - 1] : null;
     res.json({
       products: formattedProducts,
       total: totalCount,
       page: isPaginated ? pageNum : 1,
       limit: isPaginated ? limitNum : formattedProducts.length,
       hasMore,
+      nextCursor: hasMore && (lastFormatted?.createdAt || lastFormatted?.created_at) ? (lastFormatted.createdAt || lastFormatted.created_at) : null,
       categories: Array.from(categoriesSet),
       hasActivePass,
       studentPass: activePass || null,

@@ -2,6 +2,7 @@ import express from "express";
 import multer from "multer";
 import protect from "../middleware/authMiddleware.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
+import { edgeCache } from "../middleware/edgeCacheMiddleware.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";
 import {
   getCategories,
@@ -99,10 +100,10 @@ router.put("/folders/:id", updateFolder);
 router.delete("/folders/:id", deleteFolder);
 
 // Educator Library (Goal -> Subject -> Topic -> Paginated Tests + Add to My Tests)
-router.get("/library/goals", getEducatorLibraryGoals);
-router.get("/library/subjects", getEducatorLibrarySubjects);
-router.get("/library/topics", getEducatorLibraryTopics);
-router.get("/library/tests", getEducatorLibraryTests);
+router.get("/library/goals", edgeCache({ maxAge: 60, sMaxAge: 0, staleWhileRevalidate: 600, isPrivate: true }), getEducatorLibraryGoals);
+router.get("/library/subjects", edgeCache({ maxAge: 60, sMaxAge: 0, staleWhileRevalidate: 600, isPrivate: true }), getEducatorLibrarySubjects);
+router.get("/library/topics", edgeCache({ maxAge: 60, sMaxAge: 0, staleWhileRevalidate: 600, isPrivate: true }), getEducatorLibraryTopics);
+router.get("/library/tests", edgeCache({ maxAge: 20, sMaxAge: 0, staleWhileRevalidate: 300, isPrivate: true }), getEducatorLibraryTests);
 router.post("/library/add", addLibraryTestToMyTests);
 
 // Test Series CRUD

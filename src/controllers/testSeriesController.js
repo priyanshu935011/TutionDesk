@@ -17,7 +17,8 @@ import { isTeacherOfBatch } from "./teacherController.js";
 import { logTeacherActivity } from "../utils/teacherActivityLogger.js";
 import mongoose, { toValidUUID } from "../utils/supabaseModel.js";
 import { supabase } from "../utils/supabase.js";
-import { getCache, setCache, deleteCache, clearCachePattern } from "../utils/cache.js";
+import { getCache, setCache, deleteCache, clearCachePattern, getOrSetSWR } from "../utils/cache.js";
+import { queryPg } from "../config/pgPool.js";
 import { sendStudentNotification } from "../services/notificationService.js";
 import { autoIngestFromTestAttempt } from "../services/mistakeBookService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
@@ -2606,17 +2607,35 @@ export const getEducatorLibraryGoals = async (req, res) => {
       return res.json({ enabled: false, goals: [] });
     }
 
-    const rows = await fetchFreeLibraryProductColumn({ column: "category" });
-    const countMap = new Map();
-    for (const r of rows) {
-      const name = String(r.category || "").trim();
-      if (!name) continue;
-      countMap.set(name, (countMap.get(name) || 0) + 1);
-    }
-
-    const goals = Array.from(countMap.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const goals = await getOrSetSWR(
+      "educator:library:goals",
+      async () => {
+        const pgRes = await queryPg(
+          `SELECT TRIM(category) AS name, COUNT(*)::int AS count
+           FROM public.products
+           WHERE product_type = 'test_series'
+             AND status <> 'inactive'
+             AND (is_free = true OR price <= 0)
+             AND category IS NOT NULL AND TRIM(category) <> ''
+           GROUP BY TRIM(category)
+           ORDER BY TRIM(category) ASC`
+        );
+        if (pgRes && Array.isArray(pgRes.rows)) {
+          return pgRes.rows;
+        }
+        const rows = await fetchFreeLibraryProductColumn({ column: "category" });
+        const countMap = new Map();
+        for (const r of rows) {
+          const name = String(r.category || "").trim();
+          if (!name) continue;
+          countMap.set(name, (countMap.get(name) || 0) + 1);
+        }
+        return Array.from(countMap.entries())
+          .map(([name, count]) => ({ name, count }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      },
+      { ttlSeconds: 180, staleSeconds: 1800 }
+    );
 
     return res.json({ enabled: true, goals });
   } catch (error) {
@@ -2633,16 +2652,35 @@ export const getEducatorLibrarySubjects = async (req, res) => {
     const goal = String(req.query.goal || "").trim();
     if (!goal) return res.status(400).json({ message: "Goal is required" });
 
-    const rows = await fetchFreeLibraryProductColumn({ column: "subject", goal });
-    const countMap = new Map();
-    for (const r of rows) {
-      const name = String(r.subject || "").trim() || "General";
-      countMap.set(name, (countMap.get(name) || 0) + 1);
-    }
-
-    const subjects = Array.from(countMap.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const subjects = await getOrSetSWR(
+      `educator:library:subjects:${goal.toLowerCase()}`,
+      async () => {
+        const pgRes = await queryPg(
+          `SELECT COALESCE(NULLIF(TRIM(subject), ''), 'General') AS name, COUNT(*)::int AS count
+           FROM public.products
+           WHERE product_type = 'test_series'
+             AND status <> 'inactive'
+             AND (is_free = true OR price <= 0)
+             AND category ILIKE $1
+           GROUP BY COALESCE(NULLIF(TRIM(subject), ''), 'General')
+           ORDER BY name ASC`,
+          [goal]
+        );
+        if (pgRes && Array.isArray(pgRes.rows)) {
+          return pgRes.rows;
+        }
+        const rows = await fetchFreeLibraryProductColumn({ column: "subject", goal });
+        const countMap = new Map();
+        for (const r of rows) {
+          const name = String(r.subject || "").trim() || "General";
+          countMap.set(name, (countMap.get(name) || 0) + 1);
+        }
+        return Array.from(countMap.entries())
+          .map(([name, count]) => ({ name, count }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      },
+      { ttlSeconds: 180, staleSeconds: 1800 }
+    );
 
     return res.json({ enabled: true, goal, subjects });
   } catch (error) {
@@ -2662,16 +2700,36 @@ export const getEducatorLibraryTopics = async (req, res) => {
       return res.status(400).json({ message: "Goal and subject are required" });
     }
 
-    const rows = await fetchFreeLibraryProductColumn({ column: "topic", goal, subject });
-    const countMap = new Map();
-    for (const r of rows) {
-      const name = String(r.topic || "").trim() || "General";
-      countMap.set(name, (countMap.get(name) || 0) + 1);
-    }
-
-    const topics = Array.from(countMap.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const topics = await getOrSetSWR(
+      `educator:library:topics:${goal.toLowerCase()}:${subject.toLowerCase()}`,
+      async () => {
+        const pgRes = await queryPg(
+          `SELECT COALESCE(NULLIF(TRIM(topic), ''), 'General') AS name, COUNT(*)::int AS count
+           FROM public.products
+           WHERE product_type = 'test_series'
+             AND status <> 'inactive'
+             AND (is_free = true OR price <= 0)
+             AND category ILIKE $1
+             AND subject ILIKE $2
+           GROUP BY COALESCE(NULLIF(TRIM(topic), ''), 'General')
+           ORDER BY name ASC`,
+          [goal, subject]
+        );
+        if (pgRes && Array.isArray(pgRes.rows)) {
+          return pgRes.rows;
+        }
+        const rows = await fetchFreeLibraryProductColumn({ column: "topic", goal, subject });
+        const countMap = new Map();
+        for (const r of rows) {
+          const name = String(r.topic || "").trim() || "General";
+          countMap.set(name, (countMap.get(name) || 0) + 1);
+        }
+        return Array.from(countMap.entries())
+          .map(([name, count]) => ({ name, count }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      },
+      { ttlSeconds: 180, staleSeconds: 1800 }
+    );
 
     return res.json({ enabled: true, goal, subject, topics });
   } catch (error) {
@@ -2691,6 +2749,7 @@ export const getEducatorLibraryTests = async (req, res) => {
     const subject = String(req.query.subject || "").trim();
     const topic = String(req.query.topic || "").trim();
     const safeSearch = String(req.query.search || "").replace(/[%(),]/g, " ").trim();
+    const cursor = String(req.query.cursor || "").trim();
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 15));
     const offset = (page - 1) * limit;
@@ -2707,8 +2766,11 @@ export const getEducatorLibraryTests = async (req, res) => {
     if (subject) q = q.ilike("subject", subject);
     if (topic) q = q.ilike("topic", topic);
     if (safeSearch) q = q.ilike("title", `%${safeSearch}%`);
+    if (cursor) q = q.lt("created_at", cursor);
 
-    const { data: prodRows, error: prodErr, count } = await q.range(offset, offset + limit - 1);
+    const { data: prodRows, error: prodErr, count } = cursor
+      ? await q.limit(limit)
+      : await q.range(offset, offset + limit - 1);
     if (prodErr) throw prodErr;
 
     const seriesIds = [];
@@ -2781,13 +2843,16 @@ export const getEducatorLibraryTests = async (req, res) => {
     }
 
     const total = Number(count ?? tests.length);
+    const lastRow = prodRows && prodRows.length > 0 ? prodRows[prodRows.length - 1] : null;
+    const hasMore = cursor ? (prodRows?.length || 0) >= limit : offset + (prodRows?.length || 0) < total;
     return res.json({
       enabled: true,
       tests,
       total,
       page,
       limit,
-      hasMore: offset + (prodRows?.length || 0) < total,
+      hasMore,
+      nextCursor: hasMore && lastRow?.created_at ? lastRow.created_at : null,
     });
   } catch (error) {
     console.error("getEducatorLibraryTests error:", error);
