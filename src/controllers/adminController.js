@@ -182,6 +182,8 @@ const hydrateInstitute = async (institute, adminEmails = []) => {
   instObj.branding_enabled = instObj.brandingEnabled;
   instObj.logoUrl = institute.logoUrl ?? institute.logo_url ?? "";
   instObj.logo_url = instObj.logoUrl;
+  instObj.themeColor = institute.themeColor || institute.theme_color || "#4C3FBE";
+  instObj.theme_color = instObj.themeColor;
 
   return {
     ...instObj,
@@ -625,7 +627,8 @@ export const createInstitute = async (req, res) => {
       branding_enabled: Boolean(brandingEnabled),
       logoUrl: logoUrl || null,
       logo_url: logoUrl || null,
-      themeColor: themeColor || "#6366f1",
+      themeColor: themeColor || "#4C3FBE",
+      theme_color: themeColor || "#4C3FBE",
       allowedFeatures: allowedFeatures || ["attendance", "notes", "marks", "tests", "whatsapp", "finances", "upi"],
       testSeriesFeatureEnabled: testSeriesFeatureEnabled !== undefined ? Boolean(testSeriesFeatureEnabled) : (allowedFeatures?.includes("test_series") || false),
       allowedTestSeriesCategories: Array.isArray(allowedTestSeriesCategories) ? allowedTestSeriesCategories : [],
@@ -811,7 +814,7 @@ export const updateInstitute = async (req, res) => {
       institute.recorded_lectures_feature_enabled = Boolean(req.body.recorded_lectures_feature_enabled);
     }
     if (releaseVideosFeatureEnabled !== undefined) institute.releaseVideosFeatureEnabled = Boolean(releaseVideosFeatureEnabled);
-    if (brandingEnabled !== undefined || logoUrl !== undefined) {
+    if (brandingEnabled !== undefined || logoUrl !== undefined || themeColor !== undefined) {
       const sbBrandingUpdate = {};
       if (brandingEnabled !== undefined) {
         institute.brandingEnabled = Boolean(brandingEnabled);
@@ -822,6 +825,12 @@ export const updateInstitute = async (req, res) => {
         institute.logoUrl = logoUrl || "";
         institute.logo_url = logoUrl || "";
         sbBrandingUpdate.logo_url = logoUrl || "";
+      }
+      if (themeColor !== undefined) {
+        const resolvedColor = themeColor || "#4C3FBE";
+        institute.themeColor = resolvedColor;
+        institute.theme_color = resolvedColor;
+        sbBrandingUpdate.theme_color = resolvedColor;
       }
       try {
         const sbRow = await getSupabaseInstituteRow(String(req.params.id));
@@ -839,12 +848,12 @@ export const updateInstitute = async (req, res) => {
             ...(instMeta[instKey] || {}),
             ...(brandingEnabled !== undefined ? { brandingEnabled: Boolean(brandingEnabled) } : {}),
             ...(logoUrl !== undefined ? { logoUrl: logoUrl || "" } : {}),
+            ...(themeColor !== undefined ? { themeColor: themeColor || "#4C3FBE" } : {}),
           };
           writeInstitutesMetadata(instMeta);
         }
       } catch (_) {}
     }
-    if (themeColor !== undefined) institute.themeColor = themeColor;
     if (allowedFeatures !== undefined) institute.allowedFeatures = allowedFeatures;
     if (testSeriesFeatureEnabled !== undefined) {
       institute.testSeriesFeatureEnabled = Boolean(testSeriesFeatureEnabled);

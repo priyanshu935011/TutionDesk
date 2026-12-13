@@ -999,7 +999,7 @@ class SupabaseDocument {
       this.branding_enabled = this.brandingEnabled;
       this.themeColor = (data.theme_color !== undefined && data.theme_color !== null && data.theme_color !== "")
         ? data.theme_color
-        : (meta.themeColor ?? this.themeColor ?? "#6366f1");
+        : (meta.themeColor ?? this.themeColor ?? "#4C3FBE");
       this.theme_color = this.themeColor;
       this.logoUrl = (data.logo_url !== undefined && data.logo_url !== null)
         ? data.logo_url
