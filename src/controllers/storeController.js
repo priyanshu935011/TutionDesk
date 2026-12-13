@@ -1296,39 +1296,82 @@ export const getStoreProducts = async (req, res) => {
 export const getStoreProductById = async (req, res) => {
   try {
     const { id } = req.params;
-    const product = await Product.findById(id);
-    if (!product || product.status === "archived") {
+    const studentId = getStudentIdFromReq(req);
+
+    // Run cached static product + lightweight attached test series in parallel with user state & cached store settings
+    const [staticBundle, activePass, purchasedSet, setting] = await Promise.all([
+      getOrSetSWR(
+        `store:product:detail:${id}`,
+        async () => {
+          const { data: prodRow, error: prodErr } = await supabase
+            .from("products")
+            .select("*")
+            .eq("id", id)
+            .maybeSingle();
+
+          let productDoc = prodRow ? mapSupabaseProductRow(prodRow) : null;
+          if (!productDoc && !prodErr) {
+            productDoc = await Product.findById(id);
+          }
+          if (!productDoc || productDoc.status === "archived") {
+            return null;
+          }
+
+          const pObj = typeof productDoc.toObject === "function" ? productDoc.toObject() : { ...productDoc };
+          const cleanTestSeriesIds = extractCleanIds(pObj.testSeriesIds || pObj.test_series_ids);
+
+          // Lightweight column select ONLY — never fetch heavy `questions` JSONB
+          let attachedTestSeries = [];
+          if (cleanTestSeriesIds.length > 0) {
+            const { data: tsRows } = await supabase
+              .from("test_series")
+              .select("id, title, category, total_marks, duration_minutes, difficulty")
+              .in("id", cleanTestSeriesIds);
+            attachedTestSeries = (tsRows || []).map((r) => ({
+              _id: r.id,
+              id: r.id,
+              title: r.title || "",
+              category: r.category || "General",
+              totalMarks: r.total_marks ?? 100,
+              durationMinutes: r.duration_minutes ?? 60,
+              difficulty: r.difficulty || "Medium",
+            }));
+          }
+
+          pObj.difficulty =
+            inferProductDifficulty(pObj) ||
+            inferProductDifficulty({ difficulty: attachedTestSeries?.[0]?.difficulty, title: attachedTestSeries?.[0]?.title });
+          pObj.allowPreview = pObj.allowPreview === true || pObj.allow_preview === true;
+          pObj.previewPages = String(pObj.previewPages ?? pObj.preview_pages ?? "").trim();
+          pObj.thumbnail = optimizeCloudinaryUrl(pObj.thumbnail);
+          if (Array.isArray(pObj.images)) {
+            pObj.images = pObj.images.map(optimizeCloudinaryUrl);
+          }
+
+          return { product: pObj, attachedTestSeries };
+        },
+        { ttlSeconds: 300, staleSeconds: 3600 }
+      ),
+      getStudentActivePass(studentId),
+      getStudentPurchasedProductIds(req),
+      getOrSetSWR(
+        "store:settings:doc",
+        () => SystemSetting.findOne({ key: "store_settings" }),
+        { ttlSeconds: 300, staleSeconds: 3600 }
+      ),
+    ]);
+
+    if (!staticBundle || !staticBundle.product) {
       return res.status(404).json({ message: "Product not found" });
     }
 
-    // If product contains test series IDs, load their titles and question counts for clarity
-    let attachedTestSeries = [];
-    const cleanTestSeriesIds = extractCleanIds(product.testSeriesIds || product.test_series_ids);
-    if (cleanTestSeriesIds.length > 0) {
-      attachedTestSeries = await TestSeries.find({
-        _id: { $in: cleanTestSeriesIds },
-      }).select("title category totalMarks durationMinutes difficulty");
-    }
-
-    const studentId = getStudentIdFromReq(req);
-    const activePass = await getStudentActivePass(studentId);
     const hasActivePass = !!activePass;
+    const pidStr = String(staticBundle.product._id || staticBundle.product.id || "");
+    const pObj = {
+      ...staticBundle.product,
+      isPurchased: purchasedSet.has(pidStr),
+    };
 
-    const purchasedSet = await getStudentPurchasedProductIds(req);
-    const pObj = typeof product.toObject === "function" ? product.toObject() : { ...product };
-    const pidStr = String(pObj._id || pObj.id || "");
-    pObj.difficulty =
-      inferProductDifficulty(pObj) ||
-      inferProductDifficulty({ difficulty: attachedTestSeries?.[0]?.difficulty, title: attachedTestSeries?.[0]?.title });
-    pObj.isPurchased = purchasedSet.has(pidStr);
-    pObj.allowPreview = pObj.allowPreview === true || pObj.allow_preview === true;
-    pObj.previewPages = String(pObj.previewPages ?? pObj.preview_pages ?? "").trim();
-    pObj.thumbnail = optimizeCloudinaryUrl(pObj.thumbnail);
-    if (Array.isArray(pObj.images)) {
-      pObj.images = pObj.images.map(optimizeCloudinaryUrl);
-    }
-
-    const setting = await SystemSetting.findOne({ key: "store_settings" });
     const passDefaults = {
       isEnabled: true,
       title: "ClassTech All-Access Pass",
@@ -1350,7 +1393,7 @@ export const getStoreProductById = async (req, res) => {
 
     res.json({
       product: pObj,
-      attachedTestSeries,
+      attachedTestSeries: staticBundle.attachedTestSeries,
       hasActivePass,
       studentPass: activePass || null,
       classtechPass: passConfig,

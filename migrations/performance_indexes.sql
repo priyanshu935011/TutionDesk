@@ -36,8 +36,8 @@ CREATE INDEX IF NOT EXISTS idx_test_series_title_trgm
   ON public.test_series USING gin (title gin_trgm_ops);
 
 -- 4. Institute Test Series Access: instant lookup of added Library tests & batch assignments
-CREATE INDEX IF NOT EXISTS idx_inst_ts_access_inst_ts
-  ON public.institute_test_series_access (institute_id, test_series_id);
+CREATE INDEX IF NOT EXISTS idx_inst_ts_inst_ts
+  ON public.institute_test_series (institute_id, test_series_id);
 
 -- 5. Students: fast institute & global search by name / phone
 CREATE INDEX IF NOT EXISTS idx_students_name_trgm
