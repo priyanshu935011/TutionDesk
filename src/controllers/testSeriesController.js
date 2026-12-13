@@ -974,6 +974,25 @@ export const getTestSeriesList = async (req, res) => {
       });
     }
 
+    // Attach institute access info first so added Library tests are included in My Tests
+    const accessRecords = await InstituteTestSeriesAccess.find({
+      $or: [
+        { institute: instStr },
+        { institute_id: instStr },
+        { institute: instUuid },
+        { institute_id: instUuid },
+      ],
+    });
+    const accessMap = new Map();
+    const addedLibraryIds = [];
+    accessRecords.forEach((acc) => {
+      const seriesId = String(acc.test_series_id || acc.testSeries || acc.test_series || "").trim();
+      if (seriesId) {
+        accessMap.set(seriesId, acc);
+        addedLibraryIds.push(seriesId);
+      }
+    });
+
     const allowedSeriesIds = Array.isArray(institute?.allowedTestSeries)
       ? institute.allowedTestSeries.map(String).filter(Boolean)
       : [];
@@ -981,30 +1000,46 @@ export const getTestSeriesList = async (req, res) => {
       ? institute.allowedTestSeriesCategories
       : [];
 
-    let globalTestCondition;
-    if (allowedSeriesIds.length > 0) {
+    const combinedAllowedIds = Array.from(new Set([...allowedSeriesIds, ...addedLibraryIds]));
+
+    let globalTestCondition = null;
+    if (combinedAllowedIds.length > 0 && req.query.onlyMyTests === "true") {
       globalTestCondition = {
         isGlobal: true,
-        _id: { $in: allowedSeriesIds },
+        _id: { $in: combinedAllowedIds },
+      };
+    } else if (req.query.onlyMyTests === "true") {
+      globalTestCondition = null;
+    } else if (combinedAllowedIds.length > 0 && allowedSeriesIds.length > 0) {
+      globalTestCondition = {
+        isGlobal: true,
+        _id: { $in: combinedAllowedIds },
       };
     } else if (allowedCategories.length > 0) {
       globalTestCondition = {
-        isGlobal: true,
-        category: { $in: allowedCategories },
-        isLocked: { $ne: true }, // Only unlocked test series for allowed institute categories
+        $or: [
+          { isGlobal: true, category: { $in: allowedCategories }, isLocked: { $ne: true } },
+          ...(addedLibraryIds.length > 0 ? [{ isGlobal: true, _id: { $in: addedLibraryIds } }] : []),
+        ],
       };
-    } else {
+    } else if (addedLibraryIds.length > 0) {
       globalTestCondition = {
         isGlobal: true,
-        isLocked: { $ne: true },
+        _id: { $in: addedLibraryIds },
       };
+    } else {
+      globalTestCondition = null;
     }
 
-    // Query global tests
-    const globalQuery = { ...globalTestCondition };
-    if (folder) globalQuery.folder = folder;
-    if (category) globalQuery.category = category;
-    if (search) globalQuery.title = { $regex: search, $options: "i" };
+    // Query global tests (only institute's added/allowed tests — full catalog is browsed via Library tab)
+    let globalTests = [];
+    if (globalTestCondition) {
+      const globalQuery = { ...globalTestCondition };
+      if (folder) globalQuery.folder = folder;
+      if (category && category !== "All") globalQuery.category = category;
+      if (search) globalQuery.title = { $regex: search, $options: "i" };
+      globalTests = await TestSeries.find(globalQuery).sort({ createdAt: -1 });
+    }
 
     // Query custom tests for this institute or created by this teacher
     const customQuery = {
@@ -1020,15 +1055,12 @@ export const getTestSeriesList = async (req, res) => {
       ],
     };
     if (folder) customQuery.folder = folder;
-    if (category) customQuery.category = category;
+    if (category && category !== "All") customQuery.category = category;
     if (search) customQuery.title = { $regex: search, $options: "i" };
 
-    const [globalTests, customTests] = await Promise.all([
-      TestSeries.find(globalQuery).sort({ createdAt: -1 }),
-      TestSeries.find(customQuery).sort({ createdAt: -1 }),
-    ]);
+    const customTests = await TestSeries.find(customQuery).sort({ createdAt: -1 });
 
-    // Combine custom tests (top) and global tests (deduplicated)
+    // Combine custom tests (top) and added/allowed global tests (deduplicated)
     const testMap = new Map();
     for (const t of customTests) {
       const idStr = String(t._id || t.id);
@@ -1039,21 +1071,6 @@ export const getTestSeriesList = async (req, res) => {
       if (idStr && !testMap.has(idStr)) testMap.set(idStr, t);
     }
     const tests = Array.from(testMap.values());
-
-    // Attach institute access info (isEnabled & assignedBatches)
-    const accessRecords = await InstituteTestSeriesAccess.find({
-      $or: [
-        { institute: instStr },
-        { institute_id: instStr },
-        { institute: instUuid },
-        { institute_id: instUuid },
-      ],
-    });
-    const accessMap = new Map();
-    accessRecords.forEach((acc) => {
-      const seriesId = String(acc.test_series_id || acc.testSeries || acc.test_series || "");
-      if (seriesId) accessMap.set(seriesId, acc);
-    });
 
     let hiredTeacherMap = {};
     if (instStr) {
@@ -1115,10 +1132,28 @@ export const getTestSeriesList = async (req, res) => {
       } catch (_) {}
     }
 
+    if (isPaginated) {
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+      const offset = (page - 1) * limit;
+      const paged = finalTests.slice(offset, offset + limit);
+      return res.json({
+        enabled: true,
+        allowedCategories,
+        testSeries: paged,
+        total: finalTests.length,
+        page,
+        limit,
+        hasMore: offset + paged.length < finalTests.length,
+      });
+    }
+
     res.json({
       enabled: true,
       allowedCategories,
       testSeries: finalTests,
+      total: finalTests.length,
+      hasMore: false,
     });
   } catch (error) {
     console.error("Error fetching test series:", error);
@@ -1428,16 +1463,18 @@ export const assignTestSeries = async (req, res) => {
       testSeries: id,
     });
 
+    const resolvedEnabled = isEnabled !== undefined ? Boolean(isEnabled) : true;
+
     if (!access) {
       access = new InstituteTestSeriesAccess({
         institute: instituteId,
         testSeries: id,
-        isEnabled: Boolean(isEnabled),
+        isEnabled: resolvedEnabled,
         assignedBatches: Array.isArray(assignedBatches) ? assignedBatches : [],
         assignedBy: req.user?._id,
       });
     } else {
-      if (isEnabled !== undefined) access.isEnabled = Boolean(isEnabled);
+      access.isEnabled = resolvedEnabled;
       if (assignedBatches !== undefined) {
         access.assignedBatches = Array.isArray(assignedBatches) ? assignedBatches : [];
       }
@@ -2521,5 +2558,292 @@ Make sure every question has 4 options (or 2 for boolean), correct answers ident
     return res.status(500).json({
       message: err.message || "Failed to convert PDF into test series",
     });
+  }
+};
+
+// ---------------- EDUCATOR TEST SERIES LIBRARY (GOAL -> SUBJECT -> TOPIC -> PAGINATED TESTS) ----------------
+
+const checkEducatorLibraryAccess = async (req) => {
+  const isSuperAdmin = req.user?.role === "super_admin" || req.user?.role === "tech_admin";
+  if (isSuperAdmin) return { enabled: true, instituteId: null };
+  const instituteId = req.user?.institute?._id || req.user?.institute || req.instituteId;
+  if (!instituteId) return { enabled: false, instituteId: null };
+  const institute = await Institute.findById(instituteId);
+  const isEnabled =
+    institute?.testSeriesFeatureEnabled === true ||
+    (Array.isArray(institute?.allowedFeatures) && institute.allowedFeatures.includes("test_series"));
+  return { enabled: Boolean(isEnabled), instituteId: String(instituteId) };
+};
+
+const fetchFreeLibraryProductColumn = async ({ column, goal, subject }) => {
+  const rows = [];
+  const pageSize = 1000;
+  for (let offset = 0; offset < 5000; offset += pageSize) {
+    let q = supabase
+      .from("products")
+      .select(column)
+      .eq("product_type", "test_series")
+      .or("is_free.eq.true,price.lte.0")
+      .neq("status", "inactive")
+      .range(offset, offset + pageSize - 1);
+
+    if (goal) q = q.ilike("category", String(goal).trim());
+    if (subject) q = q.ilike("subject", String(subject).trim());
+
+    const { data, error } = await q;
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return rows;
+};
+
+export const getEducatorLibraryGoals = async (req, res) => {
+  try {
+    const { enabled } = await checkEducatorLibraryAccess(req);
+    if (!enabled) {
+      return res.json({ enabled: false, goals: [] });
+    }
+
+    const rows = await fetchFreeLibraryProductColumn({ column: "category" });
+    const countMap = new Map();
+    for (const r of rows) {
+      const name = String(r.category || "").trim();
+      if (!name) continue;
+      countMap.set(name, (countMap.get(name) || 0) + 1);
+    }
+
+    const goals = Array.from(countMap.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    return res.json({ enabled: true, goals });
+  } catch (error) {
+    console.error("getEducatorLibraryGoals error:", error);
+    return res.status(500).json({ message: "Failed to load library goals" });
+  }
+};
+
+export const getEducatorLibrarySubjects = async (req, res) => {
+  try {
+    const { enabled } = await checkEducatorLibraryAccess(req);
+    if (!enabled) return res.json({ enabled: false, subjects: [] });
+
+    const goal = String(req.query.goal || "").trim();
+    if (!goal) return res.status(400).json({ message: "Goal is required" });
+
+    const rows = await fetchFreeLibraryProductColumn({ column: "subject", goal });
+    const countMap = new Map();
+    for (const r of rows) {
+      const name = String(r.subject || "").trim() || "General";
+      countMap.set(name, (countMap.get(name) || 0) + 1);
+    }
+
+    const subjects = Array.from(countMap.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    return res.json({ enabled: true, goal, subjects });
+  } catch (error) {
+    console.error("getEducatorLibrarySubjects error:", error);
+    return res.status(500).json({ message: "Failed to load library subjects" });
+  }
+};
+
+export const getEducatorLibraryTopics = async (req, res) => {
+  try {
+    const { enabled } = await checkEducatorLibraryAccess(req);
+    if (!enabled) return res.json({ enabled: false, topics: [] });
+
+    const goal = String(req.query.goal || "").trim();
+    const subject = String(req.query.subject || "").trim();
+    if (!goal || !subject) {
+      return res.status(400).json({ message: "Goal and subject are required" });
+    }
+
+    const rows = await fetchFreeLibraryProductColumn({ column: "topic", goal, subject });
+    const countMap = new Map();
+    for (const r of rows) {
+      const name = String(r.topic || "").trim() || "General";
+      countMap.set(name, (countMap.get(name) || 0) + 1);
+    }
+
+    const topics = Array.from(countMap.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    return res.json({ enabled: true, goal, subject, topics });
+  } catch (error) {
+    console.error("getEducatorLibraryTopics error:", error);
+    return res.status(500).json({ message: "Failed to load library topics" });
+  }
+};
+
+export const getEducatorLibraryTests = async (req, res) => {
+  try {
+    const { enabled, instituteId } = await checkEducatorLibraryAccess(req);
+    if (!enabled) {
+      return res.json({ enabled: false, tests: [], total: 0, page: 1, limit: 15, hasMore: false });
+    }
+
+    const goal = String(req.query.goal || "").trim();
+    const subject = String(req.query.subject || "").trim();
+    const topic = String(req.query.topic || "").trim();
+    const safeSearch = String(req.query.search || "").replace(/[%(),]/g, " ").trim();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 15));
+    const offset = (page - 1) * limit;
+
+    let q = supabase
+      .from("products")
+      .select("id, title, description, category, subject, topic, test_series_ids, created_at", { count: "exact" })
+      .eq("product_type", "test_series")
+      .or("is_free.eq.true,price.lte.0")
+      .neq("status", "inactive")
+      .order("created_at", { ascending: false });
+
+    if (goal) q = q.ilike("category", goal);
+    if (subject) q = q.ilike("subject", subject);
+    if (topic) q = q.ilike("topic", topic);
+    if (safeSearch) q = q.ilike("title", `%${safeSearch}%`);
+
+    const { data: prodRows, error: prodErr, count } = await q.range(offset, offset + limit - 1);
+    if (prodErr) throw prodErr;
+
+    const seriesIds = [];
+    for (const p of prodRows || []) {
+      const ids = Array.isArray(p.test_series_ids) ? p.test_series_ids : [];
+      if (ids.length > 0 && ids[0]) seriesIds.push(String(ids[0]));
+    }
+    const uniqueSeriesIds = Array.from(new Set(seriesIds));
+
+    // Fetch lightweight metadata for just this page's test_series IDs
+    const tsMap = new Map();
+    if (uniqueSeriesIds.length > 0) {
+      const { data: tsRows } = await supabase
+        .from("test_series")
+        .select("id, title, description, category, subject, topic, difficulty, duration_minutes, total_marks, passing_marks")
+        .in("id", uniqueSeriesIds);
+      for (const t of tsRows || []) {
+        tsMap.set(String(t.id), t);
+      }
+    }
+
+    // Check which of these test_series are already added to this institute's My Tests
+    const accessMap = new Map();
+    if (instituteId && uniqueSeriesIds.length > 0) {
+      const instUuid = toValidUUID(instituteId);
+      const accessRecords = await InstituteTestSeriesAccess.find({
+        $or: [
+          { institute: instituteId },
+          { institute_id: instituteId },
+          ...(instUuid ? [{ institute: instUuid }, { institute_id: instUuid }] : []),
+        ],
+      });
+      for (const acc of accessRecords) {
+        const sId = String(acc.test_series_id || acc.testSeries || acc.test_series || "").trim();
+        if (sId) accessMap.set(sId, acc);
+      }
+    }
+
+    const tests = [];
+    const seenIds = new Set();
+    for (const p of prodRows || []) {
+      const ids = Array.isArray(p.test_series_ids) ? p.test_series_ids : [];
+      const tsId = ids.length > 0 ? String(ids[0]) : null;
+      if (!tsId || seenIds.has(tsId)) continue;
+      seenIds.add(tsId);
+
+      const ts = tsMap.get(tsId);
+      const acc = accessMap.get(tsId);
+      tests.push({
+        _id: tsId,
+        id: tsId,
+        title: ts?.title || p.title || "Practice Test",
+        description: ts?.description || p.description || "",
+        category: ts?.category || p.category || goal || "General",
+        subject: ts?.subject || p.subject || subject || "General",
+        topic: ts?.topic || p.topic || topic || "General",
+        difficulty: ts?.difficulty || "Medium",
+        durationMinutes: ts?.duration_minutes ?? 30,
+        totalMarks: ts?.total_marks ?? 100,
+        passingMarks: ts?.passing_marks ?? 40,
+        isGlobal: true,
+        isAdded: Boolean(acc),
+        access: acc
+          ? {
+              isEnabled: acc.isEnabled ?? acc.is_enabled ?? true,
+              assignedBatches: acc.assignedBatches ?? acc.assigned_batches ?? [],
+            }
+          : { isEnabled: true, assignedBatches: [] },
+      });
+    }
+
+    const total = Number(count ?? tests.length);
+    return res.json({
+      enabled: true,
+      tests,
+      total,
+      page,
+      limit,
+      hasMore: offset + (prodRows?.length || 0) < total,
+    });
+  } catch (error) {
+    console.error("getEducatorLibraryTests error:", error);
+    return res.status(500).json({ message: "Failed to load library test series" });
+  }
+};
+
+export const addLibraryTestToMyTests = async (req, res) => {
+  try {
+    const { enabled, instituteId } = await checkEducatorLibraryAccess(req);
+    if (!enabled || !instituteId) {
+      return res.status(403).json({ message: "Test Series feature is not enabled for your institute." });
+    }
+
+    const testSeriesId = String(req.body?.testSeriesId || req.params?.id || "").trim();
+    if (!testSeriesId) {
+      return res.status(400).json({ message: "testSeriesId is required" });
+    }
+
+    const instUuid = toValidUUID(instituteId);
+    let access = await InstituteTestSeriesAccess.findOne({
+      $or: [
+        { institute: instituteId, testSeries: testSeriesId },
+        { institute_id: instituteId, test_series_id: testSeriesId },
+        ...(instUuid ? [{ institute: instUuid, testSeries: testSeriesId }, { institute_id: instUuid, test_series_id: testSeriesId }] : []),
+      ],
+    });
+
+    if (!access) {
+      access = new InstituteTestSeriesAccess({
+        institute: instituteId,
+        testSeries: testSeriesId,
+        isEnabled: true,
+        assignedBatches: [],
+        assignedBy: req.user?._id,
+      });
+      await access.save();
+    } else if (access.isEnabled === false) {
+      access.isEnabled = true;
+      await access.save();
+    }
+
+    try {
+      await clearCachePattern("student:test_series:*");
+    } catch (_) {}
+
+    return res.json({
+      added: true,
+      testSeriesId,
+      access: {
+        isEnabled: true,
+        assignedBatches: access.assignedBatches ?? access.assigned_batches ?? [],
+      },
+    });
+  } catch (error) {
+    console.error("addLibraryTestToMyTests error:", error);
+    return res.status(500).json({ message: "Failed to add test series to My Tests" });
   }
 };

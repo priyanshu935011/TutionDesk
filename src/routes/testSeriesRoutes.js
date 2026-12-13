@@ -31,6 +31,11 @@ import {
   getStudentAttemptResult,
   analyzeStudentTestAttempt,
   convertPdfToTestSeries,
+  getEducatorLibraryGoals,
+  getEducatorLibrarySubjects,
+  getEducatorLibraryTopics,
+  getEducatorLibraryTests,
+  addLibraryTestToMyTests,
 } from "../controllers/testSeriesController.js";
 
 const upload = multer({
@@ -92,6 +97,13 @@ router.get("/folders", getFolders);
 router.post("/folders", createFolder);
 router.put("/folders/:id", updateFolder);
 router.delete("/folders/:id", deleteFolder);
+
+// Educator Library (Goal -> Subject -> Topic -> Paginated Tests + Add to My Tests)
+router.get("/library/goals", getEducatorLibraryGoals);
+router.get("/library/subjects", getEducatorLibrarySubjects);
+router.get("/library/topics", getEducatorLibraryTopics);
+router.get("/library/tests", getEducatorLibraryTests);
+router.post("/library/add", addLibraryTestToMyTests);
 
 // Test Series CRUD
 router.get("/", getTestSeriesList);
