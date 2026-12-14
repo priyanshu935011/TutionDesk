@@ -79,6 +79,103 @@ const saveBanRegistry = async (registry) => {
 };
 
 /**
+ * Remove all ban registry entries matching any of the given IDs, phones, or emails.
+ * Called automatically when a student/user account is deleted so they can sign up fresh.
+ */
+export const clearBanRegistryEntries = async ({
+  ids = [],
+  phones = [],
+  emails = [],
+} = {}) => {
+  try {
+    const registry = await loadBanRegistry(true);
+    const cleanIds = new Set(ids.map((id) => String(id || "").trim()).filter(Boolean));
+    const cleanPhones = new Set(phones.map((p) => normalizePhone10(p)).filter((p) => p.length >= 10));
+    const cleanEmails = new Set(emails.map((e) => normalizeEmail(e)).filter((e) => e.includes("@")));
+
+    let changed = false;
+
+    for (const id of cleanIds) {
+      if (registry.byId[id]) {
+        const entry = registry.byId[id];
+        if (entry?.phone) cleanPhones.add(normalizePhone10(entry.phone));
+        if (entry?.email) cleanEmails.add(normalizeEmail(entry.email));
+        delete registry.byId[id];
+        changed = true;
+      }
+    }
+
+    for (const p of cleanPhones) {
+      if (registry.byPhone[p]) {
+        delete registry.byPhone[p];
+        changed = true;
+      }
+    }
+
+    for (const e of cleanEmails) {
+      if (registry.byEmail[e]) {
+        delete registry.byEmail[e];
+        changed = true;
+      }
+    }
+
+    // Also remove any byId entries whose embedded phone/email matches the deleted user
+    for (const [id, entry] of Object.entries(registry.byId)) {
+      const entryPhone = normalizePhone10(entry?.phone || "");
+      const entryEmail = normalizeEmail(entry?.email || "");
+      if (
+        (entryPhone.length >= 10 && cleanPhones.has(entryPhone)) ||
+        (entryEmail.includes("@") && cleanEmails.has(entryEmail))
+      ) {
+        delete registry.byId[id];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await saveBanRegistry(registry);
+    }
+    return changed;
+  } catch (_) {
+    return false;
+  }
+};
+
+/**
+ * Check if any active account currently exists in students or users for a given phone/email.
+ * Used to auto-purge orphaned ban entries left behind if a banned account was deleted.
+ */
+const accountExistsForContact = async ({ phone = "", email = "" } = {}) => {
+  const cleanPhone = normalizePhone10(phone);
+  const cleanEmail = normalizeEmail(email);
+  try {
+    if (cleanPhone.length >= 10) {
+      const variants = [cleanPhone, `+91${cleanPhone}`, `91${cleanPhone}`];
+      const [studentRes, userRes] = await Promise.all([
+        supabase.from("students").select("id").in("phone", variants).limit(1),
+        supabase.from("users").select("id").in("phone", variants).limit(1),
+      ]);
+      if ((studentRes.data && studentRes.data.length > 0) || (userRes.data && userRes.data.length > 0)) {
+        return true;
+      }
+    }
+    if (cleanEmail.includes("@")) {
+      const [studentRes, userRes] = await Promise.all([
+        supabase.from("students").select("id").ilike("email", cleanEmail).limit(1),
+        supabase.from("users").select("id").ilike("email", cleanEmail).limit(1),
+      ]);
+      if ((studentRes.data && studentRes.data.length > 0) || (userRes.data && userRes.data.length > 0)) {
+        return true;
+      }
+    }
+  } catch (_) {
+    // If DB check fails, fail-safe by treating as existing so active bans aren't accidentally dropped
+    return true;
+  }
+  return false;
+};
+
+/**
  * Check if an account (by userId, studentId, phone, or email) is currently banned/restricted.
  */
 export const checkAccountBanStatus = async ({
@@ -135,6 +232,12 @@ export const checkAccountBanStatus = async ({
 
   for (const p of phonesToCheck) {
     if (registry.byPhone[p]) {
+      const hasLiveDoc = Boolean(userDoc || studentDoc) || (await accountExistsForContact({ phone: p }));
+      if (!hasLiveDoc) {
+        // Account was deleted after being banned — purge orphaned ban entry so user can sign up fresh
+        await clearBanRegistryEntries({ phones: [p] });
+        continue;
+      }
       const entry = registry.byPhone[p];
       return {
         isBanned: true,
@@ -154,6 +257,11 @@ export const checkAccountBanStatus = async ({
 
   for (const e of emailsToCheck) {
     if (registry.byEmail[e]) {
+      const hasLiveDoc = Boolean(userDoc || studentDoc) || (await accountExistsForContact({ email: e }));
+      if (!hasLiveDoc) {
+        await clearBanRegistryEntries({ emails: [e] });
+        continue;
+      }
       const entry = registry.byEmail[e];
       return {
         isBanned: true,

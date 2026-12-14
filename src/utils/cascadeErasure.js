@@ -29,6 +29,7 @@ import DataAccessLog from "../models/DataAccessLog.js";
 import DirectRegistration from "../models/DirectRegistration.js";
 import StudentPass from "../models/StudentPass.js";
 import { invalidateStudentPassCaches } from "../services/passAccessService.js";
+import { clearBanRegistryEntries } from "../services/banService.js";
 import cloudinary from "./cloudinary.js";
 import { supabase } from "./supabase.js";
 import { clearCachePattern, deleteCache } from "./cache.js";
@@ -99,6 +100,13 @@ export async function cascadeDeleteStudent({
     await supabase.from("students").delete().eq("id", sId);
   } catch (_) {}
   purgeStudentMetadataEntry(sId);
+
+  // 1a. Remove any ban registry entries for this student so they can sign up fresh after deletion
+  await clearBanRegistryEntries({
+    ids: [sId],
+    phones: [phone, parentPhone],
+    emails: [email],
+  }).catch(() => {});
 
   // 1b. Delete associated student User account (role=student) and DirectRegistration records
   //     so re-registration starts completely fresh with onboarding and zero leftover premium status
@@ -275,7 +283,13 @@ export async function cascadeDeleteEducatorOrInstitute({
   const instId = String(instituteId || "").trim();
 
   if (role === "teacher" && uId) {
+    const teacherDoc = await User.findById(uId).catch(() => null);
     await User.findByIdAndDelete(uId).catch(() => null);
+    await clearBanRegistryEntries({
+      ids: [uId],
+      phones: [teacherDoc?.phone || ""],
+      emails: [teacherDoc?.email || ""],
+    }).catch(() => {});
     await Batch.updateMany({ teacher: uId }, { $set: { teacher: null } }).catch(() => {});
     await StaffAttendance.deleteMany({ teacher: uId }).catch(() => {});
     await AiUsageLog.deleteMany({ userId: uId }).catch(() => {});
