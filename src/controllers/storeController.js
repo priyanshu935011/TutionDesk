@@ -1164,9 +1164,16 @@ export const getStoreProducts = async (req, res) => {
         }
       }
 
-      if (knownTotal === null || pageNum <= Math.max(1, Math.ceil(knownTotal / limitNum))) {
+      const canCacheTopicQuery =
+        !searchFilter && !useSeededShuffle && !cursorVal && (Boolean(topicFilter) || Boolean(subjectFilter));
+
+      const executePaginatedQuery = async () => {
+        let localFrom = from;
+        let localTo = to;
+        let localKnownTotal = knownTotal;
+
         let query = applyProductFilters(
-          supabase.from("products").select("*", { count: knownTotal === null ? "exact" : undefined })
+          supabase.from("products").select("*", { count: localKnownTotal === null ? "exact" : undefined })
         );
 
         if (sortFilter === "price_asc") {
@@ -1186,18 +1193,59 @@ export const getStoreProducts = async (req, res) => {
           query = query.lt("created_at", cursorVal);
         }
 
-        const { data: rows, count, error } =
+        let { data: rows, count, error } =
           cursorVal && !useSeededShuffle && sortFilter === "newest"
             ? await query.limit(limitNum)
-            : await query.range(from, to);
+            : await query.range(localFrom, localTo);
         if (error) {
           throw new Error(error.message);
         }
 
+        // Fallback: if exact topic column returned 0 rows on page 1, also match topic name in title
+        if ((!rows || rows.length === 0) && topicFilter && pageNum === 1) {
+          const escapedTopic = topicFilter.replace(/[%_]/g, "\\$&");
+          let fbQuery = supabase.from("products").select("*", { count: "exact" }).eq("status", "active");
+          if (requestedCategory) {
+            const escapedCat = requestedCategory.replace(/[%_]/g, "\\$&");
+            fbQuery = fbQuery.ilike("category", `%${escapedCat}%`);
+          }
+          if (subjectFilter) {
+            const escapedSub = subjectFilter.replace(/[%_]/g, "\\$&");
+            fbQuery = fbQuery.ilike("subject", `%${escapedSub}%`);
+          }
+          fbQuery = fbQuery
+            .ilike("title", `%${escapedTopic}%`)
+            .order("featured", { ascending: false })
+            .order("created_at", { ascending: false });
+          const fbRes = await fbQuery.range(localFrom, localTo);
+          if (!fbRes.error && fbRes.data && fbRes.data.length > 0) {
+            rows = fbRes.data;
+            count = fbRes.count;
+          }
+        }
+
         const mapped = (rows || []).map(mapSupabaseProductRow);
-        products = useSeededShuffle ? seededShuffle(mapped, seedNum + pageNum * 31) : mapped;
-        totalCount = knownTotal ?? count ?? products.length;
-        hasMore = pageNum * limitNum < totalCount;
+        const finalProducts = useSeededShuffle ? seededShuffle(mapped, seedNum + pageNum * 31) : mapped;
+        const finalTotal = localKnownTotal ?? count ?? finalProducts.length;
+        return {
+          products: finalProducts,
+          totalCount: finalTotal,
+          hasMore: pageNum * limitNum < finalTotal,
+        };
+      };
+
+      if (knownTotal === null || pageNum <= Math.max(1, Math.ceil(knownTotal / limitNum))) {
+        const result = canCacheTopicQuery
+          ? await getOrSetSWR(
+              `store:topic:${requestedCategory.toLowerCase()}:${subjectFilter.toLowerCase()}:${topicFilter.toLowerCase()}:${typeFilter}:${priceFilter}:${sortFilter}:${pageNum}:${limitNum}`,
+              executePaginatedQuery,
+              { ttlSeconds: 180, staleSeconds: 1800 }
+            )
+          : await executePaginatedQuery();
+
+        products = result.products || [];
+        totalCount = result.totalCount ?? products.length;
+        hasMore = Boolean(result.hasMore);
         products.forEach((p) => {
           parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
         });
