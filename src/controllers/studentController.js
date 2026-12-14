@@ -1709,7 +1709,7 @@ export const markAttendance = async (req, res) => {
       return res.status(404).json({ message: "Student not found" });
     }
 
-    if (!date || !["present", "absent"].includes(status)) {
+    if (!date || !["present", "absent", "holiday"].includes(status)) {
       return res.status(400).json({ message: "Date and valid attendance status are required" });
     }
 
@@ -1776,12 +1776,14 @@ export const markAttendance = async (req, res) => {
     await student.save();
 
     try {
-      const formattedStatus = status === "present" ? "Present" : "Absent";
+      const formattedStatus = status === "present" ? "Present" : (status === "holiday" ? "Holiday" : "Absent");
       sendStudentNotification({
         studentIds: [student._id],
         instituteId,
-        title: status === "present" ? "Attendance Marked" : "Attendance Alert",
-        message: `Your attendance for ${targetDay} has been marked as ${formattedStatus}.`,
+        title: status === "holiday" ? "Batch Holiday" : (status === "present" ? "Attendance Marked" : "Attendance Alert"),
+        message: status === "holiday"
+          ? `Class for ${targetDay} has been marked as a Holiday.`
+          : `Your attendance for ${targetDay} has been marked as ${formattedStatus}.`,
         type: "attendance",
         actionUrl: "/student/attendance",
         data: { status, date: targetDay },
@@ -1870,8 +1872,10 @@ export const markAttendance = async (req, res) => {
 
 export const markBatchAttendance = async (req, res) => {
   try {
-    const { batchId, date, records } = req.body;
-    if (!batchId || !date || !Array.isArray(records) || records.length === 0) {
+    const { batchId, date, records: rawRecords, isHoliday } = req.body;
+    const isHolidayBatch = isHoliday === true;
+    const records = Array.isArray(rawRecords) ? rawRecords : [];
+    if (!batchId || !date || (!isHolidayBatch && records.length === 0)) {
       return res.status(400).json({ message: "Batch ID, date, and student attendance records are required." });
     }
 
@@ -1980,8 +1984,14 @@ export const markBatchAttendance = async (req, res) => {
     const statusMap = {};
     let pCount = 0;
     let aCount = 0;
+    let hCount = 0;
+    const holidayStudentIds = [];
 
-    for (const item of records) {
+    const effectiveRecords = isHolidayBatch && records.length === 0
+      ? batchStudents.map((s) => ({ studentId: String(s._id || s.id), status: "holiday" }))
+      : records;
+
+    for (const item of effectiveRecords) {
       const sIdKey = String(item.studentId || item.id || item._id || "");
       let student = studentMap.get(sIdKey);
       if (!student && mongoose.Types.ObjectId.isValid(sIdKey)) {
@@ -1989,7 +1999,8 @@ export const markBatchAttendance = async (req, res) => {
       }
       if (!student) continue;
 
-      const newStatus = item.status === "present" ? "present" : "absent";
+      const rawStatus = isHolidayBatch ? "holiday" : String(item.status || "").toLowerCase();
+      const newStatus = rawStatus === "present" ? "present" : (rawStatus === "holiday" ? "holiday" : "absent");
       const validStudentUuid = toValidUUID(student._id || student.id);
 
       const existingRecord = (student.attendanceRecords || []).find((r) => {
@@ -2028,6 +2039,9 @@ export const markBatchAttendance = async (req, res) => {
       if (newStatus === "present") {
         pCount++;
         presentStudentIds.push(student._id || student.id);
+      } else if (newStatus === "holiday") {
+        hCount++;
+        holidayStudentIds.push(student._id || student.id);
       } else {
         aCount++;
         absentStudentIds.push(student._id || student.id);
@@ -2054,7 +2068,7 @@ export const markBatchAttendance = async (req, res) => {
         batch_id: validBatchUuid,
         date: targetDateStr,
         attendance_map: statusMap,
-        total_count: records.length,
+        total_count: effectiveRecords.length,
         present_count: pCount,
         absent_count: aCount,
         updated_at: new Date().toISOString()
@@ -2063,6 +2077,21 @@ export const markBatchAttendance = async (req, res) => {
       await deleteCache(`attendance:batch:statusmap:${validBatchUuid}:${targetDateStr}`);
     } catch (upsertErr) {
       console.error("batch_attendance_records upsert error:", upsertErr.message);
+    }
+
+    // Notify students if batch was marked as Holiday
+    if (holidayStudentIds.length > 0) {
+      try {
+        sendStudentNotification({
+          studentIds: holidayStudentIds,
+          instituteId,
+          title: "Batch Holiday",
+          message: `Class for ${resolvedBatchName} on ${targetDateStr} has been marked as a Holiday.`,
+          type: "attendance",
+          actionUrl: "/student/attendance",
+          data: { status: "holiday", date: targetDateStr },
+        });
+      } catch (_) {}
     }
 
     // Clear dashboard & student cache
@@ -2074,15 +2103,18 @@ export const markBatchAttendance = async (req, res) => {
 
     const updatedStudents = batchStudents;
 
-    const message = isUpdate ? "Attendance updated successfully" : "Attendance marked successfully";
+    const allHoliday = hCount > 0 && pCount === 0 && aCount === 0;
+    const message = allHoliday
+      ? "Holiday marked for this batch!"
+      : (isUpdate ? "Attendance updated successfully" : "Attendance marked successfully");
 
     if (req.user.role === "teacher") {
-      const presCount = records.filter(r => r.status === "present").length;
-      const absCount = records.filter(r => r.status === "absent").length;
       logTeacherActivity(req.user._id, {
         type: "attendance",
-        title: `Marked Attendance for ${resolvedBatchName}`,
-        details: `Date: ${date} • ${records.length} Students (${presCount} Present, ${absCount} Absent)`,
+        title: allHoliday ? `Marked Holiday for ${resolvedBatchName}` : `Marked Attendance for ${resolvedBatchName}`,
+        details: allHoliday
+          ? `Date: ${date} • Holiday (${hCount} Students)`
+          : `Date: ${date} • ${effectiveRecords.length} Students (${pCount} Present, ${aCount} Absent${hCount > 0 ? `, ${hCount} Holiday` : ""})`,
         batchId: resolvedBatchIdStr,
         batchName: resolvedBatchName,
       });
