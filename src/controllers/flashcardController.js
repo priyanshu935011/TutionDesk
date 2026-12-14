@@ -9,6 +9,7 @@ import {
 } from "../services/flashcardService.js";
 import { recordStudentActivity } from "../services/streakService.js";
 import { supabase } from "../utils/supabase.js";
+import { getOrSetSWR, deleteCache } from "../utils/cache.js";
 
 // Helper to extract student/user id safely
 function getUserIdFromReq(req) {
@@ -38,8 +39,22 @@ export const getDashboard = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
     const instituteId = getInstituteIdFromReq(req);
+    const forceRefresh = req.query?.refresh === "true" || req.query?.nocache === "true";
+    const cacheKey = `student:flashcards:dashboard:${userId}`;
 
-    const data = await getDashboardOverview(userId, instituteId);
+    const data = forceRefresh
+      ? await (async () => {
+          await deleteCache(cacheKey);
+          return getOrSetSWR(cacheKey, () => getDashboardOverview(userId, instituteId), {
+            ttlSeconds: 45,
+            staleSeconds: 300,
+          });
+        })()
+      : await getOrSetSWR(cacheKey, () => getDashboardOverview(userId, instituteId), {
+          ttlSeconds: 45,
+          staleSeconds: 300,
+        });
+
     return res.json({
       success: true,
       data,
@@ -103,6 +118,10 @@ export const generateDeck = async (req, res) => {
       userId,
       instituteId,
     });
+
+    try {
+      await deleteCache(`student:flashcards:dashboard:${userId}`);
+    } catch (_) {}
 
     return res.json({
       success: true,
@@ -175,6 +194,10 @@ export const submitCardReview = async (req, res) => {
       console.warn("[Flashcards] recordStudentActivity notice:", e.message);
     }
 
+    try {
+      await deleteCache(`student:flashcards:dashboard:${userId}`);
+    } catch (_) {}
+
     return res.json({
       success: true,
       data: result,
@@ -205,6 +228,9 @@ export const toggleBookmark = async (req, res) => {
     }
 
     const result = await toggleCardBookmark(userId, flashcardId, deckId);
+    try {
+      await deleteCache(`student:flashcards:dashboard:${userId}`);
+    } catch (_) {}
     return res.json({
       success: true,
       data: result,
@@ -290,6 +316,10 @@ export const createDeckManual = async (req, res) => {
     }
     const updatedQuota = await getStudentFlashcardQuota(userId);
 
+    try {
+      await deleteCache(`student:flashcards:dashboard:${userId}`);
+    } catch (_) {}
+
     return res.json({
       success: true,
       data: {
@@ -314,6 +344,7 @@ export const deleteDeck = async (req, res) => {
 
     try {
       await supabase.from("flashcard_decks").delete().eq("id", deckId).eq("user_id", userId);
+      await deleteCache(`student:flashcards:dashboard:${userId}`);
     } catch (_) {}
 
     return res.json({ success: true, message: "Deck deleted successfully" });

@@ -6,6 +6,7 @@ import TestSeriesAttempt from "../models/TestSeriesAttempt.js";
 import VideoWatchLog from "../models/VideoWatchLog.js";
 import AiDoubtHistory from "../models/AiDoubtHistory.js";
 import { supabase } from "../utils/supabase.js";
+import { getOrSetSWR, deleteCache } from "../utils/cache.js";
 
 /**
  * Resolve any request or raw user/student ID to a single canonical Student._id string
@@ -653,6 +654,10 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
 
     const { days: weekDays, todayIndex } = getWeekDaysInIST(streakDoc);
 
+    try {
+      await deleteCache(`student:streaks:${studentId}:${todayStrIST}`);
+    } catch (_) {}
+
     return {
       streakIncreased,
       previousStreak,
@@ -676,7 +681,11 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
  * Helper to evaluate which tasks are satisfied today and recalculate streak.
  */
 const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet = new Set()) => {
-  const activeTasks = await StreakTask.find({ isActive: true }).sort({ sortOrder: 1 });
+  const activeTasks = await getOrSetSWR(
+    "gamification:streak_tasks:active",
+    () => StreakTask.find({ isActive: true }).sort({ sortOrder: 1 }).lean(),
+    { ttlSeconds: 600, staleSeconds: 3600 }
+  );
   const completedTaskIds = [];
   const newlyCompletedTasks = [];
 
@@ -765,6 +774,17 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
  * Get comprehensive streak & badges data for student.
  */
 export const getStudentStreaksAndBadges = async (studentId) => {
+  const todayStrIST = getDateInIST();
+  const cacheKey = `student:streaks:${studentId}:${todayStrIST}`;
+
+  return getOrSetSWR(
+    cacheKey,
+    async () => _computeStudentStreaksAndBadges(studentId, todayStrIST),
+    { ttlSeconds: 45, staleSeconds: 300 }
+  );
+};
+
+const _computeStudentStreaksAndBadges = async (studentId, todayStrIST) => {
   await seedDefaultStreakData();
 
   let streakDoc = null;
@@ -823,7 +843,6 @@ export const getStudentStreaksAndBadges = async (studentId) => {
     streakDoc.unlockedBadges = [];
   }
 
-  const todayStrIST = getDateInIST();
   let todayEntry = streakDoc.activityHistory.find((a) => a && a.dateIST === todayStrIST);
   if (!todayEntry) {
     todayEntry = {
@@ -841,19 +860,62 @@ export const getStudentStreaksAndBadges = async (studentId) => {
     streakDoc.activityHistory.push(todayEntry);
   }
 
-  // Aggregate real activity from database for today in IST
+  // Aggregate real activity from database for today in IST — ALL 6 queries in parallel via Promise.all
   try {
     const { startUTC, endUTC } = getISTDayRange(todayStrIST);
+    const startIso = startUTC.toISOString();
+    const endIso = endUTC.toISOString();
+    const studentIdStr = String(studentId);
 
-    // Tests attempted today
-    const todayAttempts = await TestSeriesAttempt.find({
-      student: studentId,
-      createdAt: { $gte: startUTC, $lte: endUTC },
-    }).lean();
+    const [
+      todayAttempts,
+      dbVideosWatched,
+      dbDoubtsAsked,
+      doubtRes,
+      revRes,
+      tutorRes,
+    ] = await Promise.all([
+      TestSeriesAttempt.find({
+        student: studentId,
+        createdAt: { $gte: startUTC, $lte: endUTC },
+      })
+        .lean()
+        .catch(() => []),
+      VideoWatchLog.countDocuments({
+        student: studentId,
+        createdAt: { $gte: startUTC, $lte: endUTC },
+      }).catch(() => 0),
+      AiDoubtHistory.countDocuments({
+        student: studentId,
+        createdAt: { $gte: startUTC, $lte: endUTC },
+      }).catch(() => 0),
+      supabase
+        .from("student_doubts")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", studentIdStr)
+        .gte("created_at", startIso)
+        .lte("created_at", endIso)
+        .catch(() => ({ count: 0 })),
+      supabase
+        .from("flashcard_reviews")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", studentIdStr)
+        .gte("created_at", startIso)
+        .lte("created_at", endIso)
+        .catch(() => ({ count: 0 })),
+      supabase
+        .from("ai_harvest_logs")
+        .select("id", { count: "exact", head: true })
+        .or(`student_id.eq.${studentIdStr},user_id.eq.${studentIdStr}`)
+        .in("task_type", ["AI_VOICE_TUTOR_INTERACT", "AI_VOICE_TUTOR_VISUAL", "AI_VOICE_TUTOR", "AI_VOICE_TUTOR_GREETING"])
+        .gte("created_at", startIso)
+        .lte("created_at", endIso)
+        .catch(() => ({ count: 0 })),
+    ]);
 
-    const dbTestsCompleted = todayAttempts.length;
+    const dbTestsCompleted = Array.isArray(todayAttempts) ? todayAttempts.length : 0;
     let dbQuestionsSolved = 0;
-    for (const att of todayAttempts) {
+    for (const att of todayAttempts || []) {
       if (Array.isArray(att.answers)) {
         dbQuestionsSolved += att.answers.length;
       } else if (att.totalQuestions) {
@@ -861,70 +923,16 @@ export const getStudentStreaksAndBadges = async (studentId) => {
       }
     }
 
-    // Videos watched today
-    const dbVideosWatched = await VideoWatchLog.countDocuments({
-      student: studentId,
-      createdAt: { $gte: startUTC, $lte: endUTC },
-    });
-
-    // Doubts asked today
-    let dbDoubtsAsked = 0;
-    try {
-      dbDoubtsAsked = await AiDoubtHistory.countDocuments({
-        student: studentId,
-        createdAt: { $gte: startUTC, $lte: endUTC },
-      });
-    } catch (_) {}
-
-    // Doubts from Supabase student_doubts today
-    let dbDoubtsSolved = 0;
-    try {
-      const { data: doubtData } = await supabase
-        .from("student_doubts")
-        .select("id")
-        .eq("user_id", String(studentId))
-        .gte("created_at", startUTC.toISOString())
-        .lte("created_at", endUTC.toISOString());
-      if (Array.isArray(doubtData)) {
-        dbDoubtsSolved = doubtData.length;
-      }
-    } catch (_) {}
-
-    // Revision cards reviewed today from supabase
-    let dbRevisionCards = 0;
-    try {
-      const { data: revData } = await supabase
-        .from("flashcard_reviews")
-        .select("id")
-        .eq("user_id", String(studentId))
-        .gte("created_at", startUTC.toISOString())
-        .lte("created_at", endUTC.toISOString());
-      if (Array.isArray(revData)) {
-        dbRevisionCards = revData.length;
-      }
-    } catch (_) {}
-
-    // Voice tutor interactions today (scoped to this student!)
-    let dbVoiceTutor = 0;
-    try {
-      const { data: tutorData } = await supabase
-        .from("ai_harvest_logs")
-        .select("id")
-        .or(`student_id.eq.${String(studentId)},user_id.eq.${String(studentId)}`)
-        .in("task_type", ["AI_VOICE_TUTOR_INTERACT", "AI_VOICE_TUTOR_VISUAL", "AI_VOICE_TUTOR", "AI_VOICE_TUTOR_GREETING"])
-        .gte("created_at", startUTC.toISOString())
-        .lte("created_at", endUTC.toISOString());
-      if (Array.isArray(tutorData)) {
-        dbVoiceTutor = tutorData.length;
-      }
-    } catch (_) {}
+    const dbDoubtsSolved = Number(doubtRes?.count || 0);
+    const dbRevisionCards = Number(revRes?.count || 0);
+    const dbVoiceTutor = Number(tutorRes?.count || 0);
 
     // Maximize metrics with DB observations
     todayEntry.taskMetrics.testsCompleted = Math.max(todayEntry.taskMetrics.testsCompleted || 0, dbTestsCompleted);
     todayEntry.taskMetrics.questionsSolved = Math.max(todayEntry.taskMetrics.questionsSolved || 0, dbQuestionsSolved);
-    todayEntry.taskMetrics.videosWatched = Math.max(todayEntry.taskMetrics.videosWatched || 0, dbVideosWatched);
-    todayEntry.taskMetrics.doubtsAsked = Math.max(todayEntry.taskMetrics.doubtsAsked || 0, dbDoubtsAsked, dbDoubtsSolved);
-    todayEntry.taskMetrics.doubtsSolved = Math.max(todayEntry.taskMetrics.doubtsSolved || 0, dbDoubtsAsked, dbDoubtsSolved);
+    todayEntry.taskMetrics.videosWatched = Math.max(todayEntry.taskMetrics.videosWatched || 0, Number(dbVideosWatched || 0));
+    todayEntry.taskMetrics.doubtsAsked = Math.max(todayEntry.taskMetrics.doubtsAsked || 0, Number(dbDoubtsAsked || 0), dbDoubtsSolved);
+    todayEntry.taskMetrics.doubtsSolved = Math.max(todayEntry.taskMetrics.doubtsSolved || 0, Number(dbDoubtsAsked || 0), dbDoubtsSolved);
     todayEntry.taskMetrics.revisionCardsReviewed = Math.max(todayEntry.taskMetrics.revisionCardsReviewed || 0, dbRevisionCards);
     todayEntry.taskMetrics.voiceTutorInteractions = Math.max(todayEntry.taskMetrics.voiceTutorInteractions || 0, dbVoiceTutor);
   } catch (err) {
@@ -935,13 +943,10 @@ export const getStudentStreaksAndBadges = async (studentId) => {
   reconcileStreakState(streakDoc, todayStrIST);
 
   // Evaluate tasks, update streak, and unlock badges via unified helper
-  await evaluateTasksAndStreaks(streakDoc, todayEntry);
+  const { activeTasks } = await evaluateTasksAndStreaks(streakDoc, todayEntry);
   reconcileStreakState(streakDoc, todayStrIST);
   const { badgePayload } = await evaluateAndUnlockBadges(streakDoc, studentId);
   await persistStreakDoc(streakDoc);
-
-  // Load all active tasks
-  const activeTasks = await StreakTask.find({ isActive: true }).sort({ sortOrder: 1 }).lean();
 
   const taskPayload = activeTasks.map((task) => {
     let currentCount = 0;
