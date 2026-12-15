@@ -889,28 +889,31 @@ const _computeStudentStreaksAndBadges = async (studentId, todayStrIST) => {
         student: studentId,
         createdAt: { $gte: startUTC, $lte: endUTC },
       }).catch(() => 0),
-      supabase
-        .from("student_doubts")
-        .select("id", { count: "exact", head: true })
-        .eq("user_id", studentIdStr)
-        .gte("created_at", startIso)
-        .lte("created_at", endIso)
-        .catch(() => ({ count: 0 })),
-      supabase
-        .from("flashcard_reviews")
-        .select("id", { count: "exact", head: true })
-        .eq("user_id", studentIdStr)
-        .gte("created_at", startIso)
-        .lte("created_at", endIso)
-        .catch(() => ({ count: 0 })),
-      supabase
-        .from("ai_harvest_logs")
-        .select("id", { count: "exact", head: true })
-        .or(`student_id.eq.${studentIdStr},user_id.eq.${studentIdStr}`)
-        .in("task_type", ["AI_VOICE_TUTOR_INTERACT", "AI_VOICE_TUTOR_VISUAL", "AI_VOICE_TUTOR", "AI_VOICE_TUTOR_GREETING"])
-        .gte("created_at", startIso)
-        .lte("created_at", endIso)
-        .catch(() => ({ count: 0 })),
+      Promise.resolve(
+        supabase
+          .from("student_doubts")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", studentIdStr)
+          .gte("created_at", startIso)
+          .lte("created_at", endIso)
+      ).catch(() => ({ count: 0 })),
+      Promise.resolve(
+        supabase
+          .from("flashcard_reviews")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", studentIdStr)
+          .gte("created_at", startIso)
+          .lte("created_at", endIso)
+      ).catch(() => ({ count: 0 })),
+      Promise.resolve(
+        supabase
+          .from("ai_harvest_logs")
+          .select("id", { count: "exact", head: true })
+          .or(`student_id.eq.${studentIdStr},user_id.eq.${studentIdStr}`)
+          .in("task_type", ["AI_VOICE_TUTOR_INTERACT", "AI_VOICE_TUTOR_VISUAL", "AI_VOICE_TUTOR", "AI_VOICE_TUTOR_GREETING"])
+          .gte("created_at", startIso)
+          .lte("created_at", endIso)
+      ).catch(() => ({ count: 0 })),
     ]);
 
     const dbTestsCompleted = Array.isArray(todayAttempts) ? todayAttempts.length : 0;
