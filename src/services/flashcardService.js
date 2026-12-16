@@ -943,4 +943,142 @@ export async function toggleCardBookmark(userId, flashcardId, deckId) {
   return { success: true, isBookmarked };
 }
 
+/**
+ * Clone a Store catalog flashcard deck (stored with user_id='store_catalog') into a student's
+ * personal Flashcards library when they purchase/unlock/claim a store flashcard product.
+ * Does NOT consume the student's AI flashcard generation quota.
+ */
+export async function cloneStoreFlashcardDeckForStudent({
+  templateDeckId,
+  studentId,
+  instituteId = null,
+  productTitle = "",
+  subject = "",
+  topic = "",
+}) {
+  if (!templateDeckId || !studentId) return null;
+  const cleanTemplateId = String(templateDeckId).replace(/^flashcard_deck:/i, "").trim();
+  if (!cleanTemplateId) return null;
+  const uid = String(studentId).trim();
+
+  try {
+    // 1. Fetch template deck + its flashcards
+    const { data: templateDeck, error: tDeckErr } = await supabase
+      .from("flashcard_decks")
+      .select("*")
+      .eq("id", cleanTemplateId)
+      .maybeSingle();
+
+    if (tDeckErr || !templateDeck) {
+      console.warn("[Flashcards] Store template deck not found:", cleanTemplateId);
+      return null;
+    }
+
+    const deckTitle = String(productTitle || templateDeck.title || "Store Flashcard Deck").trim();
+
+    // 2. Deduplicate: if student already has this store-unlocked deck, return it
+    const { data: existingDeck } = await supabase
+      .from("flashcard_decks")
+      .select("*")
+      .eq("user_id", uid)
+      .eq("source_type", "store_unlocked")
+      .eq("title", deckTitle)
+      .maybeSingle();
+
+    if (existingDeck) {
+      return existingDeck;
+    }
+
+    const { data: templateCards, error: tCardsErr } = await supabase
+      .from("flashcards")
+      .select("*")
+      .eq("deck_id", cleanTemplateId)
+      .order("position", { ascending: true });
+
+    if (tCardsErr || !Array.isArray(templateCards) || templateCards.length === 0) {
+      console.warn("[Flashcards] Store template cards not found for deck:", cleanTemplateId);
+      return null;
+    }
+
+    const now = new Date().toISOString();
+    const { data: newDeck, error: insertDeckErr } = await supabase
+      .from("flashcard_decks")
+      .insert({
+        user_id: uid,
+        institute_id: instituteId ? String(instituteId) : null,
+        title: deckTitle,
+        description: templateDeck.description || `Unlocked from ClassTech Store · ${subject || templateDeck.subject || ""}`.trim(),
+        subject: subject || templateDeck.subject || "Mathematics",
+        chapter: topic || templateDeck.chapter || "",
+        topic: topic || templateDeck.topic || "",
+        source_type: "store_unlocked",
+        difficulty: templateDeck.difficulty || "mixed",
+        card_types: Array.isArray(templateDeck.card_types) ? templateDeck.card_types : ["qa"],
+        total_cards: templateCards.length,
+        mastered_cards: 0,
+        due_cards: templateCards.length,
+        last_studied_at: null,
+        created_at: now,
+        updated_at: now,
+      })
+      .select()
+      .single();
+
+    if (insertDeckErr || !newDeck) {
+      throw insertDeckErr || new Error("Failed to insert student flashcard deck");
+    }
+
+    const cardsPayload = templateCards.map((c, idx) => ({
+      deck_id: newDeck.id,
+      question: c.question,
+      answer: c.answer,
+      explanation: c.explanation || "",
+      card_type: c.card_type || "conceptual",
+      difficulty: c.difficulty || "medium",
+      topic: c.topic || topic || templateDeck.chapter || "",
+      source_page: c.source_page || null,
+      source_excerpt: c.source_excerpt || "",
+      position: c.position || idx + 1,
+      created_at: now,
+      updated_at: now,
+    }));
+
+    const { data: insertedCards, error: insertCardsErr } = await supabase
+      .from("flashcards")
+      .insert(cardsPayload)
+      .select();
+
+    if (insertCardsErr) throw insertCardsErr;
+
+    if (Array.isArray(insertedCards) && insertedCards.length > 0) {
+      const progressPayload = insertedCards.map((sc) => ({
+        user_id: uid,
+        flashcard_id: sc.id,
+        deck_id: newDeck.id,
+        state: "new",
+        repetitions: 0,
+        interval_days: 0,
+        ease_factor: 2.5,
+        last_rating: 0,
+        next_review_at: now,
+        last_reviewed_at: null,
+        total_reviews: 0,
+        correct_reviews: 0,
+        consecutive_correct: 0,
+        is_bookmarked: false,
+        created_at: now,
+        updated_at: now,
+      }));
+      await supabase
+        .from("flashcard_progress")
+        .upsert(progressPayload, { onConflict: "user_id,flashcard_id" });
+    }
+
+    return newDeck;
+  } catch (err) {
+    console.warn("[Flashcards] cloneStoreFlashcardDeckForStudent warning:", err.message);
+    return null;
+  }
+}
+
 

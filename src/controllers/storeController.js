@@ -24,6 +24,7 @@ import {
   getTestSeriesDifficultyPricing,
   syncAllTestSeriesToStore,
 } from "../services/storeSyncService.js";
+import { cloneStoreFlashcardDeckForStudent } from "../services/flashcardService.js";
 
 const getBaseUrl = (environment) => {
   return environment === "production"
@@ -188,6 +189,7 @@ const pickCoprimeStep = (seedNum, mod) => {
 const formatProductTypeLabel = (rawType = "") => {
   const key = String(rawType || "").trim().toLowerCase();
   if (!key || key === "notes") return "Chapter Notes";
+  if (key === "flashcards" || key === "flashcard") return "Flashcards";
   if (key === "pyqs" || key === "pyq") return "PYQs";
   if (key === "mind_maps" || key === "mindmaps" || key === "mind_map") return "Mind Maps";
   if (key === "formulas" || key === "formula") return "Formulas";
@@ -199,9 +201,20 @@ const formatProductTypeLabel = (rawType = "") => {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 };
 
+const extractFlashcardDeckId = (item = {}) => {
+  const url = String(item.digitalFileUrl || item.digital_file_url || "").trim();
+  if (url.toLowerCase().startsWith("flashcard_deck:")) {
+    return url.slice("flashcard_deck:".length).trim();
+  }
+  return "";
+};
+
 const resolveUnlockedNotePdfUrl = (item = {}) => {
-  if (item.notesPdfUrl) return item.notesPdfUrl;
   const pType = String(item.productType || item.product_type || "").toLowerCase();
+  if (pType === "flashcards" || pType === "flashcard" || extractFlashcardDeckId(item)) {
+    return "";
+  }
+  if (item.notesPdfUrl) return item.notesPdfUrl;
   if (pType !== "test_series" && pType !== "offline" && item.digitalFileUrl) {
     return item.digitalFileUrl;
   }
@@ -398,6 +411,88 @@ export const syncAdminTestSeriesToStore = async (req, res) => {
   } catch (err) {
     console.error("syncAdminTestSeriesToStore error:", err);
     return res.status(500).json({ message: "Failed to sync test series to store", error: err.message });
+  }
+};
+
+export const getAdminFlashcardsPricing = async (req, res) => {
+  try {
+    const setting = await SystemSetting.findOne({ key: "store_settings" });
+    const saved = setting?.value?.flashcardsGlobalPricing || {};
+    const pricing = {
+      price: Number(saved.price ?? 0),
+      mrp: Number(saved.mrp ?? 99),
+      isFree: saved.isFree !== undefined ? Boolean(saved.isFree) : Number(saved.price ?? 0) <= 0,
+    };
+    const { count } = await supabase
+      .from("products")
+      .select("id", { count: "exact", head: true })
+      .eq("product_type", "flashcards");
+    return res.json({
+      success: true,
+      pricing,
+      totalFlashcardsProducts: count || 0,
+    });
+  } catch (err) {
+    console.error("getAdminFlashcardsPricing error:", err);
+    return res.status(500).json({ message: "Failed to fetch flashcards pricing", error: err.message });
+  }
+};
+
+export const updateAdminFlashcardsPricing = async (req, res) => {
+  try {
+    const { price = 0, mrp = 99, isFree, updateExistingPrices = true } = req.body || {};
+    const resolvedIsFree = isFree === true || isFree === "true" || Number(price) <= 0;
+    const resolvedPrice = resolvedIsFree ? 0 : Math.max(0, Number(price) || 0);
+    const resolvedMrp = Math.max(resolvedPrice, Number(mrp) || resolvedPrice);
+
+    const nextPricing = {
+      price: resolvedPrice,
+      mrp: resolvedMrp,
+      isFree: resolvedIsFree,
+      updatedAt: new Date().toISOString(),
+    };
+
+    let setting = await SystemSetting.findOne({ key: "store_settings" });
+    if (!setting) {
+      setting = await SystemSetting.create({
+        key: "store_settings",
+        value: { flashcardsGlobalPricing: nextPricing },
+      });
+    } else {
+      setting.value = { ...(setting.value || {}), flashcardsGlobalPricing: nextPricing };
+      await setting.save();
+    }
+
+    let updatedCount = 0;
+    if (updateExistingPrices !== false) {
+      const { data: updatedRows, error: updErr } = await supabase
+        .from("products")
+        .update({
+          price: resolvedPrice,
+          mrp: resolvedMrp,
+          is_free: resolvedIsFree,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("product_type", "flashcards")
+        .select("id");
+
+      if (updErr) throw updErr;
+      updatedCount = Array.isArray(updatedRows) ? updatedRows.length : 0;
+      await clearCachePattern("store:*").catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      message:
+        updateExistingPrices !== false
+          ? `Global flashcards pricing saved and applied to ${updatedCount} flashcard product(s).`
+          : "Global flashcards pricing saved for future products.",
+      pricing: nextPricing,
+      updatedCount,
+    });
+  } catch (err) {
+    console.error("updateAdminFlashcardsPricing error:", err);
+    return res.status(500).json({ message: "Failed to update flashcards pricing", error: err.message });
   }
 };
 
@@ -866,6 +961,7 @@ export const getStoreSettings = async (req, res) => {
       productCategories: [
         { value: "test_series", label: "Test Series", icon: "fi fi-rr-list-check", isDigital: true, isSystem: true },
         { value: "notes", label: "Study Notes", icon: "fi fi-rr-document", isDigital: true, isSystem: true },
+        { value: "flashcards", label: "Flashcards", icon: "fi fi-rr-bolt", isDigital: true, isSystem: true },
         { value: "pyqs", label: "PYQs", icon: "fi fi-rr-time-past", isDigital: true, isSystem: false },
         { value: "mind_maps", label: "Mind Maps", icon: "fi fi-rr-sitemap", isDigital: true, isSystem: false },
         { value: "formulas", label: "Formulas", icon: "fi fi-rr-calculator", isDigital: true, isSystem: false },
@@ -1721,8 +1817,21 @@ export const storeCheckout = async (req, res) => {
         shippingAddress: shippingAddress || {},
       });
 
-      // Grant instant digital access to student (all non-test-series digital categories unlock in Notes)
+      // Grant instant digital access to student (flashcards -> Flashcards library; other non-test-series -> Notes)
       for (const item of formattedItems) {
+        const fcDeckId = extractFlashcardDeckId(item);
+        if (fcDeckId) {
+          await cloneStoreFlashcardDeckForStudent({
+            templateDeckId: fcDeckId,
+            studentId: order.studentId,
+            instituteId: order.instituteId || null,
+            productTitle: item.title,
+            subject: item.subject || "",
+            topic: item.topic || "",
+          });
+          continue;
+        }
+
         const unlockedPdfUrl = resolveUnlockedNotePdfUrl(item);
         if (unlockedPdfUrl) {
           const resolvedType = resolveUnlockedNoteType(item);
@@ -1947,6 +2056,20 @@ export const verifyStorePayment = async (req, res) => {
       for (const item of order.items || []) {
         if (item.isDigital === false || item.productType === "offline") {
           hasOffline = true;
+          continue;
+        }
+
+        // 0. If it's a Flashcards deck product, clone into student's Flashcards library
+        const fcDeckId = extractFlashcardDeckId(item);
+        if (fcDeckId) {
+          await cloneStoreFlashcardDeckForStudent({
+            templateDeckId: fcDeckId,
+            studentId: order.studentId,
+            instituteId: order.instituteId || null,
+            productTitle: item.title,
+            subject: item.subject || "",
+            topic: item.topic || "",
+          });
           continue;
         }
 
@@ -2225,6 +2348,19 @@ export const claimProductWithPass = async (req, res) => {
       fulfillmentStatus: "fulfilled",
       shippingAddress: {},
     });
+
+    // If Flashcards deck product, clone directly into student's Flashcards library
+    const fcDeckId = extractFlashcardDeckId(product);
+    if (fcDeckId) {
+      await cloneStoreFlashcardDeckForStudent({
+        templateDeckId: fcDeckId,
+        studentId: order.studentId,
+        instituteId: order.instituteId || null,
+        productTitle: product.title,
+        subject: product.subject || "",
+        topic: product.topic || "",
+      });
+    }
 
     // If PDF notes or any non-test-series digital category, unlock in Notes page
     const unlockedPdfUrl = resolveUnlockedNotePdfUrl(product);

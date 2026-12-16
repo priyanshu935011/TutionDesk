@@ -736,9 +736,24 @@ export const handleCashfreeWebhook = async (req, res) => {
                 hasOffline = true;
                 continue;
               }
+              const digitalUrl = String(item.digitalFileUrl || item.digital_file_url || "").trim();
+              if (digitalUrl.toLowerCase().startsWith("flashcard_deck:")) {
+                try {
+                  const { cloneStoreFlashcardDeckForStudent } = await import("../services/flashcardService.js");
+                  await cloneStoreFlashcardDeckForStudent({
+                    templateDeckId: digitalUrl.slice("flashcard_deck:".length).trim(),
+                    studentId: order.studentId,
+                    instituteId: order.instituteId || null,
+                    productTitle: item.title,
+                    subject: item.subject || "",
+                    topic: item.topic || "",
+                  });
+                } catch (_) {}
+                continue;
+              }
               const unlockedPdfUrl =
                 item.notesPdfUrl ||
-                (item.productType !== "test_series" && item.productType !== "offline"
+                (item.productType !== "test_series" && item.productType !== "offline" && item.productType !== "flashcards"
                   ? item.digitalFileUrl
                   : "");
               if (unlockedPdfUrl) {
