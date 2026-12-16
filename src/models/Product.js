@@ -23,8 +23,8 @@ const productSchema = new mongoose.Schema(
     },
     productType: {
       type: String,
-      enum: ["test_series", "notes", "bundle", "digital", "offline"],
       default: "test_series",
+      trim: true,
     },
     category: {
       type: String,

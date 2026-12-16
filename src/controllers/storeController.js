@@ -185,6 +185,38 @@ const pickCoprimeStep = (seedNum, mod) => {
   return step;
 };
 
+const formatProductTypeLabel = (rawType = "") => {
+  const key = String(rawType || "").trim().toLowerCase();
+  if (!key || key === "notes") return "Chapter Notes";
+  if (key === "pyqs" || key === "pyq") return "PYQs";
+  if (key === "mind_maps" || key === "mindmaps" || key === "mind_map") return "Mind Maps";
+  if (key === "formulas" || key === "formula") return "Formulas";
+  if (key === "test_series") return "Test Series";
+  if (key === "bundle") return "Bundle";
+  if (key === "digital") return "Digital Notes";
+  return key
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+};
+
+const resolveUnlockedNotePdfUrl = (item = {}) => {
+  if (item.notesPdfUrl) return item.notesPdfUrl;
+  const pType = String(item.productType || item.product_type || "").toLowerCase();
+  if (pType !== "test_series" && pType !== "offline" && item.digitalFileUrl) {
+    return item.digitalFileUrl;
+  }
+  return "";
+};
+
+const resolveUnlockedNoteType = (item = {}) => {
+  const explicit = String(item.notesType || item.notes_type || "").trim();
+  const pType = String(item.productType || item.product_type || "").toLowerCase();
+  if (explicit && (explicit.toLowerCase() !== "chapter notes" || pType === "notes" || !pType)) {
+    return explicit;
+  }
+  return formatProductTypeLabel(pType);
+};
+
 const mapSupabaseProductRow = (r) => ({
   _id: r.id,
   id: r.id,
@@ -831,6 +863,16 @@ export const getStoreSettings = async (req, res) => {
       searchPlaceholder: "Search for Study Material",
       logoUrl: "",
       defaultGoal: "NEET",
+      productCategories: [
+        { value: "test_series", label: "Test Series", icon: "fi fi-rr-list-check", isDigital: true, isSystem: true },
+        { value: "notes", label: "Study Notes", icon: "fi fi-rr-document", isDigital: true, isSystem: true },
+        { value: "pyqs", label: "PYQs", icon: "fi fi-rr-time-past", isDigital: true, isSystem: false },
+        { value: "mind_maps", label: "Mind Maps", icon: "fi fi-rr-sitemap", isDigital: true, isSystem: false },
+        { value: "formulas", label: "Formulas", icon: "fi fi-rr-calculator", isDigital: true, isSystem: false },
+        { value: "bundle", label: "Combo Bundle", icon: "fi fi-rr-box-alt", isDigital: true, isSystem: true },
+        { value: "digital", label: "Other Digital", icon: "fi fi-rr-file", isDigital: true, isSystem: false },
+        { value: "offline", label: "Physical Book", icon: "fi fi-rr-truck-side", isDigital: false, isSystem: true },
+      ],
       goalsList: [
         { title: "NEET", desc: "UG Medical Entrance", emoji: "🔬" },
         { title: "JEE", desc: "Main & Advanced Engineering", emoji: "⚛️" },
@@ -1679,21 +1721,23 @@ export const storeCheckout = async (req, res) => {
         shippingAddress: shippingAddress || {},
       });
 
-      // Grant instant digital access to student
+      // Grant instant digital access to student (all non-test-series digital categories unlock in Notes)
       for (const item of formattedItems) {
-        if (item.notesPdfUrl) {
+        const unlockedPdfUrl = resolveUnlockedNotePdfUrl(item);
+        if (unlockedPdfUrl) {
+          const resolvedType = resolveUnlockedNoteType(item);
           try {
             await Note.create({
               institute: order.instituteId || null,
               createdBy: student._id || student.id,
               title: item.notesTitle || item.title,
-              pdfUrl: item.notesPdfUrl,
+              pdfUrl: unlockedPdfUrl,
               pdfPublicId: `store_free_${order.orderNumber}`,
               targetType: "student",
               students: [order.studentId],
               category: "Store Notes",
-              type: item.notesType || "Chapter Notes",
-              notesType: item.notesType || "Chapter Notes",
+              type: resolvedType,
+              notesType: resolvedType,
               subject: item.subject || "",
               topic: item.topic || "",
               isPurchased: true,
@@ -1906,20 +1950,22 @@ export const verifyStorePayment = async (req, res) => {
           continue;
         }
 
-        // 1. If it includes PDF notes, create a student note record
-        if (item.notesPdfUrl) {
+        // 1. If it includes PDF notes or any non-test-series digital resource, unlock in Notes
+        const unlockedPdfUrl = resolveUnlockedNotePdfUrl(item);
+        if (unlockedPdfUrl) {
+          const resolvedType = resolveUnlockedNoteType(item);
           try {
             await Note.create({
               institute: order.instituteId || null,
               createdBy: req.user?._id || order.studentId,
               title: item.notesTitle || item.title,
-              pdfUrl: item.notesPdfUrl,
+              pdfUrl: unlockedPdfUrl,
               pdfPublicId: `store_purchased_${order.orderNumber}`,
               targetType: "student",
               students: [order.studentId],
               category: "Store Notes",
-              type: item.notesType || "Chapter Notes",
-              notesType: item.notesType || "Chapter Notes",
+              type: resolvedType,
+              notesType: resolvedType,
               subject: item.subject || "",
               topic: item.topic || "",
               isPurchased: true,
@@ -2180,20 +2226,22 @@ export const claimProductWithPass = async (req, res) => {
       shippingAddress: {},
     });
 
-    // If PDF notes, create Note record for student
-    if (product.notesPdfUrl) {
+    // If PDF notes or any non-test-series digital category, unlock in Notes page
+    const unlockedPdfUrl = resolveUnlockedNotePdfUrl(product);
+    if (unlockedPdfUrl) {
+      const resolvedType = resolveUnlockedNoteType(product);
       try {
         await Note.create({
           institute: order.instituteId || null,
           createdBy: student._id || student.id,
           title: product.notesTitle || product.title,
-          pdfUrl: product.notesPdfUrl,
+          pdfUrl: unlockedPdfUrl,
           pdfPublicId: `store_pass_${order.orderNumber}`,
           targetType: "student",
           students: [order.studentId],
           category: "Store Notes",
-          type: product.notesType || product.notes_type || "Chapter Notes",
-          notesType: product.notesType || product.notes_type || "Chapter Notes",
+          type: resolvedType,
+          notesType: resolvedType,
           subject: product.subject || "",
           topic: product.topic || "",
           isPurchased: true,

@@ -736,18 +736,26 @@ export const handleCashfreeWebhook = async (req, res) => {
                 hasOffline = true;
                 continue;
               }
-              if (item.notesPdfUrl) {
+              const unlockedPdfUrl =
+                item.notesPdfUrl ||
+                (item.productType !== "test_series" && item.productType !== "offline"
+                  ? item.digitalFileUrl
+                  : "");
+              if (unlockedPdfUrl) {
                 try {
                   await Note.create({
                     institute: order.instituteId || null,
                     createdBy: order.studentId,
                     title: item.notesTitle || item.title,
-                    pdfUrl: item.notesPdfUrl,
+                    pdfUrl: unlockedPdfUrl,
                     pdfPublicId: `store_purchased_${order.orderNumber}`,
                     targetType: "student",
                     students: [order.studentId],
                     category: "Store Notes",
-                    type: "Chapter Notes",
+                    type: item.notesType || (item.productType && item.productType !== "notes" ? String(item.productType).replace(/[_-]+/g, " ") : "Chapter Notes"),
+                    notesType: item.notesType || (item.productType && item.productType !== "notes" ? String(item.productType).replace(/[_-]+/g, " ") : "Chapter Notes"),
+                    subject: item.subject || "",
+                    topic: item.topic || "",
                     isPurchased: true,
                   });
                 } catch (_) {}
