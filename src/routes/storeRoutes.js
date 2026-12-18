@@ -11,6 +11,10 @@ import {
   syncAdminTestSeriesToStore,
   getAdminFlashcardsPricing,
   updateAdminFlashcardsPricing,
+  getMindmapById,
+  upsertAdminMindmap,
+  getAdminMindmapsPricing,
+  updateAdminMindmapsPricing,
   createAdminProduct,
   updateAdminProduct,
   deleteAdminProduct,
@@ -71,6 +75,7 @@ const studentAuth = (req, res, next) => {
 // ---------------- PUBLIC / STORE FRONT (Accessible to students/visitors) ----------------
 router.get("/products", edgeCache({ maxAge: 30, sMaxAge: 180, staleWhileRevalidate: 1800 }), getStoreProducts);
 router.get("/products/:id", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getStoreProductById);
+router.get("/mindmaps/:id", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getMindmapById);
 router.get("/settings", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getStoreSettings);
 router.get("/pass/details", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileRevalidate: 3600 }), getClassTechPassDetails);
 
@@ -97,6 +102,10 @@ router.get("/admin/test-series-pricing", getAdminTestSeriesPricing);
 router.post("/admin/sync-test-series", syncAdminTestSeriesToStore);
 router.get("/admin/flashcards-pricing", getAdminFlashcardsPricing);
 router.put("/admin/flashcards-pricing", updateAdminFlashcardsPricing);
+router.post("/admin/mindmaps", upsertAdminMindmap);
+router.put("/admin/mindmaps/:id", upsertAdminMindmap);
+router.get("/admin/mindmaps-pricing", getAdminMindmapsPricing);
+router.put("/admin/mindmaps-pricing", updateAdminMindmapsPricing);
 router.post("/admin/products", productUpload, createAdminProduct);
 router.put("/admin/products/:id", productUpload, updateAdminProduct);
 router.delete("/admin/products/:id", deleteAdminProduct);

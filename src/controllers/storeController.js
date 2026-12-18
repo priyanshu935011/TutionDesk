@@ -496,6 +496,170 @@ export const updateAdminFlashcardsPricing = async (req, res) => {
   }
 };
 
+export const getMindmapById = async (req, res) => {
+  try {
+    const id = String(req.params.id || "").replace(/^mindmap:/i, "").trim();
+    if (!id) {
+      return res.status(400).json({ message: "Mindmap ID is required" });
+    }
+    const cacheKey = `store:mindmap:${id}`;
+    const mindmap = await getOrSetSWR(
+      cacheKey,
+      async () => {
+        const { data, error } = await supabase
+          .from("mindmaps")
+          .select("*")
+          .eq("id", id)
+          .maybeSingle();
+        if (error) throw error;
+        return data || null;
+      },
+      600
+    );
+    if (!mindmap) {
+      return res.status(404).json({ message: "Mind map not found" });
+    }
+    return res.json({ success: true, mindmap });
+  } catch (err) {
+    console.error("getMindmapById error:", err);
+    return res.status(500).json({ message: "Failed to load mind map", error: err.message });
+  }
+};
+
+export const upsertAdminMindmap = async (req, res) => {
+  try {
+    const id = req.params.id ? String(req.params.id).trim() : null;
+    const { title, goal = "Class 10", subject = "", topic = "", treeData, tree_data } = req.body || {};
+    const tree = treeData || tree_data;
+    if (!title || !tree || typeof tree !== "object") {
+      return res.status(400).json({ message: "title and treeData object are required" });
+    }
+    const countNodes = (node) => {
+      if (!node || typeof node !== "object") return 0;
+      const kids = Array.isArray(node.children) ? node.children : [];
+      return 1 + kids.reduce((acc, c) => acc + countNodes(c), 0);
+    };
+    const now = new Date().toISOString();
+    const payload = {
+      title: String(title).trim(),
+      goal: String(goal || "Class 10").trim(),
+      subject: String(subject || "").trim(),
+      topic: String(topic || "").trim(),
+      tree_data: tree,
+      node_count: countNodes(tree),
+      updated_at: now,
+    };
+
+    let saved;
+    if (id) {
+      const { data, error } = await supabase
+        .from("mindmaps")
+        .update(payload)
+        .eq("id", id)
+        .select("*")
+        .single();
+      if (error) throw error;
+      saved = data;
+      await deleteCache(`store:mindmap:${id}`).catch(() => {});
+    } else {
+      const { data, error } = await supabase
+        .from("mindmaps")
+        .insert({ ...payload, created_at: now })
+        .select("*")
+        .single();
+      if (error) throw error;
+      saved = data;
+    }
+
+    return res.json({ success: true, mindmap: saved });
+  } catch (err) {
+    console.error("upsertAdminMindmap error:", err);
+    return res.status(500).json({ message: "Failed to save mind map", error: err.message });
+  }
+};
+
+export const getAdminMindmapsPricing = async (req, res) => {
+  try {
+    const setting = await SystemSetting.findOne({ key: "store_settings" });
+    const saved = setting?.value?.mindmapsGlobalPricing || {};
+    const pricing = {
+      price: Number(saved.price ?? 0),
+      mrp: Number(saved.mrp ?? 49),
+      isFree: saved.isFree !== undefined ? Boolean(saved.isFree) : Number(saved.price ?? 0) <= 0,
+    };
+    const { count } = await supabase
+      .from("products")
+      .select("id", { count: "exact", head: true })
+      .eq("product_type", "mind_maps");
+    return res.json({
+      success: true,
+      pricing,
+      totalMindmapsProducts: count || 0,
+    });
+  } catch (err) {
+    console.error("getAdminMindmapsPricing error:", err);
+    return res.status(500).json({ message: "Failed to fetch mind maps pricing", error: err.message });
+  }
+};
+
+export const updateAdminMindmapsPricing = async (req, res) => {
+  try {
+    const { price = 0, mrp = 49, isFree, updateExistingPrices = true } = req.body || {};
+    const resolvedIsFree = isFree === true || isFree === "true" || Number(price) <= 0;
+    const resolvedPrice = resolvedIsFree ? 0 : Math.max(0, Number(price) || 0);
+    const resolvedMrp = Math.max(resolvedPrice, Number(mrp) || resolvedPrice);
+
+    const nextPricing = {
+      price: resolvedPrice,
+      mrp: resolvedMrp,
+      isFree: resolvedIsFree,
+      updatedAt: new Date().toISOString(),
+    };
+
+    let setting = await SystemSetting.findOne({ key: "store_settings" });
+    if (!setting) {
+      setting = await SystemSetting.create({
+        key: "store_settings",
+        value: { mindmapsGlobalPricing: nextPricing },
+      });
+    } else {
+      setting.value = { ...(setting.value || {}), mindmapsGlobalPricing: nextPricing };
+      await setting.save();
+    }
+
+    let updatedCount = 0;
+    if (updateExistingPrices !== false) {
+      const { data: updatedRows, error: updErr } = await supabase
+        .from("products")
+        .update({
+          price: resolvedPrice,
+          mrp: resolvedMrp,
+          is_free: resolvedIsFree,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("product_type", "mind_maps")
+        .select("id");
+
+      if (updErr) throw updErr;
+      updatedCount = Array.isArray(updatedRows) ? updatedRows.length : 0;
+      await clearCachePattern("store:*").catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      message:
+        updateExistingPrices !== false
+          ? `Global mind maps pricing saved and applied to ${updatedCount} mind map product(s).`
+          : "Global mind maps pricing saved for future products.",
+      pricing: nextPricing,
+      updatedCount,
+    });
+  } catch (err) {
+    console.error("updateAdminMindmapsPricing error:", err);
+    return res.status(500).json({ message: "Failed to update mind maps pricing", error: err.message });
+  }
+};
+
 export const createAdminProduct = async (req, res) => {
   try {
     const {
