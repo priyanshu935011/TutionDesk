@@ -2728,7 +2728,7 @@ export const getStudentNotes = async (req, res) => {
 
     for (const student of students) {
       const stIdStr = String(student._id || student.id || "").trim();
-      if (isStudentArchivedRecord(student) || !student.user) {
+      if (isStudentArchivedRecord(student)) {
         notesMap[stIdStr] = [];
         continue;
       }
@@ -2744,39 +2744,41 @@ export const getStudentNotes = async (req, res) => {
       const activeStudentBatchIds = Array.from(new Set(studentBatchIds.filter(Boolean)));
       const activeBatchIdsSet = new Set(activeStudentBatchIds);
 
-      const instQueryIds = [student.user];
-      let instExpired = false;
-      try {
-        let institute = await Institute.findById(student.user).select("_id adminUser status subscriptionEnd");
-        if (!institute) {
-          institute = await Institute.findOne({ adminUser: student.user }).select("_id adminUser status subscriptionEnd");
-        }
-        if (!institute) {
-          const uDoc = await User.findById(student.user).select("institute");
-          if (uDoc && uDoc.institute) {
-            institute = await Institute.findById(uDoc.institute).select("_id adminUser status subscriptionEnd");
+      const instQueryIds = [];
+      let canIncludeInstituteNotes = false;
+      if (student.user) {
+        instQueryIds.push(student.user);
+        try {
+          let institute = await Institute.findById(student.user).select("_id adminUser status subscriptionEnd");
+          if (!institute) {
+            institute = await Institute.findOne({ adminUser: student.user }).select("_id adminUser status subscriptionEnd");
           }
-        }
-        if (!institute || isSubscriptionExpired(institute)) {
-          instExpired = true;
-        } else {
-          instQueryIds.push(String(institute._id));
-          if (institute.adminUser) instQueryIds.push(String(institute.adminUser));
-        }
-      } catch (_) {}
-      if (instExpired) {
-        notesMap[stIdStr] = [];
-        continue;
+          if (!institute) {
+            const uDoc = await User.findById(student.user).select("institute");
+            if (uDoc && uDoc.institute) {
+              institute = await Institute.findById(uDoc.institute).select("_id adminUser status subscriptionEnd");
+            }
+          }
+          if (institute && !isSubscriptionExpired(institute)) {
+            canIncludeInstituteNotes = true;
+            instQueryIds.push(String(institute._id));
+            if (institute.adminUser) instQueryIds.push(String(institute.adminUser));
+          }
+        } catch (_) {}
       }
-      const cleanInstIds = Array.from(new Set(instQueryIds.filter(Boolean)));
+      const cleanInstIds = canIncludeInstituteNotes
+        ? Array.from(new Set(instQueryIds.filter(Boolean)))
+        : [];
 
-      const studentNotes = await Note.find({
-        $or: [
-          { institute: { $in: cleanInstIds } },
-          { students: student._id || student.id },
-          { student_ids: student._id || student.id },
-        ],
-      })
+      const noteOrClauses = [
+        { students: student._id || student.id },
+        { student_ids: student._id || student.id },
+      ];
+      if (cleanInstIds.length > 0) {
+        noteOrClauses.unshift({ institute: { $in: cleanInstIds } });
+      }
+
+      const studentNotes = await Note.find({ $or: noteOrClauses })
         .sort({ createdAt: -1 })
         .populate("batch", "name");
 
@@ -2862,6 +2864,103 @@ export const getStudentNotes = async (req, res) => {
           passExpired: isPassLocked,
         };
       });
+
+      // Also synthesize any paid Store digital items (Notes, Mind Maps, PYQs, Formulas, custom)
+      // directly from orders so direct students or orders where Note.create was skipped always see them in Notes.
+      try {
+        const existingUrls = new Set(
+          filteredNotes
+            .map((n) => String(n.pdfUrl || n.pdf_url || n.file_url || "").trim())
+            .filter(Boolean)
+        );
+        const existingTitles = new Set(
+          filteredNotes
+            .map((n) => String(n.title || "").trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const { data: paidOrders } = await supabase
+          .from("orders")
+          .select("id, order_number, payment_method, items, created_at")
+          .in("student_id", sIdCandidates)
+          .eq("payment_status", "paid")
+          .order("created_at", { ascending: false });
+
+        for (const ord of paidOrders || []) {
+          const isPassOrder =
+            String(ord.payment_method || "").toLowerCase() === "classtech_pass" ||
+            String(ord.order_number || "").startsWith("PASS-");
+          const passLocked = isPassOrder && !passAccess.hasActivePass;
+          const items = Array.isArray(ord.items) ? ord.items : [];
+          items.forEach((it, idx) => {
+            const pType = String(it?.productType || it?.product_type || "").toLowerCase();
+            if (
+              pType === "test_series" ||
+              pType === "flashcards" ||
+              pType === "flashcard" ||
+              pType === "offline" ||
+              pType === "classtech_pass" ||
+              it?.isDigital === false
+            ) {
+              return;
+            }
+            const url = String(
+              it?.notesPdfUrl || it?.notes_pdf_url || it?.digitalFileUrl || it?.digital_file_url || ""
+            ).trim();
+            if (!url) return;
+            const title = String(it?.notesTitle || it?.title || "Study Material").trim();
+            if (existingUrls.has(url) || existingTitles.has(title.toLowerCase())) return;
+            existingUrls.add(url);
+            existingTitles.add(title.toLowerCase());
+
+            const metaFromPass =
+              (url && passAccess.noteMetadataByUrl.get(url)) ||
+              passAccess.noteMetadataByOrderNumber.get(ord.order_number) ||
+              null;
+
+            const matType =
+              String(it?.notesType || it?.notes_type || metaFromPass?.notesType || "").trim() ||
+              (pType === "mind_maps"
+                ? "Mind Maps"
+                : pType === "pyqs"
+                ? "PYQs"
+                : pType === "formulas"
+                ? "Formulas"
+                : "Chapter Notes");
+
+            const resolvedSubject =
+              String(it?.subject || metaFromPass?.subject || "General").trim() || "General";
+            const resolvedTopic = String(it?.topic || metaFromPass?.topic || "").trim();
+
+            filteredNotes.unshift({
+              id: `order_${ord.id}_${idx}`,
+              _id: `order_${ord.id}_${idx}`,
+              title,
+              pdfUrl: url,
+              pdf_url: url,
+              file_url: url,
+              pdfPublicId: `store_${ord.order_number}`,
+              subject: resolvedSubject,
+              topic: resolvedTopic,
+              chapter: resolvedTopic,
+              notesType: matType,
+              materialType: matType,
+              type: matType,
+              goal: String(it?.goal || metaFromPass?.goal || "").trim(),
+              category: "Store Notes",
+              isPurchased: true,
+              isInstituteNote: false,
+              unlockedViaPass: isPassOrder,
+              isPassLocked: passLocked,
+              passExpired: passLocked,
+              createdAt: ord.created_at,
+              created_at: ord.created_at,
+            });
+          });
+        }
+      } catch (ordSyncErr) {
+        console.warn("getStudentNotes paid orders fallback notice:", ordSyncErr.message);
+      }
+
       notesMap[stIdStr] = filteredNotes;
     }
 

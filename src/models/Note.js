@@ -5,7 +5,8 @@ const noteSchema = new mongoose.Schema(
     institute: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Institute",
-      required: true,
+      required: false,
+      default: null,
     },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
