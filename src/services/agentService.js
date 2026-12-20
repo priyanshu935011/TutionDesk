@@ -319,7 +319,8 @@ ${questionSchemaExample}
 
   let rawText = "";
   if (useOpenAi) {
-    const oaiModel = String(globalAi?.bulkTestModel || "gpt-5-nano").trim();
+    const rawBulk = String(globalAi?.bulkTestModel || "gpt-5.4-nano").trim();
+    const oaiModel = rawBulk === "gpt-5-nano" ? "gpt-5.4-nano" : rawBulk;
     const oaiResp = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: {

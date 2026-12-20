@@ -4258,7 +4258,7 @@ export const getAdminAiSettings = async (req, res) => {
       model: chosenModel,
       defaultModel: chosenModel,
       bulkTestProvider: val.bulkTestProvider || (val.openaiApiKey ? "openai" : "gemini"),
-      bulkTestModel: val.bulkTestModel || (val.bulkTestProvider === "openai" || (!val.bulkTestProvider && val.openaiApiKey) ? "gpt-5-nano" : "gemini-3.5-flash-lite"),
+      bulkTestModel: val.bulkTestModel && val.bulkTestModel !== "gpt-5-nano" ? val.bulkTestModel : (val.bulkTestProvider === "openai" || (!val.bulkTestProvider && val.openaiApiKey) ? "gpt-5.4-nano" : "gemini-3.5-flash-lite"),
       rates: {
         query: qRate,
         vision: vRate,
@@ -4317,7 +4317,7 @@ export const updateAdminAiSettings = async (req, res) => {
     const chosenModel = defaultModel || model || setting?.value?.model || "gemini-3.5-flash";
     const resolvedProvider = provider || (String(chosenModel).startsWith("gpt-") ? "openai" : (setting?.value?.provider || "gemini"));
     const resolvedBulkProvider = bulkTestProvider || setting?.value?.bulkTestProvider || (openaiApiKey ? "openai" : "gemini");
-    const resolvedBulkModel = bulkTestModel || setting?.value?.bulkTestModel || (resolvedBulkProvider === "openai" ? "gpt-5-nano" : "gemini-3.5-flash-lite");
+    const resolvedBulkModel = (bulkTestModel && bulkTestModel !== "gpt-5-nano" ? bulkTestModel : null) || setting?.value?.bulkTestModel || (resolvedBulkProvider === "openai" ? "gpt-5.4-nano" : "gemini-3.5-flash-lite");
     const isGloballyEnabled = aiEnabledGlobally !== undefined
       ? Boolean(aiEnabledGlobally)
       : (defaultEnabled !== undefined ? Boolean(defaultEnabled) : (setting?.value?.aiEnabledGlobally ?? true));
@@ -4397,7 +4397,7 @@ export const testOpenAiCredentials = async (req, res) => {
     if (!resolvedKey) {
       return res.status(400).json({ success: false, message: "Please enter an OpenAI API key first." });
     }
-    const testModel = String(model || "gpt-5-nano").trim();
+    const testModel = String(model === "gpt-5-nano" || !model ? "gpt-5.4-nano" : model).trim();
     const resp = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: {
