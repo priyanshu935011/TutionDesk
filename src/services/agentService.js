@@ -329,7 +329,7 @@ ${questionSchemaExample}
       },
       body: JSON.stringify({
         model: oaiModel,
-        ...(oaiModel.startsWith("gpt-5") ? { reasoning_effort: "minimal" } : { temperature: 0.35 }),
+        ...(oaiModel.startsWith("gpt-5") ? { reasoning_effort: "none" } : { temperature: 0.35 }),
         messages: [
           {
             role: "system",
