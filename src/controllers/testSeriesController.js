@@ -111,21 +111,71 @@ export const getCategories = async (req, res) => {
 
     const taxonomy = readCategoryTaxonomy();
 
-    // Query distinct subjects and topics from test_series to merge into taxonomy
-    let existingTests = [];
-    try {
-      existingTests = await TestSeries.find({}).select("category subject topic");
-    } catch (_) {}
-
+    // Aggregate exact test counts + distinct subjects/topics WITHOUT loading full test_series rows
     const testsTaxonomy = {};
-    for (const t of existingTests) {
-      const catKey = String(t.category || "General").toLowerCase().trim();
-      const subName = String(t.subject || "General").trim();
-      const topName = String(t.topic || "General").trim();
+    const categoryCounts = {}; // catKey -> { total, unlocked, locked }
+    const subjectCounts = {}; // `${catKey}||${subLower}` -> total
+    const topicCounts = {}; // `${catKey}||${subLower}||${topLower}` -> total
+
+    const addAggRow = (catRaw, subRaw, topRaw, isLocked, cnt) => {
+      const catKey = String(catRaw || "General").toLowerCase().trim();
+      const subName = String(subRaw || "General").trim();
+      const topName = String(topRaw || "General").trim();
+      const subLower = subName.toLowerCase();
+      const topLower = topName.toLowerCase();
+      const n = Number(cnt || 1);
 
       if (!testsTaxonomy[catKey]) testsTaxonomy[catKey] = {};
       if (!testsTaxonomy[catKey][subName]) testsTaxonomy[catKey][subName] = new Set();
       if (topName) testsTaxonomy[catKey][subName].add(topName);
+
+      if (!categoryCounts[catKey]) categoryCounts[catKey] = { total: 0, unlocked: 0, locked: 0 };
+      categoryCounts[catKey].total += n;
+      if (isLocked) categoryCounts[catKey].locked += n;
+      else categoryCounts[catKey].unlocked += n;
+
+      const sk = `${catKey}||${subLower}`;
+      subjectCounts[sk] = (subjectCounts[sk] || 0) + n;
+
+      const tk = `${catKey}||${subLower}||${topLower}`;
+      topicCounts[tk] = (topicCounts[tk] || 0) + n;
+    };
+
+    let usedPgAgg = false;
+    try {
+      const pgRes = await queryPg(
+        `SELECT COALESCE(NULLIF(TRIM(category), ''), 'General') AS category,
+                COALESCE(NULLIF(TRIM(subject), ''), 'General') AS subject,
+                COALESCE(NULLIF(TRIM(topic), ''), 'General') AS topic,
+                COALESCE(is_locked, false) AS is_locked,
+                COUNT(*)::int AS cnt
+         FROM test_series
+         GROUP BY 1, 2, 3, 4`
+      );
+      if (pgRes && Array.isArray(pgRes.rows)) {
+        usedPgAgg = true;
+        for (const r of pgRes.rows) {
+          addAggRow(r.category, r.subject, r.topic, Boolean(r.is_locked), r.cnt);
+        }
+      }
+    } catch (_) {}
+
+    if (!usedPgAgg) {
+      try {
+        let from = 0;
+        while (true) {
+          const { data: rows, error: sbErr } = await supabase
+            .from("test_series")
+            .select("category, subject, topic, is_locked")
+            .range(from, from + 999);
+          if (sbErr || !rows || rows.length === 0) break;
+          for (const t of rows) {
+            addAggRow(t.category, t.subject, t.topic, Boolean(t.is_locked), 1);
+          }
+          if (rows.length < 1000) break;
+          from += 1000;
+        }
+      } catch (_) {}
     }
 
     const categories = (dbCategories || []).map((c) => {
@@ -145,11 +195,13 @@ export const getCategories = async (req, res) => {
       taxSubjects.forEach((sub) => {
         if (!sub || !sub.name) return;
         const sName = String(sub.name).trim();
+        const sLower = sName.toLowerCase();
         const topics = Array.isArray(sub.topics) ? [...sub.topics] : [];
-        subjectMap.set(sName.toLowerCase(), {
+        subjectMap.set(sLower, {
           name: sName,
           icon: sub.icon || "📚",
           topics: topics.map((t) => String(t).trim()).filter(Boolean),
+          testCount: subjectCounts[`${catKey}||${sLower}`] || 0,
         });
       });
 
@@ -162,21 +214,42 @@ export const getCategories = async (req, res) => {
               name: sName,
               icon: "📚",
               topics: Array.from(topSet),
+              testCount: subjectCounts[`${catKey}||${sLower}`] || 0,
             });
           } else {
             const existingSub = subjectMap.get(sLower);
             const topicSet = new Set(existingSub.topics);
             topSet.forEach((t) => topicSet.add(t));
             existingSub.topics = Array.from(topicSet);
+            existingSub.testCount = subjectCounts[`${catKey}||${sLower}`] || existingSub.testCount || 0;
           }
         }
       }
+
+      // Attach per-topic counts onto each subject
+      const subjectsWithCounts = Array.from(subjectMap.values()).map((sub) => {
+        const sLower = sub.name.toLowerCase();
+        const tCounts = {};
+        (sub.topics || []).forEach((tp) => {
+          const tLower = String(tp).toLowerCase().trim();
+          tCounts[tLower] = topicCounts[`${catKey}||${sLower}||${tLower}`] || 0;
+        });
+        return {
+          ...sub,
+          topicCounts: tCounts,
+        };
+      });
+
+      const catStats = categoryCounts[catKey] || { total: 0, unlocked: 0, locked: 0 };
 
       return {
         id: c._id || c.id,
         name: c.name,
         icon: c.icon || "📝",
-        subjects: Array.from(subjectMap.values()),
+        testCount: catStats.total,
+        unlockedCount: catStats.unlocked,
+        lockedCount: catStats.locked,
+        subjects: subjectsWithCounts,
       };
     });
 
