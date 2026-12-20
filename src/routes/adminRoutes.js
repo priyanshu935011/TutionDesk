@@ -66,6 +66,7 @@ import {
   deleteAdminInstituteBranch,
   updateAdminAiSettings,
   testSarvamCredentials,
+  testOpenAiCredentials,
   topupInstituteAiWallet,
   updateInstituteAiConfig,
   getAdminFestivalTheme,
@@ -233,6 +234,7 @@ router.get("/ai-settings", getAdminAiSettings);
 router.post("/ai-settings", updateAdminAiSettings);
 router.put("/ai-settings", updateAdminAiSettings);
 router.post("/ai-settings/test-sarvam", testSarvamCredentials);
+router.post("/ai-settings/test-openai", testOpenAiCredentials);
 router.get("/festival-theme", getAdminFestivalTheme);
 
 // Storage Increase Packs Routes (Super Admin & Institute Topup)

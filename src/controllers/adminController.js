@@ -4257,6 +4257,8 @@ export const getAdminAiSettings = async (req, res) => {
       provider: val.provider || "gemini",
       model: chosenModel,
       defaultModel: chosenModel,
+      bulkTestProvider: val.bulkTestProvider || (val.openaiApiKey ? "openai" : "gemini"),
+      bulkTestModel: val.bulkTestModel || (val.bulkTestProvider === "openai" || (!val.bulkTestProvider && val.openaiApiKey) ? "gpt-5-nano" : "gemini-3.5-flash-lite"),
       rates: {
         query: qRate,
         vision: vRate,
@@ -4293,6 +4295,8 @@ export const updateAdminAiSettings = async (req, res) => {
       provider,
       model,
       defaultModel,
+      bulkTestProvider,
+      bulkTestModel,
       rates,
       aiQueryRate,
       aiVisionRate,
@@ -4311,6 +4315,9 @@ export const updateAdminAiSettings = async (req, res) => {
     const dRate = Number(aiDoubtRate ?? rates?.doubt ?? setting?.value?.rates?.doubt ?? 0.25);
     const finalCreditsPerRupee = Number(aiCreditsPerRupee ?? creditsPerRupee ?? setting?.value?.aiCreditsPerRupee ?? 10);
     const chosenModel = defaultModel || model || setting?.value?.model || "gemini-3.5-flash";
+    const resolvedProvider = provider || (String(chosenModel).startsWith("gpt-") ? "openai" : (setting?.value?.provider || "gemini"));
+    const resolvedBulkProvider = bulkTestProvider || setting?.value?.bulkTestProvider || (openaiApiKey ? "openai" : "gemini");
+    const resolvedBulkModel = bulkTestModel || setting?.value?.bulkTestModel || (resolvedBulkProvider === "openai" ? "gpt-5-nano" : "gemini-3.5-flash-lite");
     const isGloballyEnabled = aiEnabledGlobally !== undefined
       ? Boolean(aiEnabledGlobally)
       : (defaultEnabled !== undefined ? Boolean(defaultEnabled) : (setting?.value?.aiEnabledGlobally ?? true));
@@ -4324,9 +4331,11 @@ export const updateAdminAiSettings = async (req, res) => {
       sarvamSttModel: sarvamSttModel || setting?.value?.sarvamSttModel || "saaras:v4",
       sarvamTtsModel: sarvamTtsModel || setting?.value?.sarvamTtsModel || "bulbul:v3",
       sarvamPace: sarvamPace !== undefined ? Number(sarvamPace) : (setting?.value?.sarvamPace ?? 1.0),
-      provider: provider || setting?.value?.provider || "gemini",
+      provider: resolvedProvider,
       model: chosenModel,
       defaultModel: chosenModel,
+      bulkTestProvider: resolvedBulkProvider,
+      bulkTestModel: resolvedBulkModel,
       rates: {
         query: qRate,
         vision: vRate,
@@ -4375,6 +4384,47 @@ export const testSarvamCredentials = async (req, res) => {
   } catch (error) {
     console.error("testSarvamCredentials error:", error);
     return res.status(500).json({ success: false, message: error.message || "Failed to test Sarvam AI credentials" });
+  }
+};
+
+export const testOpenAiCredentials = async (req, res) => {
+  try {
+    const { apiKey, model } = req.body || {};
+    const setting = await SystemSetting.findOne({ key: "ai_global_settings" });
+    const resolvedKey = String(
+      apiKey || setting?.value?.openaiApiKey || process.env.OPENAI_API_KEY || ""
+    ).trim();
+    if (!resolvedKey) {
+      return res.status(400).json({ success: false, message: "Please enter an OpenAI API key first." });
+    }
+    const testModel = String(model || "gpt-5-nano").trim();
+    const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${resolvedKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: testModel,
+        messages: [{ role: "user", content: "Reply with OK" }],
+        max_completion_tokens: 10,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return res.status(resp.status).json({
+        success: false,
+        message: data?.error?.message || `OpenAI returned HTTP ${resp.status}`,
+      });
+    }
+    return res.json({
+      success: true,
+      message: `OpenAI key verified (${data?.model || testModel} ready)!`,
+      model: data?.model || testModel,
+    });
+  } catch (error) {
+    console.error("testOpenAiCredentials error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Failed to test OpenAI key" });
   }
 };
 

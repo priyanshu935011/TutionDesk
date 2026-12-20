@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { supabase } from "../utils/supabase.js";
-import { callGeminiRaw, extractJsonFromText, repairCorruptedLatex } from "./aiService.js";
+import { callGeminiRaw, extractJsonFromText, getAiGlobalSettings, repairCorruptedLatex } from "./aiService.js";
 import TestSeries from "../models/TestSeries.js";
 import { ensureStoreProductForTestSeries } from "./storeSyncService.js";
 
@@ -258,37 +258,21 @@ export async function generateDraftForQueueItem(queueItem) {
   const includeComprehension = Boolean(queueItem.include_comprehension);
 
   const comprehensionNote = includeComprehension
-    ? `Include 1 Reading Comprehension passage (120-180 words) with 3-4 linked questions sharing the same "passageId": "passage_1", "passageTitle", and "passageText", with "type": "comprehension". The remaining questions should be "single_choice".`
-    : `All questions should be "single_choice" with 4 distinct options (A, B, C, D).`;
+    ? `Include 1 Reading Comprehension passage (110-150 words) with 3-4 linked questions sharing "passageId": "passage_1", "passageTitle", "passageText", and "type": "comprehension". Remaining questions must be "single_choice".`
+    : `All questions must be single-choice with 4 distinct options (A, B, C, D).`;
 
-  const prompt = `You are an expert Indian competitive exam paper setter for ${category}.
-Create a high-quality, 100% original, factually accurate mock test series on:
-- Exam / Category: ${category}
-- Subject: ${subject}
-- Topic / Chapter: ${topic}
-- Difficulty: ${difficulty}
-- Total Questions: ${questionCount}
-- Marks per Question: ${marksPerQuestion} (Negative marking: -${negativeMarks})
+  const hindiNote =
+    subject.toLowerCase() === "hindi"
+      ? `Write all questions, options, and explanations in clean Devanagari Hindi.`
+      : "";
 
-${comprehensionNote}
-
-Requirements:
-1. Every question must be exam-relevant, unambiguous, and have exactly ONE verified correct answer (for single_choice / comprehension).
-2. Provide a clean, notebook-style step-by-step "explanation" for every question, with each step on a NEW line separated by \\n (e.g. "Given: ...\\nStep 1: ...\\nStep 2: ...\\nTherefore, the correct option is (A)."). Never cram the whole solution into one paragraph.
-3. Format ALL mathematical expressions, powers, subscripts, roots, and fractions using proper LaTeX inside $...$ (for example: $(k^2 + 1)$, $\\dfrac{p^2 - 1}{p^2 + 1}$). NEVER write raw "/" for fractions or unwrapped "^" powers in questions, options, or explanations. For currency amounts, write plain "USD 5,000" or "₹5,000" outside LaTeX — NEVER put "\\$" inside $...$ math delimiters.
-4. Avoid duplicate or near-duplicate questions.
-4. Return STRICT JSON ONLY (no markdown prose outside JSON) matching this exact structure:
-{
-  "title": "${topic} (${difficulty} Practice Test)",
-  "description": "1-2 sentence overview of what concepts this test covers.",
-  "instructions": "Standard exam instructions mentioning marks and negative marking.",
-  "questions": [
-    {
+  const questionSchemaExample = includeComprehension
+    ? `    {
       "type": "single_choice",
       "passageId": "",
       "passageTitle": "",
       "passageText": "",
-      "question": "Full question statement",
+      "question": "Question statement",
       "options": [
         { "id": "A", "text": "Option A" },
         { "id": "B", "text": "Option B" },
@@ -296,20 +280,134 @@ Requirements:
         { "id": "D", "text": "Option D" }
       ],
       "correctAnswers": ["A"],
-      "marks": ${marksPerQuestion},
-      "negativeMarks": ${negativeMarks},
-      "explanation": "Clear explanation of why A is correct."
-    }
+      "explanation": "Step 1: ...\\nTherefore, option (A) is correct."
+    }`
+    : `    {
+      "question": "Question statement",
+      "options": [
+        { "id": "A", "text": "Option A" },
+        { "id": "B", "text": "Option B" },
+        { "id": "C", "text": "Option C" },
+        { "id": "D", "text": "Option D" }
+      ],
+      "correctAnswers": ["A"],
+      "explanation": "Step 1: ...\\nTherefore, option (A) is correct."
+    }`;
+
+  const prompt = `Expert ${category} paper setter. Generate ${questionCount} original, NCERT/CBSE-aligned MCQs:
+Category: ${category} | Subject: ${subject} | Topic: ${topic} | Difficulty: ${difficulty} | Marks: +${marksPerQuestion}/-${negativeMarks}
+${comprehensionNote}
+${hindiNote}
+Rules:
+1. One verified correct answer per question; no duplicate questions.
+2. Concise notebook-style step-by-step "explanation" (2-4 short lines separated by \\n, ending with "Therefore, the correct option is (X).").
+3. Format math/chemistry/physics formulas, powers, subscripts, roots, and fractions using LaTeX inside $...$ (e.g. $\\dfrac{a}{b}$, $(k^2+1)$). Write currency like ₹500 outside $...$.
+4. Return STRICT JSON ONLY:
+{
+  "title": "${topic} (${difficulty} Practice Test)",
+  "description": "1-2 sentence overview.",
+  "instructions": "Standard exam instructions (+${marksPerQuestion}/-${negativeMarks}).",
+  "questions": [
+${questionSchemaExample}
   ]
 }`;
 
-  const rawText = await callGeminiRaw({
-    prompt,
-    systemInstruction:
-      "You are a strict JSON exam generator API. Return ONLY a single valid JSON object matching the exact schema requested. Do not wrap in commentary or prose. Escape all double quotes and backslashes inside strings properly.",
-    temperature: 0.35,
-    timeout: 90000,
-  });
+  const globalAi = await getAiGlobalSettings().catch(() => ({}));
+  const useOpenAi =
+    (globalAi?.bulkTestProvider || (globalAi?.openaiApiKey ? "openai" : "gemini")) === "openai" &&
+    Boolean(globalAi?.openaiApiKey);
+
+  let rawText = "";
+  if (useOpenAi) {
+    const oaiModel = String(globalAi?.bulkTestModel || "gpt-5-nano").trim();
+    const oaiResp = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${globalAi.openaiApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: oaiModel,
+        ...(oaiModel.startsWith("gpt-5") ? { reasoning_effort: "minimal" } : { temperature: 0.35 }),
+        messages: [
+          {
+            role: "system",
+            content: "You are a strict JSON exam generator API. Return ONLY valid JSON matching the requested schema.",
+          },
+          { role: "user", content: prompt },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "test_series_draft",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["title", "description", "instructions", "questions"],
+              properties: {
+                title: { type: "string" },
+                description: { type: "string" },
+                instructions: { type: "string" },
+                questions: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: includeComprehension
+                      ? ["type", "passageId", "passageTitle", "passageText", "question", "options", "correctAnswers", "explanation"]
+                      : ["question", "options", "correctAnswers", "explanation"],
+                    properties: {
+                      ...(includeComprehension
+                        ? {
+                            type: { type: "string", enum: ["single_choice", "comprehension"] },
+                            passageId: { type: "string" },
+                            passageTitle: { type: "string" },
+                            passageText: { type: "string" },
+                          }
+                        : {}),
+                      question: { type: "string" },
+                      options: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          additionalProperties: false,
+                          required: ["id", "text"],
+                          properties: {
+                            id: { type: "string", enum: ["A", "B", "C", "D"] },
+                            text: { type: "string" },
+                          },
+                        },
+                      },
+                      correctAnswers: {
+                        type: "array",
+                        items: { type: "string", enum: ["A", "B", "C", "D"] },
+                      },
+                      explanation: { type: "string" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(90000),
+    });
+    const oaiData = await oaiResp.json().catch(() => ({}));
+    if (!oaiResp.ok) {
+      throw new Error(oaiData?.error?.message || `OpenAI HTTP ${oaiResp.status}`);
+    }
+    rawText = oaiData?.choices?.[0]?.message?.content || "";
+  } else {
+    rawText = await callGeminiRaw({
+      prompt,
+      systemInstruction:
+        "You are a strict JSON exam generator API. Return ONLY a single valid JSON object matching the exact schema requested. Do not wrap in commentary or prose. Escape all double quotes and backslashes inside strings properly.",
+      temperature: 0.35,
+      timeout: 90000,
+    });
+  }
 
   if (!rawText || typeof rawText !== "string") {
     throw new Error("AI model returned an empty response.");
