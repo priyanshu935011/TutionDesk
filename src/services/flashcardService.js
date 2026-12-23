@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { supabase } from "../utils/supabase.js";
 import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
 import { autoIngestFromFlashcard } from "./mistakeBookService.js";
@@ -378,7 +379,22 @@ Respond strictly with valid JSON in this exact structure:
     (hasCustomTitle ? String(deckTitle).trim() : (cleanChapter ? `${cleanChapter} Revision` : `${cleanSubject} Revision`));
   const rawCards = parsed.cards;
 
-  // Persist to Supabase
+  // Build embedded JSONB cards (1 deck = 1 row)
+  const nowIso = new Date().toISOString();
+  const embeddedCards = rawCards.map((c, idx) => ({
+    id: crypto.randomUUID(),
+    question: String(c.question || `Question ${idx + 1}`).trim(),
+    answer: String(c.answer || "Answer not available").trim(),
+    explanation: String(c.explanation || "").trim(),
+    card_type: String(c.card_type || "conceptual").toLowerCase(),
+    difficulty: String(c.difficulty || "medium").toLowerCase(),
+    topic: String(c.topic || cleanChapter || cleanSubject).trim(),
+    source_page: Number(c.source_page) || null,
+    source_excerpt: String(c.source_excerpt || "").trim(),
+    position: idx + 1,
+  }));
+
+  // Persist to Supabase (single INSERT into flashcard_decks)
   const deckPayload = {
     user_id: String(userId),
     institute_id: instituteId ? String(instituteId) : null,
@@ -390,12 +406,15 @@ Respond strictly with valid JSON in this exact structure:
     source_type: sourceType,
     difficulty,
     card_types: Array.isArray(cardTypes) ? cardTypes : [cardTypes],
-    total_cards: rawCards.length,
+    total_cards: embeddedCards.length,
     mastered_cards: 0,
-    due_cards: rawCards.length,
+    due_cards: embeddedCards.length,
     last_studied_at: null,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    cards: embeddedCards,
+    card_progress: {},
+    source_deck_id: null,
+    created_at: nowIso,
+    updated_at: nowIso,
   };
 
   let savedDeck = null;
@@ -405,58 +424,17 @@ Respond strictly with valid JSON in this exact structure:
     const { data: deckData, error: deckError } = await supabase
       .from("flashcard_decks")
       .insert(deckPayload)
-      .select()
+      .select("id, user_id, institute_id, title, description, subject, chapter, topic, source_type, difficulty, card_types, total_cards, mastered_cards, due_cards, last_studied_at, created_at, updated_at")
       .single();
 
     if (deckError) throw deckError;
     savedDeck = deckData;
-
-    const cardsPayload = rawCards.map((c, idx) => ({
+    savedCards = embeddedCards.map((c) => ({
+      ...c,
       deck_id: savedDeck.id,
-      question: String(c.question || `Question ${idx + 1}`).trim(),
-      answer: String(c.answer || "Answer not available").trim(),
-      explanation: String(c.explanation || "").trim(),
-      card_type: String(c.card_type || "conceptual").toLowerCase(),
-      difficulty: String(c.difficulty || "medium").toLowerCase(),
-      topic: String(c.topic || cleanChapter || cleanSubject).trim(),
-      source_page: Number(c.source_page) || null,
-      source_excerpt: String(c.source_excerpt || "").trim(),
-      position: idx + 1,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      created_at: nowIso,
+      updated_at: nowIso,
     }));
-
-    const { data: cardsData, error: cardsError } = await supabase
-      .from("flashcards")
-      .insert(cardsPayload)
-      .select();
-
-    if (cardsError) throw cardsError;
-    savedCards = cardsData || [];
-
-    // Initialize progress for each card
-    if (savedCards.length > 0) {
-      const progressPayload = savedCards.map(sc => ({
-        user_id: String(userId),
-        flashcard_id: sc.id,
-        deck_id: savedDeck.id,
-        state: "new",
-        repetitions: 0,
-        interval_days: 0,
-        ease_factor: 2.5,
-        last_rating: 0,
-        next_review_at: new Date().toISOString(), // Due immediately
-        last_reviewed_at: null,
-        total_reviews: 0,
-        correct_reviews: 0,
-        consecutive_correct: 0,
-        is_bookmarked: false,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }));
-
-      await supabase.from("flashcard_progress").upsert(progressPayload, { onConflict: "user_id,flashcard_id" });
-    }
   } catch (dbErr) {
     console.warn("[Flashcards] Supabase write failed, falling back to local store:", dbErr.message);
 
@@ -528,7 +506,59 @@ Respond strictly with valid JSON in this exact structure:
 }
 
 /**
- * Fetch Student Dashboard Data
+ * Helper: Resolve cards array for a deck (embedded JSONB, zero-copy source_deck_id, or legacy fallback)
+ */
+async function resolveDeckCards(deck) {
+  if (!deck) return [];
+  if (Array.isArray(deck.cards) && deck.cards.length > 0) {
+    return deck.cards;
+  }
+  if (deck.source_deck_id) {
+    const { data: srcDeck } = await supabase
+      .from("flashcard_decks")
+      .select("cards")
+      .eq("id", deck.source_deck_id)
+      .maybeSingle();
+    if (Array.isArray(srcDeck?.cards) && srcDeck.cards.length > 0) {
+      return srcDeck.cards;
+    }
+  }
+  // Safe transition fallback if legacy flashcards table still has unmigrated rows
+  const lookupDeckId = deck.source_deck_id || deck.id;
+  const { data: legacyCards } = await supabase
+    .from("flashcards")
+    .select("id, question, answer, explanation, card_type, difficulty, topic, source_page, source_excerpt, position")
+    .eq("deck_id", lookupDeckId)
+    .order("position", { ascending: true });
+  return legacyCards || [];
+}
+
+/**
+ * Helper: Compute deck mastery & due stats from lazy card_progress JSONB map.
+ * Cards absent from card_progress are treated as state="new" and immediately due.
+ */
+function computeDeckStatsFromProgress(totalCards, cardProgress, nowIso, todayStartIso = null) {
+  const total = Math.max(0, Number(totalCards) || 0);
+  const progMap = cardProgress && typeof cardProgress === "object" ? cardProgress : {};
+  let mastered = 0;
+  let notDue = 0;
+  let completedToday = 0;
+
+  for (const p of Object.values(progMap)) {
+    if (!p || typeof p !== "object") continue;
+    if (p.state === "mastered") mastered++;
+    if (p.next_review_at && p.next_review_at > nowIso) notDue++;
+    if (todayStartIso && p.last_reviewed_at && p.last_reviewed_at >= todayStartIso) {
+      completedToday++;
+    }
+  }
+
+  const due = Math.max(0, total - notDue);
+  return { total, mastered, due, completedToday };
+}
+
+/**
+ * Fetch Student Dashboard Data (single query on flashcard_decks, omitting heavy cards JSONB)
  */
 export async function getDashboardOverview(userId, instituteId = null) {
   const uid = String(userId);
@@ -542,54 +572,29 @@ export async function getDashboardOverview(userId, instituteId = null) {
   let completedToday = 0;
 
   try {
-    // 1. Fetch all decks for user
+    // Single lightweight query — intentionally excludes heavy `cards` JSONB blob
     const { data: deckRows, error: deckErr } = await supabase
       .from("flashcard_decks")
-      .select("*")
+      .select(
+        "id, user_id, institute_id, title, description, subject, chapter, topic, source_type, source_deck_id, difficulty, card_types, total_cards, mastered_cards, due_cards, last_studied_at, card_progress, is_public, metadata, created_at, updated_at"
+      )
       .eq("user_id", uid)
       .order("created_at", { ascending: false });
 
     if (deckErr) throw deckErr;
-    decks = deckRows || [];
+    const rawDecks = deckRows || [];
 
-    // 2. Fetch progress stats for user
-    const { data: progRows, error: progErr } = await supabase
-      .from("flashcard_progress")
-      .select("state, next_review_at, last_reviewed_at, is_bookmarked, deck_id")
-      .eq("user_id", uid);
+    decks = rawDecks.map((d) => {
+      const stats = computeDeckStatsFromProgress(d.total_cards, d.card_progress, nowIso, todayStartIso);
+      totalCards += stats.total;
+      dueToday += stats.due;
+      masteredCards += stats.mastered;
+      completedToday += stats.completedToday;
 
-    if (progErr) throw progErr;
-    const progressList = progRows || [];
-
-    totalCards = progressList.length;
-    for (const p of progressList) {
-      if (p.next_review_at && p.next_review_at <= nowIso) {
-        dueToday++;
-      }
-      if (p.state === "mastered") {
-        masteredCards++;
-      }
-      if (p.last_reviewed_at && p.last_reviewed_at >= todayStartIso) {
-        completedToday++;
-      }
-    }
-
-    // Compute per-deck progress
-    const deckStatsMap = {};
-    for (const p of progressList) {
-      if (!deckStatsMap[p.deck_id]) {
-        deckStatsMap[p.deck_id] = { total: 0, mastered: 0, due: 0 };
-      }
-      deckStatsMap[p.deck_id].total++;
-      if (p.state === "mastered") deckStatsMap[p.deck_id].mastered++;
-      if (p.next_review_at && p.next_review_at <= nowIso) deckStatsMap[p.deck_id].due++;
-    }
-
-    decks = decks.map(d => {
-      const stats = deckStatsMap[d.id] || { total: d.total_cards || 0, mastered: d.mastered_cards || 0, due: d.due_cards || 0 };
       const masteryPct = stats.total > 0 ? Math.round((stats.mastered / stats.total) * 100) : 0;
+      const { card_progress: _omitProg, ...deckMeta } = d;
       return {
-        ...d,
+        ...deckMeta,
         total_cards: stats.total,
         mastered_cards: stats.mastered,
         due_cards: stats.due,
@@ -650,7 +655,7 @@ export async function getDashboardOverview(userId, instituteId = null) {
 }
 
 /**
- * Fetch Cards for a Study Session
+ * Fetch Cards for a Study Session (JSONB + Zero-Copy source_deck_id resolution)
  */
 export async function getStudySessionCards(deckId, userId, filter = "all") {
   const uid = String(userId);
@@ -668,30 +673,79 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
         chapter: "Personalised Recall",
       };
 
-      // Query due cards across all user decks
-      const { data: progData, error: pErr } = await supabase
-        .from("flashcard_progress")
-        .select("*, flashcards(*)")
+      const { data: userDecks, error: udErr } = await supabase
+        .from("flashcard_decks")
+        .select("id, title, subject, chapter, topic, source_deck_id, cards, card_progress")
         .eq("user_id", uid)
-        .lte("next_review_at", nowIso)
-        .order("next_review_at", { ascending: true })
-        .limit(50);
+        .order("updated_at", { ascending: false });
 
-      if (pErr) throw pErr;
+      if (udErr) throw udErr;
+      const decksList = userDecks || [];
 
-      cards = (progData || [])
-        .filter(p => p.flashcards)
-        .map(p => ({
-          ...p.flashcards,
-          progress: {
-            state: p.state,
-            repetitions: p.repetitions,
-            intervalDays: p.interval_days,
-            easeFactor: p.ease_factor,
-            isBookmarked: p.is_bookmarked,
-            nextReviewAt: p.next_review_at,
-          },
-        }));
+      // Batch-fetch catalog cards for any zero-copy store-unlocked decks in 1 query
+      const sourceIds = [
+        ...new Set(
+          decksList
+            .filter((d) => d.source_deck_id && (!Array.isArray(d.cards) || d.cards.length === 0))
+            .map((d) => d.source_deck_id)
+        ),
+      ];
+      const sourceCardsMap = new Map();
+      if (sourceIds.length > 0) {
+        const { data: srcDecks } = await supabase
+          .from("flashcard_decks")
+          .select("id, cards")
+          .in("id", sourceIds);
+        for (const sd of srcDecks || []) {
+          sourceCardsMap.set(sd.id, Array.isArray(sd.cards) ? sd.cards : []);
+        }
+      }
+
+      const dueCards = [];
+      for (const d of decksList) {
+        const dCards =
+          Array.isArray(d.cards) && d.cards.length > 0
+            ? d.cards
+            : d.source_deck_id
+            ? sourceCardsMap.get(d.source_deck_id) || []
+            : [];
+        const progMap = d.card_progress && typeof d.card_progress === "object" ? d.card_progress : {};
+
+        for (const c of dCards) {
+          const p = progMap[c.id] || {};
+          const isDue = !p.next_review_at || p.next_review_at <= nowIso;
+          if (!isDue) continue;
+          dueCards.push({
+            id: c.id,
+            deck_id: d.id,
+            question: c.question,
+            answer: c.answer,
+            explanation: c.explanation || "",
+            card_type: c.card_type || "conceptual",
+            difficulty: c.difficulty || "medium",
+            topic: c.topic || d.topic || "",
+            source_page: c.source_page ?? null,
+            source_excerpt: c.source_excerpt || "",
+            position: c.position ?? 0,
+            progress: {
+              state: p.state || "new",
+              repetitions: p.repetitions || 0,
+              intervalDays: p.interval_days || 0,
+              easeFactor: p.ease_factor || 2.5,
+              isBookmarked: Boolean(p.is_bookmarked),
+              nextReviewAt: p.next_review_at || null,
+            },
+          });
+        }
+      }
+
+      // Prioritize overdue cards (with earliest nextReviewAt) before brand-new cards
+      dueCards.sort((a, b) => {
+        const aT = a.progress.nextReviewAt || "9999";
+        const bT = b.progress.nextReviewAt || "9999";
+        return aT.localeCompare(bT);
+      });
+      cards = dueCards.slice(0, 50);
     } else {
       // Specific deck
       const { data: dData, error: dErr } = await supabase
@@ -701,41 +755,39 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
         .single();
 
       if (dErr) throw dErr;
-      deckInfo = dData;
+      const { cards: _omitCards, card_progress: progMapRaw, ...deckMeta } = dData;
+      deckInfo = deckMeta;
 
-      const { data: cData, error: cErr } = await supabase
-        .from("flashcards")
-        .select("*, flashcard_progress!left(*)")
-        .eq("deck_id", deckId)
-        .order("position", { ascending: true });
+      const resolvedCards = await resolveDeckCards(dData);
+      const progMap = progMapRaw && typeof progMapRaw === "object" ? progMapRaw : {};
 
-      if (cErr) throw cErr;
-
-      cards = (cData || []).map(c => {
-        const pList = Array.isArray(c.flashcard_progress) ? c.flashcard_progress : [];
-        const p = pList.find(x => String(x.user_id) === uid) || {};
-        return {
-          id: c.id,
-          deck_id: c.deck_id,
-          question: c.question,
-          answer: c.answer,
-          explanation: c.explanation,
-          card_type: c.card_type,
-          difficulty: c.difficulty,
-          topic: c.topic,
-          source_page: c.source_page,
-          source_excerpt: c.source_excerpt,
-          position: c.position,
-          progress: {
-            state: p.state || "new",
-            repetitions: p.repetitions || 0,
-            intervalDays: p.interval_days || 0,
-            easeFactor: p.ease_factor || 2.5,
-            isBookmarked: p.is_bookmarked || false,
-            nextReviewAt: p.next_review_at || null,
-          },
-        };
-      });
+      cards = resolvedCards
+        .slice()
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+        .map((c) => {
+          const p = progMap[c.id] || {};
+          return {
+            id: c.id,
+            deck_id: dData.id,
+            question: c.question,
+            answer: c.answer,
+            explanation: c.explanation || "",
+            card_type: c.card_type || "conceptual",
+            difficulty: c.difficulty || "medium",
+            topic: c.topic || dData.topic || "",
+            source_page: c.source_page ?? null,
+            source_excerpt: c.source_excerpt || "",
+            position: c.position ?? 0,
+            progress: {
+              state: p.state || "new",
+              repetitions: p.repetitions || 0,
+              intervalDays: p.interval_days || 0,
+              easeFactor: p.ease_factor || 2.5,
+              isBookmarked: Boolean(p.is_bookmarked),
+              nextReviewAt: p.next_review_at || null,
+            },
+          };
+        });
     }
   } catch (err) {
     console.warn("[Flashcards] DB fetch cards failed, trying fallback:", err.message);
@@ -775,7 +827,7 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
 }
 
 /**
- * Record a Card Review (SM-2 Recall Rating)
+ * Record a Card Review (SM-2 Recall Rating — updates deck.card_progress JSONB)
  */
 export async function recordCardReview({
   userId,
@@ -787,18 +839,25 @@ export async function recordCardReview({
 }) {
   const uid = String(userId);
   const numRating = Number(rating);
+  const nowIso = new Date().toISOString();
 
-  let currentProg = null;
+  let deckRow = null;
   try {
-    const { data, error } = await supabase
-      .from("flashcard_progress")
-      .select("*")
-      .eq("user_id", uid)
-      .eq("flashcard_id", flashcardId)
-      .maybeSingle();
-
-    if (!error && data) currentProg = data;
+    if (deckId) {
+      const { data } = await supabase
+        .from("flashcard_decks")
+        .select("id, user_id, title, subject, total_cards, cards, card_progress, source_deck_id")
+        .eq("id", deckId)
+        .maybeSingle();
+      deckRow = data || null;
+    }
   } catch (_) {}
+
+  const existingProgMap =
+    deckRow?.card_progress && typeof deckRow.card_progress === "object"
+      ? { ...deckRow.card_progress }
+      : {};
+  const currentProg = existingProgMap[flashcardId] || null;
 
   const prevReps = currentProg?.repetitions || 0;
   const prevInterval = currentProg?.interval_days || 0;
@@ -809,72 +868,66 @@ export async function recordCardReview({
   const ratingLabels = { 1: "Again", 2: "Hard", 3: "Good", 4: "Easy" };
   const ratingLabel = ratingLabels[numRating] || "Good";
 
-  const updatedProgress = {
-    user_id: uid,
-    flashcard_id: flashcardId,
-    deck_id: deckId,
+  const updatedCardProg = {
     state: sm2Result.state,
     repetitions: sm2Result.repetitions,
     interval_days: sm2Result.intervalDays,
     ease_factor: sm2Result.easeFactor,
     last_rating: numRating,
     next_review_at: sm2Result.nextReviewAt.toISOString(),
-    last_reviewed_at: new Date().toISOString(),
+    last_reviewed_at: nowIso,
     total_reviews: (currentProg?.total_reviews || 0) + 1,
     correct_reviews: (currentProg?.correct_reviews || 0) + (numRating >= 3 ? 1 : 0),
     consecutive_correct: numRating >= 3 ? (currentProg?.consecutive_correct || 0) + 1 : 0,
-    updated_at: new Date().toISOString(),
+    is_bookmarked: Boolean(currentProg?.is_bookmarked),
   };
 
   try {
-    await supabase.from("flashcard_progress").upsert(updatedProgress, { onConflict: "user_id,flashcard_id" });
+    if (deckRow) {
+      existingProgMap[flashcardId] = updatedCardProg;
+      const stats = computeDeckStatsFromProgress(deckRow.total_cards, existingProgMap, nowIso);
+      const { error: upErr } = await supabase
+        .from("flashcard_decks")
+        .update({
+          card_progress: existingProgMap,
+          mastered_cards: stats.mastered,
+          due_cards: stats.due,
+          last_studied_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq("id", deckRow.id);
+      if (upErr) throw upErr;
+    }
 
-    // Log review event
+    // Log review event (powers streakService.js & study analytics)
     await supabase.from("flashcard_reviews").insert({
       user_id: uid,
       flashcard_id: flashcardId,
-      deck_id: deckId,
+      deck_id: deckRow?.id || deckId,
       session_id: sessionId,
       rating: numRating,
       rating_label: ratingLabel,
       ease_factor: sm2Result.easeFactor,
       interval_days: sm2Result.intervalDays,
       time_taken_seconds: Number(timeTakenSeconds) || 0,
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     });
 
-    // Update deck last studied time
-    if (deckId) {
-      await supabase.from("flashcard_decks").update({
-        last_studied_at: new Date().toISOString(),
-      }).eq("id", deckId);
-    }
-
     // Auto-ingest into AI Mistake Notebook if student rated "Again" (1)
-    if (numRating === 1) {
+    if (numRating === 1 && deckRow) {
       (async () => {
         try {
-          const { data: cData } = await supabase
-            .from("flashcards")
-            .select("question, answer, explanation, topic")
-            .eq("id", flashcardId)
-            .maybeSingle();
-
-          const { data: dData } = await supabase
-            .from("flashcard_decks")
-            .select("title, subject")
-            .eq("id", deckId)
-            .maybeSingle();
-
+          const deckCards = await resolveDeckCards(deckRow);
+          const cData = deckCards.find((c) => String(c.id) === String(flashcardId));
           if (cData) {
             await autoIngestFromFlashcard({
               userId: uid,
               flashcardId,
-              deckTitle: dData?.title || "Flashcard Deck",
+              deckTitle: deckRow.title || "Flashcard Deck",
               question: cData.question,
               answer: cData.answer,
-              explanation: cData.explanation,
-              subject: dData?.subject || "General",
+              explanation: cData.explanation || "",
+              subject: deckRow.subject || "General",
               topic: cData.topic || "",
             });
           }
@@ -887,7 +940,11 @@ export async function recordCardReview({
     const pKey = `${uid}_${flashcardId}`;
     store.progress[pKey] = {
       ...(store.progress[pKey] || {}),
-      ...updatedProgress,
+      user_id: uid,
+      flashcard_id: flashcardId,
+      deck_id: deckId,
+      ...updatedCardProg,
+      updated_at: nowIso,
     };
     saveFallbackStore(store);
   }
@@ -903,31 +960,51 @@ export async function recordCardReview({
 }
 
 /**
- * Toggle Card Bookmark
+ * Toggle Card Bookmark (updates deck.card_progress JSONB)
  */
 export async function toggleCardBookmark(userId, flashcardId, deckId) {
   const uid = String(userId);
   let isBookmarked = true;
+  const nowIso = new Date().toISOString();
 
   try {
-    const { data } = await supabase
-      .from("flashcard_progress")
-      .select("is_bookmarked")
-      .eq("user_id", uid)
-      .eq("flashcard_id", flashcardId)
-      .maybeSingle();
-
-    if (data) {
-      isBookmarked = !data.is_bookmarked;
+    let targetDeck = null;
+    if (deckId) {
+      const { data } = await supabase
+        .from("flashcard_decks")
+        .select("id, card_progress")
+        .eq("id", deckId)
+        .maybeSingle();
+      targetDeck = data || null;
     }
 
-    await supabase.from("flashcard_progress").upsert({
-      user_id: uid,
-      flashcard_id: flashcardId,
-      deck_id: deckId,
-      is_bookmarked: isBookmarked,
-      updated_at: new Date().toISOString(),
-    }, { onConflict: "user_id,flashcard_id" });
+    if (targetDeck) {
+      const progMap =
+        targetDeck.card_progress && typeof targetDeck.card_progress === "object"
+          ? { ...targetDeck.card_progress }
+          : {};
+      const existing = progMap[flashcardId] || {
+        state: "new",
+        repetitions: 0,
+        interval_days: 0,
+        ease_factor: 2.5,
+        last_rating: 0,
+        next_review_at: null,
+        last_reviewed_at: null,
+        total_reviews: 0,
+        correct_reviews: 0,
+        consecutive_correct: 0,
+        is_bookmarked: false,
+      };
+      isBookmarked = !Boolean(existing.is_bookmarked);
+      progMap[flashcardId] = { ...existing, is_bookmarked: isBookmarked };
+
+      const { error: upErr } = await supabase
+        .from("flashcard_decks")
+        .update({ card_progress: progMap, updated_at: nowIso })
+        .eq("id", targetDeck.id);
+      if (upErr) throw upErr;
+    }
   } catch (err) {
     const store = getFallbackStore();
     const pKey = `${uid}_${flashcardId}`;
@@ -944,8 +1021,8 @@ export async function toggleCardBookmark(userId, flashcardId, deckId) {
 }
 
 /**
- * Clone a Store catalog flashcard deck (stored with user_id='store_catalog') into a student's
- * personal Flashcards library when they purchase/unlock/claim a store flashcard product.
+ * Unlock a Store catalog flashcard deck (stored with user_id='store_catalog') into a student's
+ * personal Flashcards library using ZERO-COPY source_deck_id reference (1 lightweight row, 0 duplicated cards).
  * Does NOT consume the student's AI flashcard generation quota.
  */
 export async function cloneStoreFlashcardDeckForStudent({
@@ -962,10 +1039,10 @@ export async function cloneStoreFlashcardDeckForStudent({
   const uid = String(studentId).trim();
 
   try {
-    // 1. Fetch template deck + its flashcards
+    // 1. Fetch template deck metadata only (no need to pull 25-card JSONB blob)
     const { data: templateDeck, error: tDeckErr } = await supabase
       .from("flashcard_decks")
-      .select("*")
+      .select("id, title, description, subject, chapter, topic, difficulty, card_types, total_cards")
       .eq("id", cleanTemplateId)
       .maybeSingle();
 
@@ -976,31 +1053,29 @@ export async function cloneStoreFlashcardDeckForStudent({
 
     const deckTitle = String(productTitle || templateDeck.title || "Store Flashcard Deck").trim();
 
-    // 2. Deduplicate: if student already has this store-unlocked deck, return it
-    const { data: existingDeck } = await supabase
+    // 2. Deduplicate: check by source_deck_id first, then fallback by title
+    const { data: existingByRef } = await supabase
       .from("flashcard_decks")
-      .select("*")
+      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards")
+      .eq("user_id", uid)
+      .eq("source_deck_id", cleanTemplateId)
+      .maybeSingle();
+
+    if (existingByRef) return existingByRef;
+
+    const { data: existingByTitle } = await supabase
+      .from("flashcard_decks")
+      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards")
       .eq("user_id", uid)
       .eq("source_type", "store_unlocked")
       .eq("title", deckTitle)
       .maybeSingle();
 
-    if (existingDeck) {
-      return existingDeck;
-    }
+    if (existingByTitle) return existingByTitle;
 
-    const { data: templateCards, error: tCardsErr } = await supabase
-      .from("flashcards")
-      .select("*")
-      .eq("deck_id", cleanTemplateId)
-      .order("position", { ascending: true });
-
-    if (tCardsErr || !Array.isArray(templateCards) || templateCards.length === 0) {
-      console.warn("[Flashcards] Store template cards not found for deck:", cleanTemplateId);
-      return null;
-    }
-
+    // 3. Insert 1 lightweight zero-copy pointer row (cards: [], card_progress: {})
     const now = new Date().toISOString();
+    const totalCards = Number(templateDeck.total_cards) || 25;
     const { data: newDeck, error: insertDeckErr } = await supabase
       .from("flashcard_decks")
       .insert({
@@ -1008,70 +1083,27 @@ export async function cloneStoreFlashcardDeckForStudent({
         institute_id: instituteId ? String(instituteId) : null,
         title: deckTitle,
         description: templateDeck.description || `Unlocked from ClassTech Store · ${subject || templateDeck.subject || ""}`.trim(),
-        subject: subject || templateDeck.subject || "Mathematics",
+        subject: subject || templateDeck.subject || "General",
         chapter: topic || templateDeck.chapter || "",
         topic: topic || templateDeck.topic || "",
         source_type: "store_unlocked",
+        source_deck_id: cleanTemplateId,
         difficulty: templateDeck.difficulty || "mixed",
         card_types: Array.isArray(templateDeck.card_types) ? templateDeck.card_types : ["qa"],
-        total_cards: templateCards.length,
+        total_cards: totalCards,
         mastered_cards: 0,
-        due_cards: templateCards.length,
+        due_cards: totalCards,
         last_studied_at: null,
+        cards: [],
+        card_progress: {},
         created_at: now,
         updated_at: now,
       })
-      .select()
+      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards")
       .single();
 
     if (insertDeckErr || !newDeck) {
       throw insertDeckErr || new Error("Failed to insert student flashcard deck");
-    }
-
-    const cardsPayload = templateCards.map((c, idx) => ({
-      deck_id: newDeck.id,
-      question: c.question,
-      answer: c.answer,
-      explanation: c.explanation || "",
-      card_type: c.card_type || "conceptual",
-      difficulty: c.difficulty || "medium",
-      topic: c.topic || topic || templateDeck.chapter || "",
-      source_page: c.source_page || null,
-      source_excerpt: c.source_excerpt || "",
-      position: c.position || idx + 1,
-      created_at: now,
-      updated_at: now,
-    }));
-
-    const { data: insertedCards, error: insertCardsErr } = await supabase
-      .from("flashcards")
-      .insert(cardsPayload)
-      .select();
-
-    if (insertCardsErr) throw insertCardsErr;
-
-    if (Array.isArray(insertedCards) && insertedCards.length > 0) {
-      const progressPayload = insertedCards.map((sc) => ({
-        user_id: uid,
-        flashcard_id: sc.id,
-        deck_id: newDeck.id,
-        state: "new",
-        repetitions: 0,
-        interval_days: 0,
-        ease_factor: 2.5,
-        last_rating: 0,
-        next_review_at: now,
-        last_reviewed_at: null,
-        total_reviews: 0,
-        correct_reviews: 0,
-        consecutive_correct: 0,
-        is_bookmarked: false,
-        created_at: now,
-        updated_at: now,
-      }));
-      await supabase
-        .from("flashcard_progress")
-        .upsert(progressPayload, { onConflict: "user_id,flashcard_id" });
     }
 
     return newDeck;

@@ -6,6 +6,7 @@ import { edgeCache } from "../middleware/edgeCacheMiddleware.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";
 import {
   getAdminProducts,
+  getAdminStoreStats,
   getLockedTestSeries,
   getAdminTestSeriesPricing,
   syncAdminTestSeriesToStore,
@@ -96,6 +97,7 @@ router.post("/pass/claim-product", studentAuth, claimProductWithPass);
 router.use("/admin", protect);
 
 // Products
+router.get("/admin/stats", getAdminStoreStats);
 router.get("/admin/products", getAdminProducts);
 router.get("/admin/locked-test-series", getLockedTestSeries);
 router.get("/admin/test-series-pricing", getAdminTestSeriesPricing);

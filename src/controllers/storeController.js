@@ -3071,3 +3071,175 @@ export const uploadPassPoster = async (req, res) => {
     res.status(500).json({ message: "Failed to upload poster", error: err.message });
   }
 };
+
+/**
+ * GET /api/store/admin/stats
+ * Lightweight server-side count aggregation for Super Admin Store overview cards
+ * (never loads full product rows into memory).
+ */
+export const getAdminStoreStats = async (req, res) => {
+  try {
+    const forceRefresh = req.query?.refresh === "true";
+    const cacheKey = "store:admin:overview_stats";
+    if (forceRefresh) {
+      try {
+        await deleteCache(cacheKey);
+      } catch (_) {}
+    }
+
+    const stats = await getOrSetSWR(
+      cacheKey,
+      async () => {
+        // 1. Read configured goals from store_settings
+        const { data: stRow } = await supabase
+          .from("system_settings")
+          .select("value")
+          .eq("key", "store_settings")
+          .maybeSingle();
+
+        const stVal = stRow?.value || {};
+        const goalNamesMap = new Map(); // lower -> display label
+        if (Array.isArray(stVal.goalsList)) {
+          for (const g of stVal.goalsList) {
+            const title = String(g?.title || "").trim();
+            if (!title) continue;
+            const key = title.toLowerCase();
+            // Prefer canonical uppercase for NEET
+            if (!goalNamesMap.has(key)) {
+              goalNamesMap.set(key, key === "neet" ? "NEET" : title);
+            }
+          }
+        }
+        if (stVal.goalSubjects && typeof stVal.goalSubjects === "object") {
+          for (const rawName of Object.keys(stVal.goalSubjects)) {
+            const name = String(rawName || "").trim();
+            if (!name) continue;
+            const key = name.toLowerCase();
+            if (!goalNamesMap.has(key)) {
+              goalNamesMap.set(key, key === "neet" ? "NEET" : name);
+            }
+          }
+        }
+        const uniqueGoals = Array.from(goalNamesMap.values());
+
+        const countProducts = async (applyFilter) => {
+          let q = supabase.from("products").select("*", { count: "exact", head: true });
+          if (applyFilter) q = applyFilter(q);
+          const { count } = await q;
+          return Number(count || 0);
+        };
+
+        // 2. Parallel head-only counts by status, pricing, and product_type
+        const [
+          totalProducts,
+          activeProducts,
+          freeProducts,
+          testSeriesCount,
+          flashcardsCount,
+          mindmapsCount,
+          notesCount,
+          pyqsCount,
+          formulasCount,
+          bundleCount,
+          offlineCount,
+          activePassesRes,
+          paidOrders,
+        ] = await Promise.all([
+          countProducts(),
+          countProducts((q) => q.eq("status", "active")),
+          countProducts((q) => q.eq("is_free", true)),
+          countProducts((q) => q.eq("product_type", "test_series")),
+          countProducts((q) => q.eq("product_type", "flashcards")),
+          countProducts((q) => q.eq("product_type", "mind_maps")),
+          countProducts((q) => q.eq("product_type", "notes")),
+          countProducts((q) => q.eq("product_type", "pyqs")),
+          countProducts((q) => q.eq("product_type", "formulas")),
+          countProducts((q) => q.eq("product_type", "bundle")),
+          countProducts((q) => q.eq("product_type", "offline")),
+          supabase
+            .from("student_passes")
+            .select("*", { count: "exact", head: true })
+            .eq("status", "active")
+            .gte("expires_at", new Date().toISOString()),
+          Order.find({ paymentStatus: "paid" }).catch(() => []),
+        ]);
+
+        // 3. Parallel head-only counts per Goal (case-insensitive exact match)
+        const byGoal = await Promise.all(
+          uniqueGoals.map(async (goalLabel) => {
+            const count = await countProducts((q) => q.ilike("category", goalLabel));
+            return { goal: goalLabel, count };
+          })
+        );
+        byGoal.sort((a, b) => b.count - a.count || a.goal.localeCompare(b.goal));
+
+        // 4. Aggregate purchased / claimed items from orders
+        let totalOrders = 0;
+        let paidOrderCount = 0;
+        let freeClaimCount = 0;
+        let totalItemsPurchasedOrClaimed = 0;
+        let totalRevenue = 0;
+
+        for (const o of paidOrders || []) {
+          totalOrders++;
+          const amt = Number(o.totalAmount || o.total_amount || 0);
+          totalRevenue += amt;
+          if (amt > 0) paidOrderCount++;
+          else freeClaimCount++;
+          const items = Array.isArray(o.items) ? o.items : [];
+          if (items.length > 0) {
+            for (const it of items) {
+              totalItemsPurchasedOrClaimed += Math.max(1, Number(it?.quantity || 1));
+            }
+          } else {
+            totalItemsPurchasedOrClaimed += 1;
+          }
+        }
+
+        const knownTypeSum =
+          testSeriesCount +
+          flashcardsCount +
+          mindmapsCount +
+          notesCount +
+          pyqsCount +
+          formulasCount +
+          bundleCount +
+          offlineCount;
+
+        return {
+          totalProducts,
+          activeProducts,
+          freeProducts,
+          paidProducts: Math.max(0, totalProducts - freeProducts),
+          byType: {
+            test_series: testSeriesCount,
+            flashcards: flashcardsCount,
+            mind_maps: mindmapsCount,
+            notes: notesCount,
+            pyqs: pyqsCount,
+            formulas: formulasCount,
+            bundle: bundleCount,
+            offline: offlineCount,
+            other: Math.max(0, totalProducts - knownTypeSum),
+          },
+          byGoal,
+          purchases: {
+            totalOrders,
+            paidOrders: paidOrderCount,
+            freeClaims: freeClaimCount,
+            totalItemsPurchasedOrClaimed,
+            totalRevenue,
+            activePasses: Number(activePassesRes?.count || 0),
+          },
+          generatedAt: new Date().toISOString(),
+        };
+      },
+      { ttlSeconds: 30, staleSeconds: 120 }
+    );
+
+    return res.json({ success: true, stats });
+  } catch (err) {
+    console.error("getAdminStoreStats error:", err);
+    return res.status(500).json({ success: false, message: "Failed to load store stats", error: err.message });
+  }
+};

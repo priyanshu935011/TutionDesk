@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import {
   getDashboardOverview,
   generateFlashcardsFromAi,
@@ -257,6 +258,20 @@ export const createDeckManual = async (req, res) => {
       return res.status(400).json({ success: false, message: "Title and subject are required." });
     }
 
+    const nowIso = new Date().toISOString();
+    const embeddedCards = cards.map((c, i) => ({
+      id: crypto.randomUUID(),
+      question: String(c.question || "").trim(),
+      answer: String(c.answer || "").trim(),
+      explanation: String(c.explanation || "").trim(),
+      card_type: c.card_type || "qa",
+      difficulty: c.difficulty || "medium",
+      topic: String(c.topic || chapter || "").trim(),
+      source_page: null,
+      source_excerpt: "",
+      position: i + 1,
+    }));
+
     const deckPayload = {
       user_id: userId,
       institute_id: instituteId ? String(instituteId) : null,
@@ -265,50 +280,35 @@ export const createDeckManual = async (req, res) => {
       chapter: (chapter || "").trim(),
       description: (description || "").trim(),
       source_type: "manual",
-      total_cards: cards.length,
+      total_cards: embeddedCards.length,
       mastered_cards: 0,
-      due_cards: cards.length,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      due_cards: embeddedCards.length,
+      cards: embeddedCards,
+      card_progress: {},
+      source_deck_id: null,
+      created_at: nowIso,
+      updated_at: nowIso,
     };
 
     let savedDeck = null;
     let savedCards = [];
 
     try {
-      const { data, error } = await supabase.from("flashcard_decks").insert(deckPayload).select().single();
+      const { data, error } = await supabase
+        .from("flashcard_decks")
+        .insert(deckPayload)
+        .select("id, user_id, institute_id, title, subject, chapter, description, source_type, total_cards, mastered_cards, due_cards, created_at, updated_at")
+        .single();
       if (error) throw error;
       savedDeck = data;
-
-      if (cards.length > 0) {
-        const cPayload = cards.map((c, i) => ({
-          deck_id: savedDeck.id,
-          question: c.question,
-          answer: c.answer,
-          explanation: c.explanation || "",
-          card_type: c.card_type || "qa",
-          difficulty: c.difficulty || "medium",
-          position: i + 1,
-          created_at: new Date().toISOString(),
-        }));
-        const { data: cData, error: cErr } = await supabase.from("flashcards").insert(cPayload).select();
-        if (cErr) throw cErr;
-        savedCards = cData || [];
-
-        // Add progress
-        const progPayload = savedCards.map(c => ({
-          user_id: userId,
-          flashcard_id: c.id,
-          deck_id: savedDeck.id,
-          state: "new",
-          next_review_at: new Date().toISOString(),
-          created_at: new Date().toISOString(),
-        }));
-        await supabase.from("flashcard_progress").upsert(progPayload, { onConflict: "user_id,flashcard_id" });
-      }
+      savedCards = embeddedCards.map((c) => ({
+        ...c,
+        deck_id: savedDeck.id,
+        created_at: nowIso,
+      }));
     } catch (err) {
       savedDeck = { id: "deck_" + Date.now(), ...deckPayload };
-      savedCards = cards;
+      savedCards = embeddedCards;
     }
 
     if (cards.length > 0) {
