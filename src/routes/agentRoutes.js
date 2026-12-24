@@ -17,6 +17,14 @@ import {
   rejectDraft,
   deleteDraft,
 } from "../controllers/agentController.js";
+import {
+  listNotesDrafts,
+  updateNotesDraft,
+  approveNotesDraft,
+  approveAllNotesDrafts,
+  rejectNotesDraft,
+  deleteNotesDraft,
+} from "../controllers/agentNotesController.js";
 
 const router = express.Router();
 
@@ -57,5 +65,13 @@ router.put("/drafts/:id", updateDraft);
 router.post("/drafts/:id/approve", approveDraft);
 router.post("/drafts/:id/reject", rejectDraft);
 router.delete("/drafts/:id", deleteDraft);
+
+// Handwritten Notes Review Drafts (Preview PDF, Edit metadata, Approve -> publishes to Store)
+router.get("/notes-drafts", listNotesDrafts);
+router.post("/notes-drafts/approve-all", approveAllNotesDrafts);
+router.put("/notes-drafts/:id", updateNotesDraft);
+router.post("/notes-drafts/:id/approve", approveNotesDraft);
+router.post("/notes-drafts/:id/reject", rejectNotesDraft);
+router.delete("/notes-drafts/:id", deleteNotesDraft);
 
 export default router;
