@@ -660,6 +660,141 @@ export const updateAdminMindmapsPricing = async (req, res) => {
   }
 };
 
+export const getAdminProductTypesPricing = async (req, res) => {
+  try {
+    const setting = await SystemSetting.findOne({ key: "store_settings" });
+    const val = setting?.value || {};
+    const saved = { ...(val.productTypesGlobalPricing || {}) };
+    if (!saved.flashcards && val.flashcardsGlobalPricing) {
+      saved.flashcards = val.flashcardsGlobalPricing;
+    }
+    if (!saved.mind_maps && val.mindmapsGlobalPricing) {
+      saved.mind_maps = val.mindmapsGlobalPricing;
+    }
+
+    // Count all products grouped by product_type and notes_type (paginated to handle >1000 rows)
+    const countsByType = {};
+    const countsByNotesType = {};
+    const pageSize = 1000;
+    let from = 0;
+    while (true) {
+      const { data: rows, error } = await supabase
+        .from("products")
+        .select("product_type, notes_type")
+        .range(from, from + pageSize - 1);
+      if (error) throw error;
+      if (!rows || rows.length === 0) break;
+      for (const r of rows) {
+        const pt = String(r.product_type || "other").trim();
+        countsByType[pt] = (countsByType[pt] || 0) + 1;
+        if (pt === "notes" && r.notes_type) {
+          const nt = String(r.notes_type).trim();
+          countsByNotesType[nt] = (countsByNotesType[nt] || 0) + 1;
+        }
+      }
+      if (rows.length < pageSize) break;
+      from += pageSize;
+    }
+
+    return res.json({
+      success: true,
+      pricingByType: saved,
+      countsByType,
+      countsByNotesType,
+    });
+  } catch (err) {
+    console.error("getAdminProductTypesPricing error:", err);
+    return res.status(500).json({ message: "Failed to fetch product types pricing", error: err.message });
+  }
+};
+
+export const updateAdminProductTypesPricing = async (req, res) => {
+  try {
+    const {
+      productType,
+      notesType = "",
+      price = 0,
+      mrp = 49,
+      isFree,
+      updateExistingPrices = true,
+    } = req.body || {};
+
+    const cleanType = String(productType || "").trim();
+    const cleanNotesType = String(notesType || "").trim();
+    if (!cleanType) {
+      return res.status(400).json({ message: "productType is required" });
+    }
+
+    const resolvedIsFree = isFree === true || isFree === "true" || Number(price) <= 0;
+    const resolvedPrice = resolvedIsFree ? 0 : Math.max(0, Number(price) || 0);
+    const resolvedMrp = Math.max(resolvedPrice, Number(mrp) || resolvedPrice);
+
+    const nextPricing = {
+      price: resolvedPrice,
+      mrp: resolvedMrp,
+      isFree: resolvedIsFree,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const pricingKey = cleanNotesType ? `${cleanType}::${cleanNotesType}` : cleanType;
+
+    let setting = await SystemSetting.findOne({ key: "store_settings" });
+    const prevVal = setting?.value || {};
+    const nextMap = { ...(prevVal.productTypesGlobalPricing || {}), [pricingKey]: nextPricing };
+    const nextVal = { ...prevVal, productTypesGlobalPricing: nextMap };
+    if (cleanType === "flashcards" && !cleanNotesType) {
+      nextVal.flashcardsGlobalPricing = nextPricing;
+    }
+    if (cleanType === "mind_maps" && !cleanNotesType) {
+      nextVal.mindmapsGlobalPricing = nextPricing;
+    }
+
+    if (!setting) {
+      setting = await SystemSetting.create({ key: "store_settings", value: nextVal });
+    } else {
+      setting.value = nextVal;
+      await setting.save();
+    }
+
+    let updatedCount = 0;
+    if (updateExistingPrices !== false) {
+      let query = supabase
+        .from("products")
+        .update({
+          price: resolvedPrice,
+          mrp: resolvedMrp,
+          is_free: resolvedIsFree,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("product_type", cleanType);
+
+      if (cleanNotesType) {
+        query = query.eq("notes_type", cleanNotesType);
+      }
+
+      const { data: updatedRows, error: updErr } = await query.select("id");
+      if (updErr) throw updErr;
+      updatedCount = Array.isArray(updatedRows) ? updatedRows.length : 0;
+      await clearCachePattern("store:*").catch(() => {});
+    }
+
+    const label = cleanNotesType || cleanType.replace(/_/g, " ");
+    return res.json({
+      success: true,
+      message:
+        updateExistingPrices !== false
+          ? `Global pricing for "${label}" saved and applied to ${updatedCount} product(s).`
+          : `Global pricing for "${label}" saved for future products.`,
+      pricingKey,
+      pricing: nextPricing,
+      updatedCount,
+    });
+  } catch (err) {
+    console.error("updateAdminProductTypesPricing error:", err);
+    return res.status(500).json({ message: "Failed to update product type pricing", error: err.message });
+  }
+};
+
 export const createAdminProduct = async (req, res) => {
   try {
     const {

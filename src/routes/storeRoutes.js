@@ -16,6 +16,8 @@ import {
   upsertAdminMindmap,
   getAdminMindmapsPricing,
   updateAdminMindmapsPricing,
+  getAdminProductTypesPricing,
+  updateAdminProductTypesPricing,
   createAdminProduct,
   updateAdminProduct,
   deleteAdminProduct,
@@ -108,6 +110,8 @@ router.post("/admin/mindmaps", upsertAdminMindmap);
 router.put("/admin/mindmaps/:id", upsertAdminMindmap);
 router.get("/admin/mindmaps-pricing", getAdminMindmapsPricing);
 router.put("/admin/mindmaps-pricing", updateAdminMindmapsPricing);
+router.get("/admin/product-types-pricing", getAdminProductTypesPricing);
+router.put("/admin/product-types-pricing", updateAdminProductTypesPricing);
 router.post("/admin/products", productUpload, createAdminProduct);
 router.put("/admin/products/:id", productUpload, updateAdminProduct);
 router.delete("/admin/products/:id", deleteAdminProduct);
