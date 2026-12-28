@@ -116,6 +116,12 @@ import {
   aiImportAdminLeads,
 } from "../controllers/adminLeadsController.js";
 import {
+  getAdminQotdCalendar,
+  upsertAdminQotdSchedule,
+  deleteAdminQotdSchedule,
+  aiGenerateAdminQotd,
+} from "../controllers/qotdController.js";
+import {
   getAllStreakTasksAdmin,
   createStreakTaskAdmin,
   updateStreakTaskAdmin,
@@ -296,6 +302,12 @@ router.get("/streaks/badges", getAllBadgesAdmin);
 router.post("/streaks/badges", createBadgeAdmin);
 router.put("/streaks/badges/:id", updateBadgeAdmin);
 router.delete("/streaks/badges/:id", deleteBadgeAdmin);
+
+// Super Admin Question of the Day (QOTD) Calendar
+router.get("/qotd/calendar", getAdminQotdCalendar);
+router.put("/qotd/schedule", upsertAdminQotdSchedule);
+router.delete("/qotd/schedule", deleteAdminQotdSchedule);
+router.post("/qotd/ai-generate", aiGenerateAdminQotd);
 
 // Super Admin Student Subscriptions (ClassTech Premium & ClassTech Pass)
 router.get("/student-subscriptions", getAdminStudentSubscriptions);

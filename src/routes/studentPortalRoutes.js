@@ -21,6 +21,7 @@ import {
   uploadStudentProfilePicture,
 } from "../controllers/studentAuthController.js";
 import { getStudentStreaks, recordStudentStreakActivity } from "../controllers/streakController.js";
+import { getStudentTodayQotd, submitStudentQotdAttempt } from "../controllers/qotdController.js";
 import { getStudentStudyAnalytics } from "../controllers/studentD2cController.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
 
@@ -46,6 +47,8 @@ router.get("/fee-payment", getStudentFeePayment);
 router.get("/dashboard", getStudentPortalData);
 router.get("/streaks", getStudentStreaks);
 router.post("/streaks/record", recordStudentStreakActivity);
+router.get("/qotd", getStudentTodayQotd);
+router.post("/qotd/attempt", submitStudentQotdAttempt);
 router.get("/study-analytics", getStudentStudyAnalytics);
 router.get("/notes/:id/download", downloadStudentNote);
 router.get("/notifications", getStudentNotifications);

@@ -24,6 +24,7 @@ const streakTaskSchema = new mongoose.Schema(
         "doubt_solver",
         "revision_cards",
         "voice_tutor",
+        "question_of_the_day",
         "custom",
       ],
       default: "complete_test",

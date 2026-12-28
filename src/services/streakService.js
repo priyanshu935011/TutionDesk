@@ -620,6 +620,8 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
           doubtsSolved: 0,
           revisionCardsReviewed: 0,
           voiceTutorInteractions: 0,
+          qotdAnswered: 0,
+          qotdCorrect: 0,
         },
       };
       streakDoc.activityHistory.push(todayEntry);
@@ -642,6 +644,11 @@ export const recordStudentActivity = async (studentIdOrReq, metrics = {}) => {
     if (metrics.doubtsSolved) todayEntry.taskMetrics.doubtsSolved = (todayEntry.taskMetrics.doubtsSolved || 0) + (Number(metrics.doubtsSolved) || 0);
     if (metrics.revisionCardsReviewed) todayEntry.taskMetrics.revisionCardsReviewed = (todayEntry.taskMetrics.revisionCardsReviewed || 0) + (Number(metrics.revisionCardsReviewed) || 0);
     if (metrics.voiceTutorInteractions) todayEntry.taskMetrics.voiceTutorInteractions = (todayEntry.taskMetrics.voiceTutorInteractions || 0) + (Number(metrics.voiceTutorInteractions) || 0);
+    if (metrics.qotdAnswered) todayEntry.taskMetrics.qotdAnswered = (todayEntry.taskMetrics.qotdAnswered || 0) + (Number(metrics.qotdAnswered) || 0);
+    if (metrics.qotdCorrect) todayEntry.taskMetrics.qotdCorrect = (todayEntry.taskMetrics.qotdCorrect || 0) + (Number(metrics.qotdCorrect) || 0);
+    if (metrics.qotdAttempt && typeof metrics.qotdAttempt === "object") {
+      todayEntry.qotdAttempt = metrics.qotdAttempt;
+    }
 
     const { streakIncreased, activeTasks, newlyCompletedTasks } = await evaluateTasksAndStreaks(
       streakDoc,
@@ -714,6 +721,9 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
       case "voice_tutor":
         currentVal = todayEntry.taskMetrics?.voiceTutorInteractions || 0;
         break;
+      case "question_of_the_day":
+        currentVal = todayEntry.taskMetrics?.qotdAnswered || (todayEntry.qotdAttempt ? 1 : 0);
+        break;
       default:
         currentVal = (todayEntry.taskMetrics?.testsCompleted || 0) + (todayEntry.taskMetrics?.questionsSolved || 0);
     }
@@ -732,10 +742,13 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
 
   todayEntry.completedTasks = completedTaskIds;
 
-  // User must complete ALL active tasks to mark streak
+  // User marks today's streak by completing all active tasks OR answering today's Question of the Day
   const threshold = activeTasks.length;
   const wasMarked = Boolean(todayEntry.isStreakMarked);
-  const isNowMarked = activeTasks.length > 0 && completedTaskIds.length >= threshold;
+  const answeredQotdToday =
+    (todayEntry.taskMetrics?.qotdAnswered || 0) >= 1 || Boolean(todayEntry.qotdAttempt);
+  const isNowMarked =
+    answeredQotdToday || (activeTasks.length > 0 && completedTaskIds.length >= threshold);
   todayEntry.isStreakMarked = isNowMarked;
 
   let streakIncreased = false;
@@ -975,6 +988,9 @@ const _computeStudentStreaksAndBadges = async (studentId, todayStrIST) => {
         break;
       case "voice_tutor":
         currentCount = todayEntry.taskMetrics?.voiceTutorInteractions || 0;
+        break;
+      case "question_of_the_day":
+        currentCount = todayEntry.taskMetrics?.qotdAnswered || (todayEntry.qotdAttempt ? 1 : 0);
         break;
       default:
         currentCount = todayEntry.taskMetrics?.testsCompleted || 0;
