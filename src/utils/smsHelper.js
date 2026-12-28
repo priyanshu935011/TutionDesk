@@ -97,6 +97,7 @@ export const buildOtpMessage = (template, otp, appSignature = "") => {
 export const SUPPORTED_SMS_OPERATORS = [
   "textbee",
   "hanuotp",
+  "apitxt",
   "fast2sms",
   "msg91",
   "2factor",
@@ -107,6 +108,7 @@ export const SUPPORTED_SMS_OPERATORS = [
 export const SMS_OPERATOR_LABELS = {
   textbee: "TextBee",
   hanuotp: "Hanu OTP",
+  apitxt: "APITxT (No DLT)",
   fast2sms: "Fast2SMS",
   msg91: "MSG91",
   "2factor": "2Factor",
@@ -117,6 +119,7 @@ export const SMS_OPERATOR_LABELS = {
 export const normalizeSmsOperator = (raw) => {
   const val = String(raw || "textbee").trim().toLowerCase();
   if (val === "hanu") return "hanuotp";
+  if (val === "apitxt.com" || val === "api-txt") return "apitxt";
   if (val === "twofactor" || val === "2factor.in") return "2factor";
   if (SUPPORTED_SMS_OPERATORS.includes(val)) return val;
   return "textbee";
@@ -150,6 +153,10 @@ export const getTextBeeConfig = async () => {
   const hanuApiKey = (dbConfig?.hanuApiKey || process.env.HANU_OTP_API_KEY || "").trim();
   const hanuTemplateId = (dbConfig?.hanuTemplateId || process.env.HANU_OTP_TEMPLATE_ID || "default").trim() || "default";
 
+  // APITxT (Without DLT)
+  const apitxtAuthKey = (dbConfig?.apitxtAuthKey || process.env.APITXT_AUTH_KEY || process.env.APITXT_KEY || "").trim();
+  const apitxtChannel = (dbConfig?.apitxtChannel || process.env.APITXT_CHANNEL || "").trim().toLowerCase();
+
   // Fast2SMS
   const fast2smsApiKey = (dbConfig?.fast2smsApiKey || process.env.FAST2SMS_API_KEY || "").trim();
   const fast2smsRoute = (dbConfig?.fast2smsRoute || process.env.FAST2SMS_ROUTE || "otp").trim().toLowerCase() || "otp";
@@ -181,6 +188,7 @@ export const getTextBeeConfig = async () => {
   const enabled = dbConfig?.enabled !== false;
   const isTextBeeConfigured = Boolean(apiKey);
   const isHanuConfigured = Boolean(hanuApiKey);
+  const isApitxtConfigured = Boolean(apitxtAuthKey);
   const isFast2SmsConfigured = Boolean(fast2smsApiKey);
   const isMsg91Configured = Boolean(msg91AuthKey && msg91TemplateId);
   const is2FactorConfigured = Boolean(twoFactorApiKey);
@@ -190,6 +198,7 @@ export const getTextBeeConfig = async () => {
   const configuredByOp = {
     textbee: isTextBeeConfigured,
     hanuotp: isHanuConfigured,
+    apitxt: isApitxtConfigured,
     fast2sms: isFast2SmsConfigured,
     msg91: isMsg91Configured,
     "2factor": is2FactorConfigured,
@@ -206,6 +215,8 @@ export const getTextBeeConfig = async () => {
     baseUrl,
     hanuApiKey,
     hanuTemplateId,
+    apitxtAuthKey,
+    apitxtChannel,
     fast2smsApiKey,
     fast2smsRoute,
     fast2smsSenderId,
@@ -226,6 +237,7 @@ export const getTextBeeConfig = async () => {
     enabled,
     isTextBeeConfigured,
     isHanuConfigured,
+    isApitxtConfigured,
     isFast2SmsConfigured,
     isMsg91Configured,
     is2FactorConfigured,
@@ -670,8 +682,87 @@ export const sendTextlocalOTP = async (phoneNumber, otp, message, options = {}) 
 };
 
 /**
+ * Send OTP via APITxT (https://apitxt.com/api/sendOTP) — Without-DLT OTP API.
+ * Supports managed OTP route (default / empty channel), WhatsApp OTP ("whatsapp"), and Voice OTP ("voice").
+ */
+export const sendApitxtOTP = async (phoneNumber, otp, options = {}) => {
+  const config = await getTextBeeConfig();
+  const authKey = (options.authKey || config.apitxtAuthKey || "").trim();
+  const rawChannel = (options.channel !== undefined ? options.channel : config.apitxtChannel || "")
+    .toString()
+    .trim()
+    .toLowerCase();
+  const channel = rawChannel === "whatsapp" || rawChannel === "voice" ? rawChannel : "";
+
+  if (!authKey) {
+    throw new Error("APITxT Auth Key is not configured. Please set it in Super Admin > SMS Gateway.");
+  }
+
+  const cleanPhone = (phoneNumber || "").toString().replace(/\D/g, "");
+  const mobileNumber = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+  if (!mobileNumber || mobileNumber.length < 10) {
+    throw new Error("Please enter a valid 10-digit mobile number.");
+  }
+
+  if (isDummyPhoneNumber(mobileNumber)) {
+    console.warn(`[APITxT] Blocked OTP to dummy/placeholder number ${mobileNumber}.`);
+    return {
+      success: false,
+      skipped: true,
+      provider: "blocked_dummy",
+      recipient: formatToE164(mobileNumber),
+      message: "OTP blocked for dummy/placeholder phone number.",
+    };
+  }
+
+  const mobileWithCc = cleanPhone.length === 12 && cleanPhone.startsWith("91") ? cleanPhone : `91${mobileNumber}`;
+  const params = new URLSearchParams({
+    authkey: authKey,
+    mobile: mobileWithCc,
+    otp: String(otp),
+  });
+  if (channel) {
+    params.append("channel", channel);
+  }
+
+  console.log(`[APITxT] Sending OTP to +${mobileWithCc} (channel: ${channel || "managed-no-dlt"})...`);
+
+  try {
+    const response = await axios.post("https://apitxt.com/api/sendOTP", params.toString(), {
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      timeout: 15000,
+    });
+
+    const data = response.data;
+    const statusStr = String(data?.status || "").toLowerCase();
+    if (statusStr === "error" || statusStr === "failed" || data?.success === false) {
+      throw new Error(data?.message || data?.error || "APITxT rejected the OTP request.");
+    }
+
+    logSmsOtpSent(mobileNumber, "apitxt");
+    return {
+      success: true,
+      provider: "apitxt",
+      channel: channel || "managed",
+      recipient: formatToE164(mobileNumber),
+      data,
+    };
+  } catch (error) {
+    const msg =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      "Failed to deliver OTP via APITxT.";
+    console.error(`[APITxT] Failed to send OTP to +${mobileWithCc}:`, msg);
+    throw new Error(msg);
+  }
+};
+
+/**
  * Primary OTP Sender: Dispatches OTP via the Super Admin selected operator:
- * textbee | hanuotp | fast2sms | msg91 | 2factor | gupshup | textlocal.
+ * textbee | hanuotp | apitxt | fast2sms | msg91 | 2factor | gupshup | textlocal.
  * Supports dynamic message templates, Android SMS Retriever appSignature, and automatic E.164 formatting.
  *
  * @param {string} phoneNumber - 10-digit mobile number or full international format
@@ -719,6 +810,11 @@ export const sendSMSOTP = async (phoneNumber, otp, optionsOrTemplate = {}) => {
       return await sendHanuOTP(mobileNumber, otp, {
         apiKey: config.hanuApiKey,
         templateId: config.hanuTemplateId,
+      });
+    case "apitxt":
+      return await sendApitxtOTP(mobileNumber, otp, {
+        authKey: config.apitxtAuthKey,
+        channel: config.apitxtChannel,
       });
     case "fast2sms":
       return await sendFast2SmsOTP(mobileNumber, otp, {

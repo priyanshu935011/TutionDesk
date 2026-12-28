@@ -51,6 +51,7 @@ import {
   SMS_OPERATOR_LABELS,
   sendCustomSMS,
   sendHanuOTP,
+  sendApitxtOTP,
   sendFast2SmsOTP,
   sendMsg91OTP,
   send2FactorOTP,
@@ -3138,6 +3139,8 @@ export const getTextBeeSettings = async (req, res) => {
         baseUrl: config.baseUrl || "https://api.textbee.dev/api/v1",
         hanuApiKey: config.hanuApiKey || "",
         hanuTemplateId: config.hanuTemplateId || "default",
+        apitxtAuthKey: config.apitxtAuthKey || "",
+        apitxtChannel: config.apitxtChannel || "",
         fast2smsApiKey: config.fast2smsApiKey || "",
         fast2smsRoute: config.fast2smsRoute || "otp",
         fast2smsSenderId: config.fast2smsSenderId || "",
@@ -3159,6 +3162,7 @@ export const getTextBeeSettings = async (req, res) => {
         isConfigured: config.isConfigured,
         isTextBeeConfigured: config.isTextBeeConfigured,
         isHanuConfigured: config.isHanuConfigured,
+        isApitxtConfigured: config.isApitxtConfigured,
         isFast2SmsConfigured: config.isFast2SmsConfigured,
         isMsg91Configured: config.isMsg91Configured,
         is2FactorConfigured: config.is2FactorConfigured,
@@ -3182,6 +3186,8 @@ export const updateTextBeeSettings = async (req, res) => {
       baseUrl,
       hanuApiKey,
       hanuTemplateId,
+      apitxtAuthKey,
+      apitxtChannel,
       fast2smsApiKey,
       fast2smsRoute,
       fast2smsSenderId,
@@ -3224,6 +3230,8 @@ export const updateTextBeeSettings = async (req, res) => {
       hanuTemplateId: (
         hanuTemplateId !== undefined ? hanuTemplateId : prev.hanuTemplateId || "default"
       ).trim() || "default",
+      apitxtAuthKey: (apitxtAuthKey !== undefined ? apitxtAuthKey : prev.apitxtAuthKey || "").trim(),
+      apitxtChannel: (apitxtChannel !== undefined ? apitxtChannel : prev.apitxtChannel || "").trim().toLowerCase(),
       fast2smsApiKey: (fast2smsApiKey !== undefined ? fast2smsApiKey : prev.fast2smsApiKey || "").trim(),
       fast2smsRoute: (fast2smsRoute !== undefined ? fast2smsRoute : prev.fast2smsRoute || "otp").trim().toLowerCase() || "otp",
       fast2smsSenderId: (fast2smsSenderId !== undefined ? fast2smsSenderId : prev.fast2smsSenderId || "").trim(),
@@ -3251,7 +3259,7 @@ export const updateTextBeeSettings = async (req, res) => {
       setting = await SystemSetting.create({
         key: "textbee_sms_settings",
         value: updatedValue,
-        description: "SMS OTP gateway operator (TextBee / Hanu OTP / Fast2SMS / MSG91 / 2Factor / Gupshup / Textlocal) and credentials",
+        description: "SMS OTP gateway operator (TextBee / Hanu OTP / APITxT / Fast2SMS / MSG91 / 2Factor / Gupshup / Textlocal) and credentials",
       });
     }
 
@@ -3277,6 +3285,8 @@ export const sendTextBeeTestSms = async (req, res) => {
       operator,
       hanuApiKey,
       hanuTemplateId,
+      apitxtAuthKey,
+      apitxtChannel,
       fast2smsApiKey,
       fast2smsRoute,
       fast2smsSenderId,
@@ -3308,6 +3318,11 @@ export const sendTextBeeTestSms = async (req, res) => {
       result = await sendHanuOTP(phone, testOtp, {
         apiKey: hanuApiKey || config.hanuApiKey,
         templateId: hanuTemplateId || config.hanuTemplateId,
+      });
+    } else if (activeOp === "apitxt") {
+      result = await sendApitxtOTP(phone, testOtp, {
+        authKey: apitxtAuthKey || config.apitxtAuthKey,
+        channel: apitxtChannel !== undefined ? apitxtChannel : config.apitxtChannel,
       });
     } else if (activeOp === "fast2sms") {
       result = await sendFast2SmsOTP(phone, testOtp, {
