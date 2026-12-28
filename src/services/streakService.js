@@ -725,7 +725,11 @@ const evaluateTasksAndStreaks = async (streakDoc, todayEntry, prevCompletedSet =
         currentVal = todayEntry.taskMetrics?.qotdAnswered || (todayEntry.qotdAttempt ? 1 : 0);
         break;
       default:
-        currentVal = (todayEntry.taskMetrics?.testsCompleted || 0) + (todayEntry.taskMetrics?.questionsSolved || 0);
+        if (String(task.title || "").toLowerCase().includes("question of the day")) {
+          currentVal = todayEntry.taskMetrics?.qotdAnswered || (todayEntry.qotdAttempt ? 1 : 0);
+        } else {
+          currentVal = (todayEntry.taskMetrics?.testsCompleted || 0) + (todayEntry.taskMetrics?.questionsSolved || 0);
+        }
     }
 
     if (currentVal >= task.targetCount) {
@@ -993,7 +997,11 @@ const _computeStudentStreaksAndBadges = async (studentId, todayStrIST) => {
         currentCount = todayEntry.taskMetrics?.qotdAnswered || (todayEntry.qotdAttempt ? 1 : 0);
         break;
       default:
-        currentCount = todayEntry.taskMetrics?.testsCompleted || 0;
+        if (String(task.title || "").toLowerCase().includes("question of the day")) {
+          currentCount = todayEntry.taskMetrics?.qotdAnswered || (todayEntry.qotdAttempt ? 1 : 0);
+        } else {
+          currentCount = todayEntry.taskMetrics?.testsCompleted || 0;
+        }
     }
 
     const isCompleted = currentCount >= task.targetCount;
