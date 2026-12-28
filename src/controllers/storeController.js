@@ -1535,7 +1535,7 @@ export const getStoreProducts = async (req, res) => {
       }
       if (subjectFilter) {
         const escapedSub = subjectFilter.replace(/[%_]/g, "\\$&");
-        q = q.ilike("subject", `%${escapedSub}%`);
+        q = q.ilike("subject", escapedSub);
       }
       if (topicFilter) {
         const escapedTopic = topicFilter.replace(/[%_]/g, "\\$&");
@@ -1648,7 +1648,7 @@ export const getStoreProducts = async (req, res) => {
           }
           if (subjectFilter) {
             const escapedSub = subjectFilter.replace(/[%_]/g, "\\$&");
-            fbQuery = fbQuery.ilike("subject", `%${escapedSub}%`);
+            fbQuery = fbQuery.ilike("subject", escapedSub);
           }
           fbQuery = fbQuery
             .ilike("title", `%${escapedTopic}%`)
