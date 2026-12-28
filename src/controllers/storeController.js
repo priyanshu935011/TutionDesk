@@ -1548,6 +1548,18 @@ export const getStoreProducts = async (req, res) => {
         q = q.eq("product_type", "test_series");
       } else if (typeFilter === "notes") {
         q = q.eq("product_type", "notes");
+      } else if (typeFilter === "formulas") {
+        q = q.or("product_type.eq.formulas,notes_type.ilike.%formula%");
+      } else if (typeFilter === "diagrams") {
+        q = q.ilike("notes_type", "%diagram%");
+      } else if (typeFilter === "pyqs") {
+        q = q.or("product_type.eq.pyqs,notes_type.ilike.%pyq%");
+      } else if (typeFilter === "derivations") {
+        q = q.ilike("notes_type", "%derivation%");
+      } else if (typeFilter === "reactions") {
+        q = q.ilike("notes_type", "%reaction%");
+      } else if (typeFilter === "case_study" || typeFilter === "case study") {
+        q = q.ilike("notes_type", "%case-study%");
       } else if (typeFilter === "bundle" || typeFilter === "bundles") {
         q = q.eq("product_type", "bundle");
       } else if (typeFilter) {
@@ -1556,6 +1568,8 @@ export const getStoreProducts = async (req, res) => {
 
       if (priceFilter === "free") {
         q = q.or("is_free.eq.true,price.eq.0");
+      } else if (priceFilter === "paid") {
+        q = q.gt("price", 0).eq("is_free", false);
       } else if (priceFilter === "under_99") {
         q = q.gt("price", 0).lte("price", 99);
       } else if (priceFilter === "100_to_499") {
