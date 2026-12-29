@@ -28,6 +28,7 @@ import {
   deleteAdminTeacher,
   updateAdminStudent,
   deleteAdminStudent,
+  convertStudentToInstitute,
   uploadInstituteLogo,
   getDemoAccounts,
   createDemoAccount,
@@ -211,6 +212,7 @@ router.route("/teachers/:id")
 router.route("/students")
   .get(getAdminStudents);
 router.put("/students/:id/ban", toggleAccountBanStatus);
+router.post("/students/:id/convert-to-institute", convertStudentToInstitute);
 router.put("/users/:id/ban", toggleAccountBanStatus);
 router.route("/students/:id")
   .put(updateAdminStudent)

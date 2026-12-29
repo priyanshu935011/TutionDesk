@@ -2480,6 +2480,163 @@ export const deleteAdminStudent = async (req, res) => {
   }
 };
 
+export const convertStudentToInstitute = async (req, res) => {
+  try {
+    const studentId = req.params.id;
+    const student = await Student.findById(studentId);
+    if (!student) {
+      return res.status(404).json({ message: "Student account not found" });
+    }
+
+    const {
+      instituteName,
+      ownerName,
+      adminEmail,
+      adminPhone,
+      adminPassword,
+      subscriptionPlan = "trial",
+      subscriptionAmount = 0,
+      trialDays = 14,
+      tuitionType = "solo",
+      removeStudentRecord = true,
+    } = req.body || {};
+
+    const finalInstituteName = String(instituteName || `${student.name || "My"}'s Academy`).trim();
+    const finalOwnerName = String(ownerName || student.name || "Institute Admin").trim();
+    const normalizedEmail = String(adminEmail || student.email || "").toLowerCase().trim();
+    const rawPhone = String(adminPhone || student.phone || "").trim();
+    const cleanPhone = rawPhone.replace(/\D/g, "");
+    const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
+
+    if (!finalInstituteName) {
+      return res.status(400).json({ message: "Institute name is required" });
+    }
+    if (!normalizedEmail && !rawPhone) {
+      return res.status(400).json({ message: "Either an email or phone number is required" });
+    }
+
+    // Check for an existing User record linked to this student / email / phone
+    const userOrClauses = [];
+    if (student.user) userOrClauses.push({ _id: student.user });
+    if (normalizedEmail) userOrClauses.push({ email: normalizedEmail });
+    if (rawPhone) userOrClauses.push({ phone: rawPhone });
+    if (cleanPhone && cleanPhone !== rawPhone) userOrClauses.push({ phone: cleanPhone });
+    if (last10 && last10.length === 10) {
+      userOrClauses.push({ phone: last10 }, { phone: `+91${last10}` }, { phone: `91${last10}` });
+    }
+
+    let existingUser = userOrClauses.length > 0 ? await User.findOne({ $or: userOrClauses }) : null;
+    if (existingUser && existingUser.role === "institute_admin" && existingUser.institute) {
+      const existingInst = await Institute.findById(existingUser.institute);
+      if (existingInst) {
+        return res.status(400).json({
+          message: `This account is already an institute admin for "${existingInst.name}"`,
+        });
+      }
+    }
+
+    const startDate = new Date();
+    const endDate =
+      resolveSubscriptionEnd({
+        subscriptionPlan,
+        subscriptionStart: startDate,
+        trialDays: Number(trialDays || 14),
+      }) || new Date(startDate.getTime() + Number(trialDays || 14) * 24 * 60 * 60 * 1000);
+
+    const institute = await Institute.create({
+      name: finalInstituteName,
+      ownerName: finalOwnerName,
+      adminEmail: normalizedEmail,
+      adminPhone: rawPhone,
+      subscriptionPlan,
+      subscriptionAmount: Number(subscriptionAmount || 0),
+      trialDays: Number(trialDays || 14),
+      subscriptionStart: startDate,
+      subscriptionEnd: endDate,
+      status: "active",
+      tuitionType: tuitionType || "solo",
+      studentPortalEnabled: true,
+      quizFeatureEnabled: true,
+      recordedLecturesFeatureEnabled: true,
+      recorded_lectures_feature_enabled: true,
+      releaseVideosFeatureEnabled: true,
+      maxVideoStorageGb: 50,
+      maxLeadFileSizeMb: 10,
+      studentDashboardType: "new",
+      student_dashboard_type: "new",
+      themeColor: "#4C3FBE",
+      theme_color: "#4C3FBE",
+      allowedFeatures: ["attendance", "notes", "marks", "tests", "whatsapp", "finances", "upi"],
+      perMessageCharge: 0.25,
+      registrationSource: "converted_from_student",
+      subscriptionHistory: [
+        {
+          plan: subscriptionPlan,
+          amount: Number(subscriptionAmount || 0),
+          startDate,
+          endDate,
+          trialDays: Number(trialDays || 14),
+          note: `Converted from student account (${student.name || student._id})`,
+        },
+      ],
+    });
+
+    const passwordPlain = String(adminPassword || "").trim() || `ClassTech@${last10.slice(-4) || "2026"}`;
+    const hashedPassword = await bcrypt.hash(passwordPlain, 10);
+
+    let user;
+    if (existingUser) {
+      existingUser.name = finalOwnerName;
+      if (normalizedEmail) existingUser.email = normalizedEmail;
+      if (rawPhone) existingUser.phone = rawPhone;
+      existingUser.role = "institute_admin";
+      existingUser.institute = institute._id;
+      if (adminPassword && String(adminPassword).trim().length >= 6) {
+        existingUser.password = hashedPassword;
+      }
+      await existingUser.save();
+      user = existingUser;
+    } else {
+      user = await User.create({
+        name: finalOwnerName,
+        email: normalizedEmail || `${cleanPhone || Date.now()}@classtech.local`,
+        phone: rawPhone,
+        password: hashedPassword,
+        role: "institute_admin",
+        institute: institute._id,
+      });
+    }
+
+    institute.adminUser = user._id;
+    await institute.save();
+    updateInstitutePerMessageChargeMetadata(institute._id, institute.perMessageCharge || 0.25);
+
+    if (removeStudentRecord !== false) {
+      await Student.findByIdAndDelete(student._id || student.id);
+    }
+
+    await clearCachePattern("teacher:dashboard:*");
+    await clearCachePattern("student:dashboard:*");
+    await clearCachePattern("student:sync:*");
+
+    return res.status(201).json({
+      message: `Converted "${student.name || "Student"}" into institute "${institute.name}"`,
+      institute,
+      user: {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        role: user.role,
+      },
+      generatedPassword: adminPassword && String(adminPassword).trim() ? undefined : passwordPlain,
+    });
+  } catch (error) {
+    console.error("convertStudentToInstitute error:", error);
+    return res.status(500).json({ message: error.message || "Failed to convert student account" });
+  }
+};
+
 import cloudinary from "../utils/cloudinary.js";
 import { Readable } from "stream";
 
