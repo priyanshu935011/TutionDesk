@@ -1065,13 +1065,35 @@ export const viewNote = async (req, res) => {
       padding: 12px 8px 40px 8px;
       gap: 16px;
     }
+    .pdf-page-wrap {
+      position: relative;
+      max-width: 98%;
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+      background: white;
+    }
     .pdf-page {
       background: white;
-      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
-      border-radius: 6px;
-      max-width: 98%;
+      width: 100%;
       height: auto !important;
       display: block;
+    }
+    .pdf-hl-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .ct-hl-box {
+      position: absolute;
+      background: rgba(250, 204, 21, 0.45);
+      border-radius: 2px;
+      transition: background 140ms ease, box-shadow 140ms ease;
+    }
+    .ct-hl-box.active {
+      background: rgba(245, 158, 11, 0.72);
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.9);
     }
     .error-msg {
       color: #E11D48;
@@ -1091,6 +1113,93 @@ export const viewNote = async (req, res) => {
   <script>
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     const pdfUrl = '${rawPdfUrl}';
+    window.__ctPages = [];
+    window.__ctMatches = [];
+    window.__ctMatchIdx = -1;
+
+    window.__ctPdfClear = function() {
+      document.querySelectorAll('.pdf-hl-layer').forEach(function(l) { l.innerHTML = ''; });
+      window.__ctMatches = [];
+      window.__ctMatchIdx = -1;
+      return '0:0';
+    };
+
+    window.__ctPdfHighlightAt = function(idx) {
+      var list = window.__ctMatches || [];
+      if (!list.length) return '0:0';
+      idx = ((idx % list.length) + list.length) % list.length;
+      window.__ctMatchIdx = idx;
+      list.forEach(function(el, i) {
+        if (i === idx) el.classList.add('active');
+        else el.classList.remove('active');
+      });
+      try { list[idx].scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch(e) {}
+      return (idx + 1) + ':' + list.length;
+    };
+
+    window.__ctPdfSearch = function(query) {
+      window.__ctPdfClear();
+      var needle = String(query || '').trim().toLowerCase();
+      if (!needle) return '0:0';
+      var matches = [];
+      (window.__ctPages || []).forEach(function(p) {
+        var vw = p.viewport.width;
+        var vh = p.viewport.height;
+        (p.items || []).forEach(function(item) {
+          var str = String(item.str || '');
+          if (!str) return;
+          var lower = str.toLowerCase();
+          var pos = lower.indexOf(needle);
+          while (pos !== -1) {
+            var tx = pdfjsLib.Util.transform(p.viewport.transform, item.transform);
+            var fontH = Math.hypot(tx[2], tx[3]) || (item.height * p.scale) || 12;
+            var totalW = (item.width || 0) * p.scale;
+            var fracStart = str.length > 0 ? pos / str.length : 0;
+            var fracLen = str.length > 0 ? needle.length / str.length : 1;
+            var x = tx[4] + totalW * fracStart;
+            var y = tx[5] - fontH;
+            var w = Math.max(totalW * fracLen, fontH * 0.6);
+            var box = document.createElement('div');
+            box.className = 'ct-hl-box';
+            box.style.left = ((x / vw) * 100) + '%';
+            box.style.top = ((y / vh) * 100) + '%';
+            box.style.width = ((w / vw) * 100) + '%';
+            box.style.height = (((fontH * 1.18) / vh) * 100) + '%';
+            p.hlLayer.appendChild(box);
+            matches.push(box);
+            pos = lower.indexOf(needle, pos + needle.length);
+          }
+        });
+      });
+      window.__ctMatches = matches;
+      return matches.length > 0 ? window.__ctPdfHighlightAt(0) : '0:0';
+    };
+
+    window.__ctPdfNext = function() {
+      return window.__ctPdfHighlightAt((window.__ctMatchIdx || 0) + 1);
+    };
+
+    window.__ctPdfPrev = function() {
+      return window.__ctPdfHighlightAt((window.__ctMatchIdx || 0) - 1);
+    };
+
+    window.addEventListener('message', function(ev) {
+      var d = ev.data || {};
+      if (!d || !d.type) return;
+      var res = null;
+      if (d.type === 'CT_PDF_SEARCH') res = window.__ctPdfSearch(d.query || '');
+      else if (d.type === 'CT_PDF_NEXT') res = window.__ctPdfNext();
+      else if (d.type === 'CT_PDF_PREV') res = window.__ctPdfPrev();
+      else if (d.type === 'CT_PDF_CLEAR') res = window.__ctPdfClear();
+      if (res !== null && window.parent) {
+        var parts = String(res).split(':');
+        window.parent.postMessage({
+          type: 'CT_PDF_SEARCH_RESULT',
+          current: parseInt(parts[0] || '0', 10) || 0,
+          total: parseInt(parts[1] || '0', 10) || 0
+        }, '*');
+      }
+    });
 
     async function renderPDF() {
       try {
@@ -1107,22 +1216,41 @@ export const viewNote = async (req, res) => {
           const unscaledViewport = page.getViewport({ scale: 1.0 });
           const scale = targetWidth / unscaledViewport.width;
           const dpr = window.devicePixelRatio || 1.5;
-          const viewport = page.getViewport({ scale: scale * dpr });
+          const totalScale = scale * dpr;
+          const viewport = page.getViewport({ scale: totalScale });
+
+          const wrap = document.createElement('div');
+          wrap.className = 'pdf-page-wrap';
+          wrap.style.width = (viewport.width / dpr) + 'px';
 
           const canvas = document.createElement('canvas');
           canvas.className = 'pdf-page';
           canvas.height = viewport.height;
           canvas.width = viewport.width;
-          canvas.style.width = (viewport.width / dpr) + 'px';
-          canvas.style.height = (viewport.height / dpr) + 'px';
+
+          const hlLayer = document.createElement('div');
+          hlLayer.className = 'pdf-hl-layer';
+
+          wrap.appendChild(canvas);
+          wrap.appendChild(hlLayer);
+          container.appendChild(wrap);
 
           const context = canvas.getContext('2d');
-          container.appendChild(canvas);
-
           await page.render({
             canvasContext: context,
             viewport: viewport
           }).promise;
+
+          try {
+            const textContent = await page.getTextContent();
+            window.__ctPages.push({
+              pageNum: pageNum,
+              viewport: viewport,
+              scale: totalScale,
+              hlLayer: hlLayer,
+              items: textContent.items || []
+            });
+          } catch (_) {}
         }
       } catch (err) {
         console.error('PDF render error:', err);
