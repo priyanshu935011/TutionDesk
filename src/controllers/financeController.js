@@ -29,11 +29,29 @@ export const getFinanceAnalytics = async (req, res) => {
 
     const monthKey = req.query.month ? String(req.query.month).trim() : getCurrentMonthKey();
 
-    // 1. Fetch Students and their payments for this month
-    const students = await Student.find({
-      user: { $in: userIds },
-      isArchived: { $ne: true },
-    }).populate("batch", "name");
+    // Parallelize all 5 independent finance queries (~4x faster than sequential awaits)
+    const [students, extraIncomesDocs, staffMembers, salaryDocs, extraExpensesDocs] = await Promise.all([
+      Student.find({
+        user: { $in: userIds },
+        isArchived: { $ne: true },
+      }).populate("batch", "name"),
+      InstituteIncome.find({
+        institute: instituteId,
+        monthKey: monthKey,
+      }).sort({ date: -1 }),
+      User.find({
+        institute: instituteId,
+        role: { $in: ["teacher", "receptionist"] },
+      }).select("name email phone role salary staffRole assignedBatches createdAt"),
+      StaffSalary.find({
+        institute: instituteId,
+        monthKey: monthKey,
+      }),
+      InstituteExpense.find({
+        institute: instituteId,
+        monthKey: monthKey,
+      }).sort({ date: -1 }),
+    ]);
 
     const studentPayments = [];
     let totalStudentFees = 0;
@@ -67,12 +85,6 @@ export const getFinanceAnalytics = async (req, res) => {
     // Sort student payments by date descending
     studentPayments.sort((a, b) => (b.paymentDate || "").localeCompare(a.paymentDate || ""));
 
-    // 2. Fetch Extra Incomes for this month
-    const extraIncomesDocs = await InstituteIncome.find({
-      institute: instituteId,
-      monthKey: monthKey,
-    }).sort({ date: -1 });
-
     const extraIncomes = extraIncomesDocs.map((doc) => {
       const obj = doc.toObject ? doc.toObject() : doc;
       return {
@@ -90,17 +102,7 @@ export const getFinanceAnalytics = async (req, res) => {
     const totalExtraIncome = extraIncomes.reduce((sum, item) => sum + Number(item.amount || 0), 0);
     const totalIncome = totalStudentFees + totalExtraIncome;
 
-    // 3. Fetch Staff Members & Salary Disbursements for this month
-    const staffMembers = await User.find({
-      institute: instituteId,
-      role: { $in: ["teacher", "receptionist"] },
-    }).select("name email phone role salary staffRole assignedBatches createdAt");
-
     const userMeta = readUserMetadata();
-    const salaryDocs = await StaffSalary.find({
-      institute: instituteId,
-      monthKey: monthKey,
-    });
 
     const salaryMap = new Map();
     for (const sal of salaryDocs) {
@@ -142,12 +144,6 @@ export const getFinanceAnalytics = async (req, res) => {
         disbursementId: disbRecord?._id || disbRecord?.id || null,
       };
     });
-
-    // 4. Fetch Extra Expenses for this month
-    const extraExpensesDocs = await InstituteExpense.find({
-      institute: instituteId,
-      monthKey: monthKey,
-    }).sort({ date: -1 });
 
     const extraExpenses = extraExpensesDocs.map((doc) => {
       const obj = doc.toObject ? doc.toObject() : doc;

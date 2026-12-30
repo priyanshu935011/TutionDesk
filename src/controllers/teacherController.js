@@ -158,11 +158,13 @@ export const getTeacherDashboard = async (req, res) => {
         instituteId = instIdStr;
       }
 
-      const liveBal = await getInstituteWalletBalance(instIdStr, institute?.walletBalance || 0);
-      const liveRate = await getInstituteMessageCharge(instIdStr, institute?.perMessageCharge ?? 0.25);
-
       const { getInstituteAiDetails } = await import("../services/aiService.js");
-      const aiDetails = await getInstituteAiDetails(instIdStr).catch(() => null);
+      const [liveBal, liveRate, aiDetails, savedSettings] = await Promise.all([
+        getInstituteWalletBalance(instIdStr, institute?.walletBalance || 0),
+        getInstituteMessageCharge(instIdStr, institute?.perMessageCharge ?? 0.25),
+        getInstituteAiDetails(instIdStr).catch(() => null),
+        getCache(`institute:whatsapp_settings:${instIdStr}`).catch(() => null),
+      ]);
 
       if (institute) {
         if (typeof institute.toObject === "function") {
@@ -187,7 +189,6 @@ export const getTeacherDashboard = async (req, res) => {
         institute.aiDoubtRate = aiDetails.rates.doubt;
       }
 
-      const savedSettings = await getCache(`institute:whatsapp_settings:${instIdStr}`);
       if (savedSettings && Object.keys(savedSettings).length > 0) {
         institute.whatsappSettings = savedSettings;
       }

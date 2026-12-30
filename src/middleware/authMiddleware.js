@@ -14,6 +14,9 @@ const _lastActiveWriteMap = new Map(); // userId -> lastWriteMs
 const LAST_ACTIVE_THROTTLE_MS = 5 * 60 * 1000; // Write lastActiveAt at most once per 5 mins per user
 const _banStatusCache = new Map(); // key -> { status, expiresAt }
 const BAN_CACHE_TTL_MS = 60 * 1000; // Cache ban check for 60s
+const _authUserCache = new Map(); // key -> { user, expiresAt }
+const _authInstituteCache = new Map(); // key -> { institute, expiresAt }
+const AUTH_CACHE_TTL_MS = 45 * 1000; // Cache auth user & institute lookup for 45s
 
 const getCachedBanStatus = async (params) => {
   const key = `${params.userId || ""}|${params.studentId || ""}|${params.phone || ""}|${params.email || ""}`;
@@ -81,16 +84,19 @@ const protect = async (req, res, next) => {
     let user = null;
     const userId = decoded.id || decoded._id || decoded.userId || decoded.sub;
     const isStudentToken = decoded.role === "student" || Boolean(decoded.studentId);
+    const requestedStudentId = isStudentToken
+      ? (req.headers["x-student-id"] || req.query?.studentId || req.body?.studentId || "")
+      : "";
+    const authUserCacheKey = `${isStudentToken ? "s" : "u"}|${userId || ""}|${String(decoded.email || "").toLowerCase().trim()}|${requestedStudentId}`;
+    const cachedUserEntry = _authUserCache.get(authUserCacheKey);
+    if (cachedUserEntry && cachedUserEntry.expiresAt > Date.now()) {
+      user = cachedUserEntry.user;
+    }
 
-    if (isStudentToken) {
+    if (!user && isStudentToken) {
       try {
-        const requestedStudentId =
-          req.headers["x-student-id"] ||
-          req.query?.studentId ||
-          req.body?.studentId;
-
         if (requestedStudentId) {
-          const targetStudent = await Student.findById(requestedStudentId).catch(() => null);
+          const targetStudent = await Student.findById(requestedStudentId).skipRecords().catch(() => null);
           if (targetStudent) {
             const decEmail = String(decoded.email || "").toLowerCase().trim();
             const tEmail = String(targetStudent.email || "").toLowerCase().trim();
@@ -128,7 +134,7 @@ const protect = async (req, res, next) => {
             studentQuery.push({ enrollmentNumber: String(decoded.enrollmentNumber).trim() });
           }
           if (studentQuery.length > 0) {
-            const student = await Student.findOne({ $or: studentQuery });
+            const student = await Student.findOne({ $or: studentQuery }).skipRecords();
             if (student) {
               user = {
                 _id: student._id,
@@ -152,7 +158,7 @@ const protect = async (req, res, next) => {
           institute: decoded?.institute || decoded?.instituteId || null,
         };
       }
-    } else {
+    } else if (!user) {
       if (userId && mongoose.Types.ObjectId.isValid(userId)) {
         try {
           user = await User.findById(userId).select("-password");
@@ -181,7 +187,7 @@ const protect = async (req, res, next) => {
             studentQuery.push({ email: decoded.email.toLowerCase().trim() });
           }
           if (studentQuery.length > 0) {
-            const student = await Student.findOne({ $or: studentQuery });
+            const student = await Student.findOne({ $or: studentQuery }).skipRecords();
             if (student) {
               user = {
                 _id: student._id,
@@ -195,6 +201,11 @@ const protect = async (req, res, next) => {
           }
         } catch (_) {}
       }
+    }
+
+    if (user && !cachedUserEntry) {
+      if (_authUserCache.size > 1000) _authUserCache.clear();
+      _authUserCache.set(authUserCacheKey, { user, expiresAt: Date.now() + AUTH_CACHE_TTL_MS });
     }
 
     // Direct token payload fallback if user document is not in DB
@@ -240,22 +251,35 @@ const protect = async (req, res, next) => {
         : String(rawInst || "").trim();
 
       try {
-        let institute = null;
-        if (instIdStr && instIdStr.length >= 8 && instIdStr !== "[object Object]") {
-          institute = await Institute.findById(instIdStr);
-          if (!institute) {
-            institute = await Institute.findOne({ adminUser: instIdStr });
+        const instCacheKey = `${instIdStr}|${req.user._id || ""}|${req.user.phone || ""}`;
+        const cachedInstEntry = _authInstituteCache.get(instCacheKey);
+        let institute = (cachedInstEntry && cachedInstEntry.expiresAt > Date.now())
+          ? cachedInstEntry.institute
+          : null;
+
+        if (!cachedInstEntry || cachedInstEntry.expiresAt <= Date.now()) {
+          if (instIdStr && instIdStr.length >= 8 && instIdStr !== "[object Object]") {
+            institute = await Institute.findById(instIdStr);
+            if (!institute) {
+              institute = await Institute.findOne({ adminUser: instIdStr });
+            }
           }
-        }
-        if (!institute && req.user._id && String(req.user._id) !== "[object Object]") {
-          institute = await Institute.findOne({ adminUser: req.user._id });
-        }
-        if (!institute && req.user.phone) {
-          const cleanPhone = String(req.user.phone).replace(/\D/g, "").slice(-10);
-          institute = await Institute.findOne({ adminPhone: cleanPhone });
-          if (institute && !req.user.institute) {
-            req.user.institute = institute._id;
+          if (!institute && req.user._id && String(req.user._id) !== "[object Object]") {
+            institute = await Institute.findOne({ adminUser: req.user._id });
           }
+          if (!institute && req.user.phone) {
+            const cleanPhone = String(req.user.phone).replace(/\D/g, "").slice(-10);
+            institute = await Institute.findOne({ adminPhone: cleanPhone });
+            if (institute && !req.user.institute) {
+              req.user.institute = institute._id;
+            }
+          }
+          if (institute) {
+            if (_authInstituteCache.size > 500) _authInstituteCache.clear();
+            _authInstituteCache.set(instCacheKey, { institute, expiresAt: Date.now() + AUTH_CACHE_TTL_MS });
+          }
+        } else if (institute && !req.user.institute) {
+          req.user.institute = institute._id;
         }
 
         // Check DirectRegistration table for trial accounts if not found in Institute table

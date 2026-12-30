@@ -147,7 +147,18 @@ export const initializeSupabaseStorage = async () => {
   }
 };
 
+// In-memory write-through caches for metadata JSON files (avoids blocking fs.readFileSync on every DB query)
+let _batchesMetaCache = null;
+let _studentMetaCache = null;
+let _institutesMetaCache = null;
+let _userMetaCache = null;
+
+// Short-lived RAM cache for userId -> institute_id filter resolution (saves 1 DB round-trip per educator query)
+const _userInstituteIdCache = new Map();
+const _USER_INST_CACHE_TTL_MS = 60 * 1000;
+
 export function readBatchesMetadata() {
+  if (_batchesMetaCache !== null) return _batchesMetaCache;
   try {
     if (!fs.existsSync(FALLBACK_DIR)) {
       fs.mkdirSync(FALLBACK_DIR, { recursive: true });
@@ -155,7 +166,8 @@ export function readBatchesMetadata() {
     if (!fs.existsSync(BATCHES_METADATA_FILE)) {
       fs.writeFileSync(BATCHES_METADATA_FILE, JSON.stringify({}, null, 2));
     }
-    return JSON.parse(fs.readFileSync(BATCHES_METADATA_FILE, "utf8"));
+    _batchesMetaCache = JSON.parse(fs.readFileSync(BATCHES_METADATA_FILE, "utf8"));
+    return _batchesMetaCache;
   } catch (e) {
     return {};
   }
@@ -163,6 +175,7 @@ export function readBatchesMetadata() {
 
 export function writeBatchesMetadata(metadata) {
   try {
+    _batchesMetaCache = metadata;
     const content = JSON.stringify(metadata, null, 2);
     fs.writeFileSync(BATCHES_METADATA_FILE, content);
     uploadMetadataFile("batches_metadata.json", content);
@@ -170,6 +183,7 @@ export function writeBatchesMetadata(metadata) {
 }
 
 export function readStudentMetadata() {
+  if (_studentMetaCache !== null) return _studentMetaCache;
   try {
     if (!fs.existsSync(FALLBACK_DIR)) {
       fs.mkdirSync(FALLBACK_DIR, { recursive: true });
@@ -177,7 +191,8 @@ export function readStudentMetadata() {
     if (!fs.existsSync(STUDENT_METADATA_FILE)) {
       fs.writeFileSync(STUDENT_METADATA_FILE, JSON.stringify({}, null, 2));
     }
-    return JSON.parse(fs.readFileSync(STUDENT_METADATA_FILE, "utf8"));
+    _studentMetaCache = JSON.parse(fs.readFileSync(STUDENT_METADATA_FILE, "utf8"));
+    return _studentMetaCache;
   } catch (e) {
     return {};
   }
@@ -185,6 +200,7 @@ export function readStudentMetadata() {
 
 export function writeStudentMetadata(metadata) {
   try {
+    _studentMetaCache = metadata;
     const content = JSON.stringify(metadata, null, 2);
     fs.writeFileSync(STUDENT_METADATA_FILE, content);
     uploadMetadataFile("student_metadata.json", content);
@@ -192,6 +208,7 @@ export function writeStudentMetadata(metadata) {
 }
 
 export function readInstitutesMetadata() {
+  if (_institutesMetaCache !== null) return _institutesMetaCache;
   try {
     if (!fs.existsSync(FALLBACK_DIR)) {
       fs.mkdirSync(FALLBACK_DIR, { recursive: true });
@@ -199,7 +216,8 @@ export function readInstitutesMetadata() {
     if (!fs.existsSync(METADATA_FILE)) {
       fs.writeFileSync(METADATA_FILE, JSON.stringify({}, null, 2));
     }
-    return JSON.parse(fs.readFileSync(METADATA_FILE, "utf8"));
+    _institutesMetaCache = JSON.parse(fs.readFileSync(METADATA_FILE, "utf8"));
+    return _institutesMetaCache;
   } catch (e) {
     return {};
   }
@@ -207,6 +225,7 @@ export function readInstitutesMetadata() {
 
 export function writeInstitutesMetadata(metadata) {
   try {
+    _institutesMetaCache = metadata;
     const content = JSON.stringify(metadata, null, 2);
     fs.writeFileSync(METADATA_FILE, content);
     uploadMetadataFile("institutes_metadata.json", content);
@@ -373,6 +392,7 @@ export function readFallbackData(tableName) {
 }
 
 export function readUserMetadata() {
+  if (_userMetaCache !== null) return _userMetaCache;
   try {
     if (!fs.existsSync(FALLBACK_DIR)) {
       fs.mkdirSync(FALLBACK_DIR, { recursive: true });
@@ -380,7 +400,8 @@ export function readUserMetadata() {
     if (!fs.existsSync(USER_METADATA_FILE)) {
       fs.writeFileSync(USER_METADATA_FILE, JSON.stringify({}, null, 2));
     }
-    return JSON.parse(fs.readFileSync(USER_METADATA_FILE, "utf8"));
+    _userMetaCache = JSON.parse(fs.readFileSync(USER_METADATA_FILE, "utf8"));
+    return _userMetaCache;
   } catch (e) {
     return {};
   }
@@ -388,6 +409,7 @@ export function readUserMetadata() {
 
 export function writeUserMetadata(metadata) {
   try {
+    _userMetaCache = metadata;
     const content = JSON.stringify(metadata, null, 2);
     fs.writeFileSync(USER_METADATA_FILE, content);
     uploadMetadataFile("user_metadata.json", content);
@@ -1879,6 +1901,12 @@ class SupabaseQuery {
     this.limitVal = null;
     this.skipVal = null;
     this.populateFields = [];
+    this._skipStudentRecords = false;
+  }
+
+  skipRecords() {
+    this._skipStudentRecords = true;
+    return this;
   }
 
   select(fields) {
@@ -2079,13 +2107,24 @@ class SupabaseQuery {
 
     for (const key of ["user", "institute", "institute_id", "instituteId"]) {
       if (currentFilter[key] && typeof currentFilter[key] === "string" && /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(currentFilter[key])) {
-        const { data: userData } = await this.model.supabase
-          .from("users")
-          .select("institute_id")
-          .eq("id", currentFilter[key])
-          .maybeSingle();
-        if (userData && userData.institute_id) {
-          currentFilter[key] = userData.institute_id;
+        const lookupId = currentFilter[key];
+        const cachedEntry = _userInstituteIdCache.get(lookupId);
+        if (cachedEntry && Date.now() - cachedEntry.ts < _USER_INST_CACHE_TTL_MS) {
+          if (cachedEntry.instituteId) {
+            currentFilter[key] = cachedEntry.instituteId;
+          }
+        } else {
+          const { data: userData } = await this.model.supabase
+            .from("users")
+            .select("institute_id")
+            .eq("id", lookupId)
+            .maybeSingle();
+          const resolvedInstId = userData?.institute_id || null;
+          if (_userInstituteIdCache.size > 1000) _userInstituteIdCache.clear();
+          _userInstituteIdCache.set(lookupId, { instituteId: resolvedInstId, ts: Date.now() });
+          if (resolvedInstId) {
+            currentFilter[key] = resolvedInstId;
+          }
         }
       }
     }
@@ -2238,7 +2277,7 @@ class SupabaseQuery {
         }
 
         const doc = new SupabaseDocument(tableName, targetRow, this.model);
-        if (tableName === "students") {
+        if (tableName === "students" && !this._skipStudentRecords) {
           await this.populateStudentRecords([doc]);
         }
         await this.resolvePopulations([doc]);
@@ -2419,7 +2458,7 @@ class SupabaseQuery {
             }
           }
         }
-        if (tableName === "students" && docs.length > 0) {
+        if (tableName === "students" && docs.length > 0 && !this._skipStudentRecords) {
           await this.populateStudentRecords(docs);
         }
         await this.resolvePopulations(docs);

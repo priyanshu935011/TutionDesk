@@ -8,6 +8,20 @@ import { isSubscriptionExpired } from "../utils/subscription.js";
 
 // Prevent parallel API calls on first login from racing to create duplicate Student rows
 const _studentRecoverLocks = new Map();
+// Short-lived L1 RAM cache for student auth resolution (eliminates 4-6 DB queries per student portal request)
+const _studentAuthCache = new Map();
+const _STUDENT_AUTH_CACHE_TTL_MS = 30 * 1000;
+
+export const invalidateStudentAuthCache = (identityHint) => {
+  if (!identityHint) {
+    _studentAuthCache.clear();
+    return;
+  }
+  const needle = String(identityHint).toLowerCase();
+  for (const key of _studentAuthCache.keys()) {
+    if (key.includes(needle)) _studentAuthCache.delete(key);
+  }
+};
 
 const protectStudent = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -25,6 +39,23 @@ const protectStudent = async (req, res, next) => {
       (!decoded.email && !decoded.enrollmentNumber && !decoded.phone && !decoded.studentId && !decoded.id)
     ) {
       return res.status(401).json({ message: "Invalid student token" });
+    }
+
+    const authCacheKey = [
+      decoded.studentId || "",
+      decoded.id || "",
+      String(decoded.email || "").toLowerCase().trim(),
+      String(decoded.phone || "").replace(/\D/g, "").slice(-10),
+      String(decoded.enrollmentNumber || "").trim(),
+    ].join("|");
+
+    let students = null;
+    const cachedAuth = _studentAuthCache.get(authCacheKey);
+    if (cachedAuth && Date.now() - cachedAuth.ts < _STUDENT_AUTH_CACHE_TTL_MS) {
+      if (cachedAuth.portalDisabled) {
+        return res.status(403).json({ message: "Student portal is disabled for this institute" });
+      }
+      students = cachedAuth.students;
     }
 
     // Fetch all sibling student records for this identity so portal contains all enrolled profiles
@@ -69,23 +100,25 @@ const protectStudent = async (req, res, next) => {
 
     const query = siblingQueries.length > 0 ? { $or: siblingQueries } : {};
 
-    let students = await Student.find(query)
-      .populate({
-        path: "batch",
-        select: "name scheduleDays startTime endTime teacher",
-        populate: {
-          path: "teacher",
-          select: "name email",
-        },
-      })
-      .populate({
-        path: "batches",
-        select: "name scheduleDays startTime endTime teacher",
-        populate: {
-          path: "teacher",
-          select: "name email",
-        },
-      });
+    if (!students) {
+      students = await Student.find(query)
+        .populate({
+          path: "batch",
+          select: "name scheduleDays startTime endTime teacher",
+          populate: {
+            path: "teacher",
+            select: "name email",
+          },
+        })
+        .populate({
+          path: "batches",
+          select: "name scheduleDays startTime endTime teacher",
+          populate: {
+            path: "teacher",
+            select: "name email",
+          },
+        });
+    }
 
     // Auto-recover/heal: If student row is missing in students table for this user
     if (!students || students.length === 0) {
@@ -171,11 +204,21 @@ const protectStudent = async (req, res, next) => {
       String(primaryStudent.isArchived).toLowerCase() === "true" ||
       String(primaryStudent.is_archived).toLowerCase() === "true";
 
-    if (!isPrimaryArchived && primaryStudent.user) {
+    let portalDisabled = false;
+    if (!cachedAuth && !isPrimaryArchived && primaryStudent.user) {
       const inst = await Institute.findById(primaryStudent.user).select("status subscriptionEnd studentPortalEnabled");
       if (inst && !isSubscriptionExpired(inst) && inst.studentPortalEnabled === false) {
-        return res.status(403).json({ message: "Student portal is disabled for this institute" });
+        portalDisabled = true;
       }
+    }
+
+    if (!cachedAuth) {
+      if (_studentAuthCache.size > 500) _studentAuthCache.clear();
+      _studentAuthCache.set(authCacheKey, { students, portalDisabled, ts: Date.now() });
+    }
+
+    if (portalDisabled) {
+      return res.status(403).json({ message: "Student portal is disabled for this institute" });
     }
 
     req.students = students;

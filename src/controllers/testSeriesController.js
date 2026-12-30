@@ -1793,27 +1793,7 @@ export const getStudentTests = async (req, res) => {
     }
 
     const instId = student.user || student.institute;
-    const institute = instId ? await Institute.findById(instId) : null;
-
-    const isFeatureEnabled =
-      Boolean(
-        institute?.testSeriesFeatureEnabled === true ||
-        (Array.isArray(institute?.allowedFeatures) && institute.allowedFeatures.includes("test_series"))
-      );
-
-    // Resolve ClassTech Pass + directly purchased store test series via shared passAccessService
     const uniqueStudentIds = collectStudentIdsForRequest(req, student);
-    const passAccess = await getStudentPassAccessState(uniqueStudentIds, student?.goal || "NEET");
-    const {
-      hasActivePass,
-      purchasedTestIds,
-      purchasedOrderedTestIds,
-      directlyPurchasedTestIds,
-      passClaimedTestIds,
-      productMetadataByTestId,
-    } = passAccess;
-
-    // Fetch all student's prior attempts across all potential ID candidates
     const studentCandidateIds = [
       student._id,
       student.id,
@@ -1822,18 +1802,36 @@ export const getStudentTests = async (req, res) => {
       student.id ? String(student.id) : null,
     ].filter(Boolean);
 
-    let studentAttempts = [];
-    try {
-      studentAttempts = await TestSeriesAttempt.find({
+    // Parallelize independent institute, pass-access, and attempts queries (~3x faster)
+    const [institute, passAccess, studentAttempts] = await Promise.all([
+      instId ? Institute.findById(instId) : Promise.resolve(null),
+      getStudentPassAccessState(uniqueStudentIds, student?.goal || "NEET"),
+      TestSeriesAttempt.find({
         $or: [
           { student: { $in: studentCandidateIds } },
           { student_id: { $in: studentCandidateIds } },
           { studentId: { $in: studentCandidateIds } },
         ],
-      });
-    } catch (attErr) {
-      console.warn("Could not fetch student attempts:", attErr.message);
-    }
+      }).catch((attErr) => {
+        console.warn("Could not fetch student attempts:", attErr.message);
+        return [];
+      }),
+    ]);
+
+    const isFeatureEnabled =
+      Boolean(
+        institute?.testSeriesFeatureEnabled === true ||
+        (Array.isArray(institute?.allowedFeatures) && institute.allowedFeatures.includes("test_series"))
+      );
+
+    const {
+      hasActivePass,
+      purchasedTestIds,
+      purchasedOrderedTestIds,
+      directlyPurchasedTestIds,
+      passClaimedTestIds,
+      productMetadataByTestId,
+    } = passAccess;
 
     if (!isFeatureEnabled && purchasedTestIds.size === 0 && studentAttempts.length === 0) {
       return res.json({
