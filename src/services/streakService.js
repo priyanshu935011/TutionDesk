@@ -1032,6 +1032,24 @@ const _computeStudentStreaksAndBadges = async (studentId, todayStrIST) => {
   });
 
   const { days: weekDays, todayIndex } = getWeekDaysInIST(streakDoc);
+  const weekDateSet = new Set(weekDays.map((d) => d.dateIST).filter(Boolean));
+  let questionsSolvedWeek = 0;
+  let testsCompletedWeek = 0;
+  let questionsSolvedTotal = 0;
+  let testsCompletedTotal = 0;
+  for (const entry of streakDoc.activityHistory || []) {
+    const m = entry?.taskMetrics || {};
+    const q = Number(m.questionsSolved || 0) + Number(m.qotdAnswered || 0);
+    const t = Number(m.testsCompleted || 0);
+    questionsSolvedTotal += q;
+    testsCompletedTotal += t;
+    if (entry?.dateIST && weekDateSet.has(entry.dateIST)) {
+      questionsSolvedWeek += q;
+      testsCompletedWeek += t;
+    }
+  }
+  const activeDaysThisWeek = weekDays.filter((d) => d.completed === true).length;
+  const badgesUnlocked = badgePayload.filter((b) => b.isUnlocked === true).length;
 
   return {
     currentStreak: streakDoc.currentStreak || 0,
@@ -1044,6 +1062,15 @@ const _computeStudentStreaksAndBadges = async (studentId, todayStrIST) => {
     completedTasksCount: taskPayload.filter((t) => t.isCompleted).length,
     requiredTasksCount: activeTasks.length,
     badges: badgePayload,
+    weeklySnapshot: {
+      activeDaysThisWeek,
+      questionsSolvedWeek,
+      testsCompletedWeek,
+      questionsSolvedTotal,
+      testsCompletedTotal,
+      badgesUnlocked,
+      totalBadges: badgePayload.length,
+    },
   };
 };
 
