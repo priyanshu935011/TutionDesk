@@ -70,8 +70,6 @@ import {
   testOpenAiCredentials,
   topupInstituteAiWallet,
   updateInstituteAiConfig,
-  getAdminFestivalTheme,
-  updateAdminFestivalTheme,
   getAiHarvestLogs,
   getTextBeeSettings,
   updateTextBeeSettings,
@@ -82,6 +80,11 @@ import {
   switchSuperAdminStaff,
   switchSuperAdminStudent,
 } from "../controllers/adminController.js";
+import {
+  getAdminThemeCalendar,
+  setAdminThemeCalendarDate,
+  bulkUpdateAdminThemeCalendar,
+} from "../controllers/themeCalendarController.js";
 import {
   sendBroadcastNotification,
   getPushNotificationHistory,
@@ -243,7 +246,9 @@ router.post("/ai-settings", updateAdminAiSettings);
 router.put("/ai-settings", updateAdminAiSettings);
 router.post("/ai-settings/test-sarvam", testSarvamCredentials);
 router.post("/ai-settings/test-openai", testOpenAiCredentials);
-router.get("/festival-theme", getAdminFestivalTheme);
+router.get("/theme-calendar", getAdminThemeCalendar);
+router.put("/theme-calendar/date", setAdminThemeCalendarDate);
+router.post("/theme-calendar/bulk", bulkUpdateAdminThemeCalendar);
 
 // Storage Increase Packs Routes (Super Admin & Institute Topup)
 router.get("/storage-packs", getAdminStoragePacks);
@@ -252,8 +257,7 @@ router.put("/storage-packs", updateAdminStoragePacks);
 router.delete("/storage-packs/:id", deleteAdminStoragePack);
 router.get("/institute/storage-packs", getInstituteStoragePacks);
 router.post("/institute/storage-packs/purchase", purchaseInstituteStoragePack);
-router.post("/festival-theme", updateAdminFestivalTheme);
-router.put("/festival-theme", updateAdminFestivalTheme);
+
 router.post("/flush-cache", flushSystemCache);
 router.get("/flush-cache", flushSystemCache);
 router.delete("/institutes/:id", deleteInstitute);

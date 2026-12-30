@@ -7,7 +7,7 @@ import { getPublicLeadForm, submitPublicLead, uploadLeadFile, getPublicLeadFormB
 import { getPublicPages, getPublicPageBySlug } from "../controllers/pageController.js";
 import { submitContactMessage, getContactDetails } from "../controllers/contactController.js";
 import { contactLimiter } from "../middleware/rateLimiter.js";
-import { getPublicFestivalTheme } from "../controllers/adminController.js";
+import { getPublicTodayTheme } from "../controllers/themeCalendarController.js";
 import { getPublicPaymentOrder, verifyPublicPaymentOrder } from "../controllers/paymentController.js";
 import { getPublicDpdpNotice } from "../controllers/privacyController.js";
 
@@ -133,8 +133,8 @@ router.get("/website-settings", async (req, res) => {
 // Public DPDP Rule 3 notice (English / Hindi)
 router.get("/dpdp-notice", getPublicDpdpNotice);
 
-// Public active festival theme configuration for Flutter app & web
-router.get("/festival-theme", getPublicFestivalTheme);
+// Public active Student AI Theme Calendar (IST date-resolved)
+router.get("/theme-calendar/today", getPublicTodayTheme);
 
 // Public payment checkout & verification routes
 router.get("/pay/:orderId", getPublicPaymentOrder);
