@@ -515,6 +515,19 @@ const evaluateAndUnlockBadges = async (streakDoc, canonicalStudentId) => {
       case "score_percentage":
         currentValue = lifetimeHighScoreTests;
         break;
+      case "custom": {
+        const text = `${badge.title || ""} ${badge.description || ""}`.toLowerCase();
+        if (text.includes("flashcard") || text.includes("revision")) {
+          currentValue = lifetimeRevisionCards;
+        } else if (text.includes("doubt")) {
+          currentValue = lifetimeDoubts;
+        } else if (text.includes("voice") || text.includes("audio")) {
+          currentValue = lifetimeVoiceTutor;
+        } else {
+          currentValue = streakDoc.currentStreak || 0;
+        }
+        break;
+      }
       default:
         currentValue = streakDoc.currentStreak || 0;
     }
