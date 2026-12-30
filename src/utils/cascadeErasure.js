@@ -101,14 +101,40 @@ export async function cascadeDeleteStudent({
   } catch (_) {}
   purgeStudentMetadataEntry(sId);
 
-  // 1a. Remove any ban registry entries for this student so they can sign up fresh after deletion
+  // 1a. Collect any linked student user IDs BEFORE deleting the users row
+  //     so tables keyed by user_id (career_*, student_doubts, student_mistakes, flashcard_*, etc.)
+  //     are erased even when users.id differs from students.id.
+  const idSet = new Set([sId]);
+  if (student?.userId) idSet.add(String(student.userId).trim());
+  if (student?.user_id) idSet.add(String(student.user_id).trim());
+  try {
+    if (email) {
+      const { data: uByEmail } = await supabase
+        .from("users")
+        .select("id")
+        .ilike("email", email)
+        .eq("role", "student");
+      for (const u of uByEmail || []) if (u?.id) idSet.add(String(u.id));
+    }
+    if (phoneVariants.length > 0) {
+      const { data: uByPhone } = await supabase
+        .from("users")
+        .select("id")
+        .in("phone", phoneVariants)
+        .eq("role", "student");
+      for (const u of uByPhone || []) if (u?.id) idSet.add(String(u.id));
+    }
+  } catch (_) {}
+  const allIds = Array.from(idSet).filter(Boolean);
+
+  // 1b. Remove any ban registry entries for this student so they can sign up fresh after deletion
   await clearBanRegistryEntries({
-    ids: [sId],
+    ids: allIds,
     phones: [phone, parentPhone],
     emails: [email],
   }).catch(() => {});
 
-  // 1b. Delete associated student User account (role=student) and DirectRegistration records
+  // 1c. Delete associated student User account (role=student) and DirectRegistration records
   //     so re-registration starts completely fresh with onboarding and zero leftover premium status
   try {
     if (email) {
@@ -119,39 +145,81 @@ export async function cascadeDeleteStudent({
       await User.deleteMany({ phone: pVar, role: "student" }).catch(() => {});
       await supabase.from("users").delete().eq("phone", pVar).eq("role", "student");
     }
-    if (phoneVariants.length > 0) {
+    if (allIds.length > 0) {
+      await supabase.from("users").delete().in("id", allIds).eq("role", "student");
+    }
+    if (phoneVariants.length > 0 || email) {
       await DirectRegistration.deleteMany({
         $or: [
           { studentId: sId },
-          { phone: { $in: phoneVariants } },
+          ...(phoneVariants.length > 0 ? [{ phone: { $in: phoneVariants } }] : []),
           ...(email ? [{ email }] : []),
         ],
       }).catch(() => {});
-      await supabase.from("direct_registrations").delete().eq("student_id", sId);
+      await supabase.from("direct_registrations").delete().in("student_id", allIds);
       for (const pVar of phoneVariants) {
         await supabase.from("direct_registrations").delete().eq("phone", pVar);
       }
     }
   } catch (_) {}
 
-  // 2. Delete Supabase attendance, passes, premium packages, streaks, doubts, flashcards, and handle payments
+  // 2. Delete Supabase records across ALL student-linked tables (career, AI tools, passes, academics)
+  let deckIds = [];
+  try {
+    const { data: decks } = await supabase
+      .from("flashcard_decks")
+      .select("id")
+      .in("user_id", allIds);
+    deckIds = (decks || []).map((d) => d.id).filter(Boolean);
+  } catch (_) {}
+
   const supabaseCleanups = [
-    supabase.from("attendance").delete().eq("student_id", sId),
-    supabase.from("student_passes").delete().eq("student_id", sId),
-    supabase.from("student_packages").delete().eq("student_id", sId),
-    supabase.from("student_entitlements").delete().eq("student_id", sId),
-    supabase.from("student_streaks").delete().eq("student_id", sId),
-    supabase.from("student_doubts").delete().eq("student_id", sId),
-    supabase.from("flashcard_decks").delete().eq("user_id", sId),
-    supabase.from("flashcard_reviews").delete().eq("user_id", sId),
-    supabase.from("ai_harvest_logs").delete().eq("user_id", sId),
-    supabase.from("notifications").delete().eq("student_id", sId),
-    supabase.from("test_series_attempts").delete().eq("student_id", sId),
-    supabase.from("student_addresses").delete().eq("student_id", sId),
+    // Career Guidance (all 4 tables)
+    supabase.from("career_recommendations").delete().in("user_id", allIds),
+    supabase.from("career_roadmaps").delete().in("user_id", allIds),
+    supabase.from("career_monthly_usage").delete().in("user_id", allIds),
+    supabase.from("career_assessments").delete().in("user_id", allIds),
+    supabase.from("career_assessments").delete().in("student_id", allIds),
+
+    // AI Doubt Solver & Subscriptions (keyed by user_id, plus student_id fallback)
+    supabase.from("student_doubts").delete().in("user_id", allIds),
+    supabase.from("student_doubts").delete().in("student_id", allIds),
+    supabase.from("student_subscriptions").delete().in("user_id", allIds),
+
+    // AI Mistake Notebook
+    supabase.from("mistake_retest_logs").delete().in("user_id", allIds),
+    supabase.from("student_mistakes").delete().in("user_id", allIds),
+
+    // Flashcards / Revision Cards
+    ...(deckIds.length > 0 ? [supabase.from("flashcards").delete().in("deck_id", deckIds)] : []),
+    supabase.from("flashcards").delete().in("user_id", allIds),
+    supabase.from("flashcard_reviews").delete().in("user_id", allIds),
+    supabase.from("flashcard_decks").delete().in("user_id", allIds),
+
+    // Passes, Packages & Entitlements
+    supabase.from("student_passes").delete().in("student_id", allIds),
+    supabase.from("student_classtech_passes").delete().in("student_id", allIds),
+    supabase.from("student_packages").delete().in("student_id", allIds),
+    supabase.from("student_entitlements").delete().in("student_id", allIds),
+
+    // Streaks (includes QOTD history), Attendance, Marks, Tests, Videos, AI Logs, Notifications, Addresses
+    supabase.from("student_streaks").delete().in("student_id", allIds),
+    supabase.from("attendance").delete().in("student_id", allIds),
+    supabase.from("test_marks").delete().in("student_id", allIds),
+    supabase.from("test_series_attempts").delete().in("student_id", allIds),
+    supabase.from("video_release_students").delete().in("student_id", allIds),
+    supabase.from("video_watch_logs").delete().in("student_id", allIds),
+    supabase.from("ai_harvest_logs").delete().in("user_id", allIds),
+    supabase.from("ai_harvest_logs").delete().in("student_id", allIds),
+    supabase.from("ai_usage_logs").delete().in("user_id", allIds),
+    supabase.from("ai_usage_logs").delete().in("student_id", allIds),
+    supabase.from("notifications").delete().in("student_id", allIds),
+    supabase.from("student_addresses").delete().in("student_id", allIds),
   ];
   if (phoneVariants.length > 0) {
     for (const pVar of phoneVariants) {
       supabaseCleanups.push(supabase.from("student_passes").delete().eq("phone", pVar));
+      supabaseCleanups.push(supabase.from("student_classtech_passes").delete().eq("phone", pVar));
       supabaseCleanups.push(supabase.from("student_packages").delete().eq("phone", pVar));
     }
   }
