@@ -2028,6 +2028,149 @@ export const deleteStudentAddress = async (req, res) => {
 // STUDENT: CHECKOUT & PAYMENT INTEGRATION (CASHFREE)
 // -------------------------------------------------------------
 
+/**
+ * Unlocks all Notes PDFs, Mind Maps, and Flashcard Decks belonging to a Subject Bundle
+ * into the student's library (Test Series are already unlocked via the bundle's test_series_ids).
+ */
+async function unlockSubjectBundleResources({ item, order, studentId, createdBy, publicIdPrefix }) {
+  try {
+    const bundleMeta = Array.isArray(item?.bundleItems)
+      ? item.bundleItems.find((b) => b && b.type === "subject_bundle")
+      : null;
+    const isSubjectBundle =
+      Boolean(bundleMeta) ||
+      (String(item?.productType || item?.product_type || "").toLowerCase() === "bundle" &&
+        Boolean(item?.subject) &&
+        Boolean(item?.category));
+    if (!isSubjectBundle) return;
+
+    const goal = String(bundleMeta?.goal || item?.category || "").trim();
+    const subject = String(bundleMeta?.subject || item?.subject || "").trim();
+    if (!goal || !subject) return;
+
+    const allChildProducts = [];
+    let from = 0;
+    while (true) {
+      const { data, error } = await supabase
+        .from("products")
+        .select("id, title, product_type, notes_type, notes_pdf_url, digital_file_url, topic, subject, category")
+        .eq("status", "active")
+        .neq("product_type", "bundle")
+        .ilike("category", goal)
+        .ilike("subject", subject)
+        .range(from, from + 999);
+      if (error || !data || data.length === 0) break;
+      allChildProducts.push(...data);
+      if (data.length < 1000) break;
+      from += 1000;
+    }
+
+    if (allChildProducts.length === 0) return;
+
+    // Fetch existing student note URLs to avoid duplicates
+    const existingUrls = new Set();
+    try {
+      const { data: existingNotes } = await supabase
+        .from("notes")
+        .select("file_url")
+        .contains("students", [String(studentId)]);
+      for (const n of existingNotes || []) {
+        if (n?.file_url) existingUrls.add(String(n.file_url).trim());
+      }
+    } catch (_) {}
+
+    const notesToInsert = [];
+    const flashcardJobs = [];
+
+    for (const child of allChildProducts) {
+      const mappedChild = {
+        title: child.title,
+        productType: child.product_type,
+        notesType: child.notes_type,
+        notesPdfUrl: child.notes_pdf_url,
+        digitalFileUrl: child.digital_file_url,
+        subject: child.subject,
+        topic: child.topic,
+      };
+      const fcDeckId = resolveFlashcardTemplateDeckId(mappedChild);
+      if (fcDeckId) {
+        flashcardJobs.push({
+          templateDeckId: fcDeckId,
+          studentId,
+          instituteId: order.instituteId || null,
+          productTitle: child.title,
+          subject: child.subject || subject,
+          topic: child.topic || "",
+        });
+        continue;
+      }
+
+      const unlockedUrl = resolveUnlockedNotePdfUrl(mappedChild);
+      if (unlockedUrl && !existingUrls.has(unlockedUrl.trim())) {
+        existingUrls.add(unlockedUrl.trim());
+        const resolvedType = resolveUnlockedNoteType(mappedChild);
+        notesToInsert.push({
+          institute_id: order.instituteId || null,
+          created_by: createdBy || studentId,
+          title: child.title || "Bundle Notes",
+          file_url: unlockedUrl.trim(),
+          file_public_id: `${publicIdPrefix}_${order.orderNumber}`,
+          target_type: "student",
+          students: [String(studentId)],
+          category: "Store Notes",
+          type: resolvedType,
+          notes_type: resolvedType,
+          subject: child.subject || subject,
+          topic: child.topic || "",
+          is_purchased: true,
+        });
+      }
+    }
+
+    // Bulk insert notes/PDFs/mindmaps in chunks of 50
+    for (let i = 0; i < notesToInsert.length; i += 50) {
+      const chunk = notesToInsert.slice(i, i + 50);
+      try {
+        const { error: insErr } = await supabase.from("notes").insert(chunk);
+        if (insErr) {
+          // Fallback to Note.create per row if schema differs slightly
+          for (const row of chunk) {
+            await Note.create({
+              institute: row.institute_id,
+              createdBy: row.created_by,
+              title: row.title,
+              pdfUrl: row.file_url,
+              pdfPublicId: row.file_public_id,
+              targetType: "student",
+              students: [studentId],
+              category: "Store Notes",
+              type: row.type,
+              notesType: row.notes_type,
+              subject: row.subject,
+              topic: row.topic,
+              isPurchased: true,
+            }).catch(() => {});
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Clone flashcard decks in parallel batches of 10
+    for (let i = 0; i < flashcardJobs.length; i += 10) {
+      const batch = flashcardJobs.slice(i, i + 10);
+      await Promise.all(
+        batch.map((job) => cloneStoreFlashcardDeckForStudent(job).catch(() => {}))
+      );
+    }
+
+    console.log(
+      `[StoreBundleUnlock] Unlocked ${notesToInsert.length} notes/mindmaps & ${flashcardJobs.length} flashcard decks for ${goal} · ${subject}`
+    );
+  } catch (err) {
+    console.warn("[StoreBundleUnlock] warning:", err.message);
+  }
+}
+
 export const storeCheckout = async (req, res) => {
   try {
     const studentId = req.student?._id || req.user?._id;
@@ -2187,6 +2330,14 @@ export const storeCheckout = async (req, res) => {
             }
           }
         }
+
+        await unlockSubjectBundleResources({
+          item,
+          order,
+          studentId: order.studentId,
+          createdBy: student._id || student.id,
+          publicIdPrefix: "store_bundle",
+        });
       }
 
       // Invalidate student caches so notes and tests update instantly
@@ -2430,6 +2581,14 @@ export const verifyStorePayment = async (req, res) => {
             }
           }
         }
+
+        await unlockSubjectBundleResources({
+          item,
+          order,
+          studentId: order.studentId,
+          createdBy: req.user?._id || order.studentId,
+          publicIdPrefix: "store_bundle",
+        });
       }
 
       order.fulfillmentStatus = hasOffline ? "processing" : "fulfilled";
@@ -2719,6 +2878,14 @@ export const claimProductWithPass = async (req, res) => {
         }
       }
     }
+
+    await unlockSubjectBundleResources({
+      item: product,
+      order,
+      studentId: order.studentId,
+      createdBy: student._id || student.id,
+      publicIdPrefix: "store_pass",
+    });
 
     // Track claimed item on StudentPass
     try {
