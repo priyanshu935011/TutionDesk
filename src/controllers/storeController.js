@@ -1515,8 +1515,14 @@ export const getStoreProducts = async (req, res) => {
     const typeFilter = type && type.trim() && type.trim().toLowerCase() !== "all" ? type.trim().toLowerCase() : "";
     const priceFilter = price && price.trim() && price.trim().toLowerCase() !== "all" ? price.trim().toLowerCase() : "";
     const sortFilter = sort && sort.trim() ? sort.trim().toLowerCase() : "recommended";
-    const seedNum = seed !== undefined && String(seed).trim() !== "" ? Math.abs(parseInt(seed, 10) || 0) : 0;
+    const rawSeedNum = seed !== undefined && String(seed).trim() !== "" ? Math.abs(parseInt(seed, 10) || 0) : 0;
+    // Bucket any client seed into 1..5 so CDN & Redis SWR hit rate stays >95% even for older APKs
+    const seedNum = rawSeedNum > 0 ? ((rawSeedNum - 1) % 5) + 1 : 0;
     const useSeededShuffle = seedNum > 0 && sortFilter === "recommended" && !searchFilter;
+
+    // Slim list-card projection (~65-75% smaller JSON payload than SELECT *; full details load on /products/:id)
+    const PRODUCT_CARD_COLUMNS =
+      "id, title, price, mrp, product_type, category, subject, topic, thumbnail, is_digital, is_free, status, featured, test_series_ids, notes_type, bundle_items, rating, students_enrolled, created_at";
 
     const isPaginated = page !== undefined || limit !== undefined;
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -1590,41 +1596,35 @@ export const getStoreProducts = async (req, res) => {
     };
 
     if (isPaginated) {
-      let from = (pageNum - 1) * limitNum;
-      let to = from + limitNum - 1;
-      let knownTotal = null;
-
-      if (useSeededShuffle) {
-        // Lightweight HEAD count query so we can map pageNum -> a random bijective page across the full catalog
-        const { count: exactCount, error: countErr } = await applyProductFilters(
-          supabase.from("products").select("id", { count: "exact", head: true })
-        );
-        if (!countErr && typeof exactCount === "number") {
-          knownTotal = exactCount;
-          const totalPages = Math.max(1, Math.ceil(exactCount / limitNum));
-          if (pageNum > totalPages) {
-            products = [];
-            totalCount = exactCount;
-            hasMore = false;
-          } else {
-            const step = pickCoprimeStep(seedNum, totalPages);
-            const mappedPageIdx = (seedNum + (pageNum - 1) * step) % totalPages;
-            from = mappedPageIdx * limitNum;
-            to = from + limitNum - 1;
-          }
-        }
-      }
-
-      const canCacheTopicQuery =
-        !searchFilter && !useSeededShuffle && !cursorVal && (Boolean(topicFilter) || Boolean(subjectFilter));
+      const canCachePaginatedQuery = !searchFilter && !cursorVal;
 
       const executePaginatedQuery = async () => {
-        let localFrom = from;
-        let localTo = to;
-        let localKnownTotal = knownTotal;
+        let localFrom = (pageNum - 1) * limitNum;
+        let localTo = localFrom + limitNum - 1;
+        let localKnownTotal = null;
+
+        if (useSeededShuffle) {
+          // Lightweight HEAD count query (cached inside SWR so cache hits do 0 DB queries)
+          const { count: exactCount, error: countErr } = await applyProductFilters(
+            supabase.from("products").select("id", { count: "exact", head: true })
+          );
+          if (!countErr && typeof exactCount === "number") {
+            localKnownTotal = exactCount;
+            const totalPages = Math.max(1, Math.ceil(exactCount / limitNum));
+            if (pageNum > totalPages) {
+              return { products: [], totalCount: exactCount, hasMore: false };
+            }
+            const step = pickCoprimeStep(seedNum, totalPages);
+            const mappedPageIdx = (seedNum + (pageNum - 1) * step) % totalPages;
+            localFrom = mappedPageIdx * limitNum;
+            localTo = localFrom + limitNum - 1;
+          }
+        }
 
         let query = applyProductFilters(
-          supabase.from("products").select("*", { count: localKnownTotal === null ? "exact" : undefined })
+          supabase
+            .from("products")
+            .select(PRODUCT_CARD_COLUMNS, { count: localKnownTotal === null ? "exact" : undefined })
         );
 
         if (sortFilter === "price_asc") {
@@ -1655,7 +1655,10 @@ export const getStoreProducts = async (req, res) => {
         // Fallback: if exact topic column returned 0 rows on page 1, also match topic name in title
         if ((!rows || rows.length === 0) && topicFilter && pageNum === 1) {
           const escapedTopic = topicFilter.replace(/[%_]/g, "\\$&");
-          let fbQuery = supabase.from("products").select("*", { count: "exact" }).eq("status", "active");
+          let fbQuery = supabase
+            .from("products")
+            .select(PRODUCT_CARD_COLUMNS, { count: "exact" })
+            .eq("status", "active");
           if (requestedCategory) {
             const escapedCat = requestedCategory.replace(/[%_]/g, "\\$&");
             fbQuery = fbQuery.ilike("category", `%${escapedCat}%`);
@@ -1685,22 +1688,17 @@ export const getStoreProducts = async (req, res) => {
         };
       };
 
-      if (knownTotal === null || pageNum <= Math.max(1, Math.ceil(knownTotal / limitNum))) {
-        const result = canCacheTopicQuery
-          ? await getOrSetSWR(
-              `store:topic:${requestedCategory.toLowerCase()}:${subjectFilter.toLowerCase()}:${topicFilter.toLowerCase()}:${typeFilter}:${priceFilter}:${sortFilter}:${pageNum}:${limitNum}`,
-              executePaginatedQuery,
-              { ttlSeconds: 180, staleSeconds: 1800 }
-            )
-          : await executePaginatedQuery();
+      const cacheKey = `store:list:${requestedCategory.toLowerCase()}:${subjectFilter.toLowerCase()}:${topicFilter.toLowerCase()}:${typeFilter}:${priceFilter}:${sortFilter}:${seedNum}:${pageNum}:${limitNum}`;
+      const result = canCachePaginatedQuery
+        ? await getOrSetSWR(cacheKey, executePaginatedQuery, { ttlSeconds: 180, staleSeconds: 1800 })
+        : await executePaginatedQuery();
 
-        products = result.products || [];
-        totalCount = result.totalCount ?? products.length;
-        hasMore = Boolean(result.hasMore);
-        products.forEach((p) => {
-          parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
-        });
-      }
+      products = result.products || [];
+      totalCount = result.totalCount ?? products.length;
+      hasMore = Boolean(result.hasMore);
+      products.forEach((p) => {
+        parseGoalCategories(p.category).forEach((g) => categoriesSet.add(g));
+      });
     } else {
       const rawActiveProducts = await fetchAllProductsPaginated({
         status: "active",
