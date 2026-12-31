@@ -358,6 +358,7 @@ Respond strictly with valid JSON in this exact structure:
     prompt: userPrompt,
     systemInstruction,
     temperature: 0.25,
+    tool: "flashcards",
   };
 
   const fileData = pdfBase64 || imageBase64;

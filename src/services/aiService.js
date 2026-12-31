@@ -173,6 +173,17 @@ export function clearAiGlobalSettingsCache() {
   _aiGlobalSettingsCacheTime = 0;
 }
 
+export const BALANCED_OPENAI_TOOL_MODELS = {
+  doubt_solver: "gpt-4.1-mini",
+  career_guidance: "gpt-4.1-mini",
+  qotd: "gpt-4.1-mini",
+  flashcards: "gpt-4o-mini",
+  mistake_book: "gpt-4o-mini",
+  voice_tutor_text: "gpt-4.1-nano",
+  voice_tutor_image: "gpt-4o-mini",
+  default: "gpt-4o-mini",
+};
+
 export async function getAiGlobalSettings() {
   const now = Date.now();
   if (_aiGlobalSettingsCache && now - _aiGlobalSettingsCacheTime < AI_SETTINGS_CACHE_TTL_MS) {
@@ -692,6 +703,8 @@ export async function callGeminiRaw({
   history = [],
   tools = [],
   timeout = 45000,
+  tool = null,
+  modelOverride = null,
 }) {
   const globalSettings = await getAiGlobalSettings();
   const geminiKey = (
@@ -704,18 +717,31 @@ export async function callGeminiRaw({
     process.env.OPENAI_API_KEY ||
     ""
   ).trim();
-  const chosenModel = (
+  const configuredToolModels =
+    globalSettings.toolModels && typeof globalSettings.toolModels === "object"
+      ? globalSettings.toolModels
+      : {};
+  const globalModel = (
     globalSettings.model ||
     globalSettings.defaultModel ||
-    "gemini-3.8-flash"
+    "gpt-4o-mini"
   ).trim();
   const provider = (
     globalSettings.provider ||
-    (chosenModel.startsWith("gpt") ? "openai" : "gemini")
+    (globalModel.startsWith("gpt") || /^o\d/.test(globalModel) ? "openai" : "gemini")
   ).toLowerCase();
 
-  // If OpenAI is selected or model is GPT
-  if ((provider === "openai" || chosenModel.startsWith("gpt")) && openaiKey) {
+  const resolvedToolModel =
+    modelOverride ||
+    (tool && configuredToolModels[tool]) ||
+    (provider === "openai" && tool && BALANCED_OPENAI_TOOL_MODELS[tool]) ||
+    null;
+  const chosenModel = String(resolvedToolModel || globalModel || "gpt-4o-mini").trim();
+  const isOpenAiModel = chosenModel.startsWith("gpt") || /^o\d/.test(chosenModel);
+
+  // If OpenAI is selected or resolved model is an OpenAI model
+  if ((provider === "openai" || isOpenAiModel) && openaiKey) {
+    const primaryOpenAiModel = isOpenAiModel ? chosenModel : "gpt-4o-mini";
     try {
       return await callOpenAiRaw({
         prompt,
@@ -724,17 +750,42 @@ export async function callGeminiRaw({
         imageMimeType,
         temperature,
         apiKey: openaiKey,
-        model: chosenModel.startsWith("gpt") ? chosenModel : "gpt-4o-mini",
+        model: primaryOpenAiModel,
         history,
       });
     } catch (openAiErr) {
-      if (!geminiKey) {
-        throw openAiErr;
+      // If a specialized OpenAI model (e.g. gpt-4.1-mini) fails, retry once on gpt-4o-mini
+      if (primaryOpenAiModel !== "gpt-4o-mini") {
+        try {
+          console.warn(
+            `[callGeminiRaw] OpenAI ${primaryOpenAiModel} failed (${openAiErr.message}), retrying gpt-4o-mini`,
+          );
+          return await callOpenAiRaw({
+            prompt,
+            systemInstruction,
+            imageBase64,
+            imageMimeType,
+            temperature,
+            apiKey: openaiKey,
+            model: "gpt-4o-mini",
+            history,
+          });
+        } catch (fallbackOpenAiErr) {
+          if (!geminiKey) throw fallbackOpenAiErr;
+          console.warn(
+            "[callGeminiRaw] OpenAI gpt-4o-mini fallback failed, falling back to Gemini:",
+            fallbackOpenAiErr.message,
+          );
+        }
+      } else {
+        if (!geminiKey) {
+          throw openAiErr;
+        }
+        console.warn(
+          "[callGeminiRaw] OpenAI call failed, falling back to Gemini:",
+          openAiErr.message,
+        );
       }
-      console.warn(
-        "[callGeminiRaw] OpenAI call failed, falling back to Gemini:",
-        openAiErr.message,
-      );
     }
   }
 
@@ -747,8 +798,8 @@ export async function callGeminiRaw({
       imageMimeType,
       temperature,
       apiKey: geminiKey,
-      preferredModel: chosenModel.startsWith("gpt")
-        ? "gemini-3.8-flash"
+      preferredModel: isOpenAiModel
+        ? "gemini-2.5-flash"
         : chosenModel,
       history,
       tools,
@@ -795,6 +846,119 @@ export async function streamGeminiVoice({
   signal,
 }) {
   const globalSettings = await getAiGlobalSettings();
+  const provider = String(globalSettings.provider || "gemini").toLowerCase();
+  const openaiKey = (globalSettings.openaiApiKey || process.env.OPENAI_API_KEY || "").trim();
+  const configuredToolModels =
+    globalSettings.toolModels && typeof globalSettings.toolModels === "object"
+      ? globalSettings.toolModels
+      : {};
+
+  // OpenAI Ultra-Low Latency SSE Streaming (gpt-4.1-nano for text, gpt-4o-mini for image)
+  if (provider === "openai" && openaiKey) {
+    const primaryModel = imageBase64
+      ? configuredToolModels.voice_tutor_image || BALANCED_OPENAI_TOOL_MODELS.voice_tutor_image
+      : configuredToolModels.voice_tutor_text || BALANCED_OPENAI_TOOL_MODELS.voice_tutor_text;
+    const openAiVoiceModels = primaryModel === "gpt-4o-mini" ? ["gpt-4o-mini"] : [primaryModel, "gpt-4o-mini"];
+
+    const messages = [];
+    if (systemInstruction) {
+      messages.push({ role: "system", content: systemInstruction });
+    }
+    if (imageBase64) {
+      const cleanB64 = String(imageBase64).replace(/^data:[^;]+;base64,/, "").trim();
+      messages.push({
+        role: "user",
+        content: [
+          { type: "text", text: prompt || "" },
+          ...(cleanB64
+            ? [
+                {
+                  type: "image_url",
+                  image_url: { url: `data:${imageMimeType || "image/jpeg"};base64,${cleanB64}` },
+                },
+              ]
+            : []),
+        ],
+      });
+    } else {
+      messages.push({ role: "user", content: prompt || "" });
+    }
+
+    for (const modelName of openAiVoiceModels) {
+      if (signal?.aborted) return "";
+      const attemptController = new AbortController();
+      const connectTimeout = setTimeout(() => attemptController.abort(), 9000);
+      const onParentAbort = () => attemptController.abort();
+      if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
+
+      try {
+        const res = await fetch("https://api.openai.com/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${openaiKey}`,
+          },
+          body: JSON.stringify({
+            model: modelName,
+            messages,
+            temperature,
+            max_tokens: maxOutputTokens,
+            stream: true,
+          }),
+          signal: attemptController.signal,
+        });
+        clearTimeout(connectTimeout);
+
+        if (!res.ok || !res.body) {
+          if (signal) signal.removeEventListener("abort", onParentAbort);
+          continue;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        let fullText = "";
+
+        while (true) {
+          if (signal?.aborted) {
+            try { await reader.cancel(); } catch (_) {}
+            if (signal) signal.removeEventListener("abort", onParentAbort);
+            return fullText;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === "[DONE]") continue;
+            try {
+              const parsed = JSON.parse(jsonStr);
+              const delta = parsed?.choices?.[0]?.delta?.content;
+              if (delta) {
+                fullText += delta;
+                if (onToken) onToken(delta);
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+        if (fullText.trim()) return fullText;
+      } catch (err) {
+        clearTimeout(connectTimeout);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+        if (signal?.aborted) return "";
+        console.warn(`[streamGeminiVoice] OpenAI ${modelName} stream failed:`, err.message);
+      }
+    }
+  }
+
   const apiKey = (globalSettings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
 
   if (!apiKey) {

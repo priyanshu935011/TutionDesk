@@ -183,6 +183,7 @@ Return ONLY a valid JSON object matching this exact schema:
       imageBase64,
       imageMimeType: mimeType,
       temperature: 0.2,
+      tool: "doubt_solver",
     });
 
     solutionData = extractJsonFromText(rawAiResponse);
@@ -342,6 +343,7 @@ Provide an encouraging, clear, and direct explanation addressing their exact con
       prompt,
       systemInstruction: "You are a warm, highly clear IIT-JEE / NEET professor answering a student's follow-up doubt.",
       temperature: 0.3,
+      tool: "doubt_solver",
     });
   } catch (err) {
     aiReply = "I understand your question! Review the governing formula and substitute the parameters carefully. If you need step-by-step re-derivation, let me know!";

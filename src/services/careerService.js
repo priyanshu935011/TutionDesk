@@ -636,6 +636,7 @@ Output strictly JSON:
       systemInstruction: "You are an elite academic counselor. Return strictly JSON with career id keys and concise rationale strings.",
       temperature: 0.2,
       timeout: 10000,
+      tool: "career_guidance",
     });
     const parsed = extractJsonFromText(raw);
     if (parsed && typeof parsed === "object") {
@@ -1128,6 +1129,7 @@ ${studentContext}`;
     systemInstruction,
     temperature: 0.3,
     timeout: 30000,
+    tool: "career_guidance",
   });
 
   const cleanReply = replyText ? replyText.trim() : "I am here to help you navigate your academic and career goals. Could you please specify your question?";

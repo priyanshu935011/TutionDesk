@@ -408,6 +408,7 @@ Return ONLY a valid JSON object with keys:
       prompt,
       systemInstruction: "You are a master AI tutor specializing in student error diagnostics. Return pure JSON only.",
       temperature: 0.2,
+      tool: "mistake_book",
     });
     const parsed = extractJsonFromText(rawRes);
     if (parsed && parsed.rootCause) {
@@ -478,6 +479,7 @@ Return ONLY valid JSON matching this structure:
       prompt,
       systemInstruction: "You are a top exam question creator. Create an equivalent twin question and return pure JSON.",
       temperature: 0.3,
+      tool: "mistake_book",
     });
     const parsed = extractJsonFromText(rawRes);
     if (parsed && parsed.question && Array.isArray(parsed.options)) {
@@ -557,6 +559,7 @@ Return ONLY valid JSON matching this schema:
       imageBase64,
       imageMimeType: mimeType,
       temperature: 0.1,
+      tool: "doubt_solver",
     });
     const parsed = extractJsonFromText(rawRes);
     if (parsed && parsed.questionText) {

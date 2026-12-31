@@ -150,7 +150,7 @@ Return ONLY valid JSON with this exact shape:
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model: "gpt-4o-mini",
+      model: "gpt-4.1-mini",
       temperature: 0.7,
       response_format: { type: "json_object" },
       messages: [
