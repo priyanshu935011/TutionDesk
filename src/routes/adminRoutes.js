@@ -1,6 +1,10 @@
 import express from "express";
 import multer from "multer";
 import {
+  getAdminPostHogAnalytics,
+  getAdminStudentPostHogTimeline,
+} from "../controllers/posthogAnalyticsController.js";
+import {
   getAdminStoragePacks,
   updateAdminStoragePacks,
   deleteAdminStoragePack,
@@ -320,5 +324,9 @@ router.get("/student-subscriptions", getAdminStudentSubscriptions);
 router.post("/student-subscriptions/cancel", cancelAdminStudentSubscription);
 router.post("/student-subscriptions/grant", grantAdminStudentSubscription);
 router.get("/student-subscriptions/students-search", searchStudentsForSubscription);
+
+// Super Admin Customer Intelligence (PostHog HogQL + Supabase Hybrid)
+router.get("/analytics/posthog", getAdminPostHogAnalytics);
+router.get("/analytics/posthog/student/:studentId", getAdminStudentPostHogTimeline);
 
 export default router;

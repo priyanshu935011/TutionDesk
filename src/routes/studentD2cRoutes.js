@@ -33,6 +33,7 @@ import {
   getStudentStudyAnalytics,
 } from "../controllers/studentD2cController.js";
 import { getStudentStreaks, recordStudentStreakActivity } from "../controllers/streakController.js";
+import { getPublicTelemetryConfig } from "../controllers/posthogAnalyticsController.js";
 
 const router = express.Router();
 
@@ -76,6 +77,7 @@ router.post("/parent-snapshot/generate", optionalAuth, generateParentSnapshotTok
 router.get("/parent-snapshot/view/:token", viewParentSnapshot);
 
 // 10. In-Dashboard Store & Native Cashfree Checkout
+router.get("/public-telemetry-config", getPublicTelemetryConfig);
 router.get("/store/packages", getStorePackages);
 router.get("/premium-package", optionalAuth, getPremiumPackageDetails);
 router.post("/store/create-order", optionalAuth, createPackageOrder);

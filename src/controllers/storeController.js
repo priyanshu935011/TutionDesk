@@ -15,6 +15,7 @@ import cloudinary from "../utils/cloudinary.js";
 import { getCashfreeConfig, checkCashfreeOrderStatus } from "./paymentController.js";
 import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
 import { clearCachePattern, deleteCache, getOrSetSWR } from "../utils/cache.js";
+import { captureEvent } from "../utils/telemetry.js";
 import {
   getStudentPassAccessState,
   getEffectivePurchasedProductIds,
@@ -2936,6 +2937,19 @@ export const claimProductWithPass = async (req, res) => {
       await clearCachePattern(`student:flashcards:dashboard:*`);
       await clearCachePattern(`student:purchased_product_ids:*`);
     } catch (_) {}
+
+    // Server-verified PostHog event for pass claim / bundle claim (non-blocking)
+    const claimedType = String(product.productType || product.product_type || "").toLowerCase();
+    captureEvent(
+      claimedType === "bundle" ? "server_bundle_claimed" : "server_pass_product_claimed",
+      {
+        product_type: claimedType || "resource",
+        subject: product.subject || "",
+        goal: product.category || "",
+        method: "classtech_pass",
+      },
+      String(order.studentId || student._id || student.id)
+    ).catch(() => {});
 
     return res.json({
       success: true,

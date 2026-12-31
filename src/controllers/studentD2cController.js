@@ -29,6 +29,7 @@ import {
 import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { sendOTPEmail } from "../utils/mailer.js";
 import { clearCachePattern } from "../utils/cache.js";
+import { captureEvent } from "../utils/telemetry.js";
 
 const getRequiredJwtSecret = () => {
   const s = process.env.JWT_SECRET;
@@ -1548,6 +1549,18 @@ export const verifyAndUnlockPackage = async (req, res) => {
     // Clear student sync & dashboard caches so updated premium status & limits reflect immediately
     await clearCachePattern("student:sync:").catch(() => {});
     await clearCachePattern("student:dashboard:").catch(() => {});
+
+    // Server-verified PostHog conversion event (non-blocking)
+    captureEvent(
+      "server_premium_activated",
+      {
+        plan_type: "premium",
+        billing_cycle: cycle,
+        amount: finalAmount,
+        package_id: String(pkg._id || pkg.id),
+      },
+      studentId
+    ).catch(() => {});
 
     return res.json({
       success: true,
