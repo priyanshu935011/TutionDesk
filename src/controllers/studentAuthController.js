@@ -572,9 +572,12 @@ export const updateStudentProfile = async (req, res) => {
     }
 
     const effectiveGoal = goal || targetGoal;
+    let cleanGoalToSync = null;
     if (effectiveGoal !== undefined && String(effectiveGoal).trim() !== "") {
       const cleanGoal = String(effectiveGoal).trim();
+      cleanGoalToSync = cleanGoal;
       student.goal = cleanGoal;
+      student.targetGoal = cleanGoal;
       student.target_goal = cleanGoal;
       student.targetExam = cleanGoal;
       student.customFields = {
@@ -618,6 +621,23 @@ export const updateStudentProfile = async (req, res) => {
     }
 
     await student.save();
+
+    if (cleanGoalToSync) {
+      try {
+        const { supabase } = await import("../utils/supabase.js");
+        const sId = String(student._id || student.id || "");
+        if (supabase && sId) {
+          await supabase
+            .from("students")
+            .update({
+              goal: cleanGoalToSync,
+              target_goal: cleanGoalToSync,
+              target_exam: cleanGoalToSync,
+            })
+            .eq("id", sId);
+        }
+      } catch (_) {}
+    }
 
     if (student.enrollmentNumber) {
       await deleteCache(`student:dashboard:${student.enrollmentNumber}`);
