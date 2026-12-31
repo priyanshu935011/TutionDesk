@@ -1,6 +1,9 @@
 import SystemSetting from "../models/SystemSetting.js";
+import { getCache, setCache, deleteCache } from "../utils/cache.js";
 
 const SETTING_KEY = "student_ai_theme_calendar";
+const REDIS_CALENDAR_KEY = "student_ai:theme_calendar:doc";
+const REDIS_TTL_SECONDS = 86400; // 24 hours in Redis (invalidated immediately on admin save)
 
 export const THEME_CATALOG = [
   {
@@ -190,7 +193,7 @@ const getMsUntilNextMidnightIST = () => {
 
 let _ramCache = null;
 let _ramCacheAt = 0;
-const RAM_TTL_MS = 60 * 1000;
+const RAM_TTL_MS = 10 * 60 * 1000; // 10 min L1 RAM cache (invalidated immediately on admin save)
 
 const sanitizeSchedule = (raw) => {
   const out = {};
@@ -206,9 +209,24 @@ const sanitizeSchedule = (raw) => {
 };
 
 const loadCalendarDoc = async ({ force = false } = {}) => {
+  // 1. L1 RAM cache (<1ms)
   if (!force && _ramCache && Date.now() - _ramCacheAt < RAM_TTL_MS) {
     return _ramCache;
   }
+
+  // 2. L2 Redis cache (~2ms, shared across instances/restarts)
+  if (!force) {
+    try {
+      const redisDoc = await getCache(REDIS_CALENDAR_KEY);
+      if (redisDoc && typeof redisDoc === "object" && redisDoc.schedule) {
+        _ramCache = redisDoc;
+        _ramCacheAt = Date.now();
+        return redisDoc;
+      }
+    } catch (_) {}
+  }
+
+  // 3. Database fallback (Supabase / Postgres system_settings)
   try {
     let setting = await SystemSetting.findOne({ key: SETTING_KEY });
     if (!setting || !setting.value) {
@@ -223,6 +241,7 @@ const loadCalendarDoc = async ({ force = false } = {}) => {
       }).catch(() => null);
       _ramCache = initialValue;
       _ramCacheAt = Date.now();
+      await setCache(REDIS_CALENDAR_KEY, initialValue, REDIS_TTL_SECONDS).catch(() => {});
       return initialValue;
     }
     let val = setting.value;
@@ -235,6 +254,7 @@ const loadCalendarDoc = async ({ force = false } = {}) => {
     };
     _ramCache = doc;
     _ramCacheAt = Date.now();
+    await setCache(REDIS_CALENDAR_KEY, doc, REDIS_TTL_SECONDS).catch(() => {});
     return doc;
   } catch (err) {
     console.error("[ThemeCalendar] load error:", err.message);
@@ -262,8 +282,11 @@ const persistCalendarDoc = async (schedule) => {
       description: "Student AI Dashboard date-wise festive theme calendar (2027 Indian festivals)",
     });
   }
+  // Immediately refresh L1 RAM + L2 Redis so every student sees the new theme instantly
   _ramCache = updatedValue;
   _ramCacheAt = Date.now();
+  await deleteCache(REDIS_CALENDAR_KEY).catch(() => {});
+  await setCache(REDIS_CALENDAR_KEY, updatedValue, REDIS_TTL_SECONDS).catch(() => {});
   return updatedValue;
 };
 
