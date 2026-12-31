@@ -1,3 +1,4 @@
+import jwt from "jsonwebtoken";
 import aiTutorService from "../services/aiTutorService.js";
 import sarvamService from "../services/sarvamService.js";
 import { recordStudentActivity } from "../services/streakService.js";
@@ -8,9 +9,29 @@ import { recordStudentActivity } from "../services/streakService.js";
 export function registerVoiceTutorSocket(io) {
   const voiceNamespace = io.of("/voice-tutor");
 
+  // Authenticate WebSocket handshake via Bearer JWT when provided
+  voiceNamespace.use((socket, next) => {
+    const authHeader = socket.handshake?.headers?.authorization || "";
+    const token =
+      socket.handshake?.auth?.token ||
+      (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");
+    if (!token) {
+      return next(new Error("Authentication token required for voice tutor"));
+    }
+    try {
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      socket.data.verifiedStudentId = String(
+        decoded?.studentId || decoded?.id || decoded?._id || ""
+      );
+      return next();
+    } catch (_) {
+      return next(new Error("Invalid or expired authentication token"));
+    }
+  });
+
   voiceNamespace.on("connection", (socket) => {
     let currentSessionId = null;
-    let currentStudentId = null;
+    let currentStudentId = socket.data.verifiedStudentId || null;
     let activeAbortController = null;
 
     const abortActiveTurn = () => {
@@ -25,9 +46,10 @@ export function registerVoiceTutorSocket(io) {
     // 1. Join / Initialize Voice Session
     socket.on("tutor:join", async (data, ack) => {
       try {
-        const { sessionId, studentId } = data || {};
+        const { sessionId } = data || {};
         currentSessionId = sessionId;
-        currentStudentId = studentId;
+        // Bind to verified JWT studentId (ignore spoofed client studentId)
+        currentStudentId = socket.data.verifiedStudentId || currentStudentId;
 
         if (sessionId) {
           socket.join(sessionId);

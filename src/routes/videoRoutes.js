@@ -28,21 +28,31 @@ import {
   extendVideoValidity,
   getSuperAdminVideoStats,
 } from "../controllers/videoController.js";
+import jwt from "jsonwebtoken";
 import protect from "../middleware/authMiddleware.js";
 import staffOnly from "../middleware/staffMiddleware.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
 
 const router = express.Router();
 
-// Middleware to accept either student portal token or general user token
+// Middleware to accept either student portal token or general user token without 401-before-fallback bug
 const studentAuth = (req, res, next) => {
-  protectStudent(req, res, (err) => {
-    if (!err && req.student) {
-      if (!req.user) req.user = req.student;
-      return next();
-    }
-    protect(req, res, next);
-  });
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (token) {
+    try {
+      const decoded = jwt.decode(token);
+      const role = String(decoded?.role || "").toLowerCase();
+      if (role === "student" || role === "student_parent" || decoded?.studentId || decoded?.enrollmentNumber) {
+        return protectStudent(req, res, () => {
+          if (req.student && !req.user) req.user = req.student;
+          return next();
+        });
+      }
+      return protect(req, res, next);
+    } catch (_) {}
+  }
+  return protectStudent(req, res, next);
 };
 
 // Public Webhook from Bunny Stream (Supports both POST notifications and GET verification pings)

@@ -2,6 +2,7 @@ import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import axios from "axios";
 import User from "../models/User.js";
+import { createOtpChallenge, verifyOtpChallenge } from "../utils/otpStore.js";
 import Student from "../models/Student.js";
 import StudentPackage from "../models/StudentPackage.js";
 import StudentEntitlement from "../models/StudentEntitlement.js";
@@ -54,13 +55,15 @@ export const sendDirectStudentOtp = async (req, res) => {
       return res.status(400).json({ success: false, message: "Please enter a valid personal mobile number." });
     }
 
-    // Generate 6-digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpHash = crypto.createHash("sha256").update(otp).digest("hex");
+    // Generate cryptographically secure 6-digit OTP & store HMAC hash server-side in Redis
+    const { challengeId, otp } = await createOtpChallenge({
+      identifier: cleanInput,
+      purpose: "direct_student_otp",
+    });
 
     const otpToken = jwt.sign(
-      { identifier: cleanInput, otpHash, type: "direct_student_otp" },
-      JWT_SECRET,
+      { identifier: cleanInput, challengeId, type: "direct_student_otp" },
+      getRequiredJwtSecret(),
       { expiresIn: "10m" }
     );
 
@@ -94,14 +97,22 @@ export const verifyDirectStudentOtp = async (req, res) => {
 
     let decoded;
     try {
-      decoded = jwt.verify(otpToken, JWT_SECRET);
+      decoded = jwt.verify(otpToken, getRequiredJwtSecret());
     } catch (_) {
       return res.status(401).json({ success: false, message: "OTP has expired. Please request a new code." });
     }
 
-    const inputHash = crypto.createHash("sha256").update(String(otpCode).trim()).digest("hex");
-    if (decoded.otpHash !== inputHash) {
-      return res.status(400).json({ success: false, message: "Incorrect OTP code. Please try again." });
+    if (decoded.challengeId) {
+      const check = await verifyOtpChallenge({
+        challengeId: decoded.challengeId,
+        otp: otpCode,
+        identifier: decoded.identifier,
+      });
+      if (!check.valid) {
+        return res.status(400).json({ success: false, message: check.reason });
+      }
+    } else {
+      return res.status(401).json({ success: false, message: "Invalid OTP session. Please request a new code." });
     }
 
     const identifier = decoded.identifier;

@@ -15,38 +15,34 @@ import {
 import { getOrCreateStudentEntitlement } from "../services/studentEntitlementService.js";
 import Student from "../models/Student.js";
 
-// Helper to extract student/user ID from authenticated request
+// Helper to extract student/user ID strictly from verified auth context (blocks x-student-id BOLA)
 function getUserIdFromReq(req) {
-  return String(
-    req.headers["x-student-id"] ||
+  const verifiedId =
     req.user?.studentId ||
     req.user?.id ||
     req.user?._id ||
     req.student?.id ||
-    req.student?._id ||
-    req.body?.studentId ||
-    req.body?.userId ||
-    req.query?.studentId ||
-    req.query?.userId ||
-    "guest_learner"
-  );
+    req.student?._id;
+  if (req.user?.isSuperAdmin && req.headers["x-student-id"]) {
+    return String(req.headers["x-student-id"]);
+  }
+  return String(verifiedId || "guest_learner");
 }
 
 function getAllUserIdsFromReq(req) {
+  const ids = [
+    req.user?.studentId,
+    req.user?.id,
+    req.user?._id,
+    req.student?.id,
+    req.student?._id,
+  ];
+  if (req.user?.isSuperAdmin) {
+    ids.push(req.headers["x-student-id"], req.body?.studentId, req.query?.studentId);
+  }
   return Array.from(
     new Set(
-      [
-        req.headers["x-student-id"],
-        req.user?.studentId,
-        req.user?.id,
-        req.user?._id,
-        req.student?.id,
-        req.student?._id,
-        req.body?.studentId,
-        req.body?.userId,
-        req.query?.studentId,
-        req.query?.userId,
-      ]
+      ids
         .filter((v) => v !== null && v !== undefined && String(v).trim() !== "" && String(v) !== "undefined" && String(v) !== "null")
         .map((v) => String(v).trim())
     )
