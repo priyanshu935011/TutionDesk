@@ -5012,16 +5012,15 @@ export const getBatchAttendanceStatusMap = async (req, res) => {
     const todayISTStr = getISTDateStr(new Date());
     const isPastDate = targetDateStr < todayISTStr;
 
-    // Strategic Client & Redis Caching
-    // Past dates: Immutable cache in Redis (30 days) and HTTP Header max-age=2592000, immutable
-    // Today: Dynamic cache in Redis (5 min) and HTTP Header max-age=300
-    const cacheKey = `attendance:batch:statusmap:${batchId}:${targetDateStr}`;
+    // Tenant-scoped cache key prevents cross-institute BOLA on cached attendance
+    const tenantScope = String(req.user?.institute?._id || req.user?.institute || req.user?._id || "anon");
+    const cacheKey = `attendance:batch:statusmap:${tenantScope}:${batchId}:${targetDateStr}`;
     const isRefresh = req.query.refresh === "true" || req.query.nocache === "true" || req.query.skipCache === "true";
 
     if (isPastDate && !isRefresh) {
-      res.setHeader("Cache-Control", "public, max-age=2592000, immutable");
+      res.setHeader("Cache-Control", "private, max-age=300");
     } else {
-      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Cache-Control", "private, no-cache");
     }
 
     let cachedPayload = null;

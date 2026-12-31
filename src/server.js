@@ -58,11 +58,41 @@ initTelemetry();
 const app = express();
 const server = http.createServer(app);
 
+const allowedOrigins = [
+  process.env.CLIENT_URL,
+  ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",") : []),
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "http://localhost:3000",
+  "http://localhost:8080",
+].filter(Boolean).map(url => url.trim().replace(/\/$/, ""));
+
+const checkOrigin = (origin, callback) => {
+  if (!origin) {
+    return callback(null, true);
+  }
+  const normalized = origin.replace(/\/$/, "");
+  const isStrictClassTechDomain =
+    normalized === "https://classtech.in" ||
+    /^https:\/\/[a-z0-9-]+\.classtech\.in$/i.test(normalized);
+  const isLocalDev =
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized);
+  const isAllowed =
+    allowedOrigins.includes(normalized) ||
+    isLocalDev ||
+    isStrictClassTechDomain;
+  if (isAllowed) {
+    return callback(null, true);
+  }
+  return callback(null, false);
+};
+
 // Ultra-Low Latency WebSocket Server for Voice Tutor & Realtime Streaming
 const io = new SocketIOServer(server, {
   cors: {
-    origin: "*",
+    origin: checkOrigin,
     methods: ["GET", "POST"],
+    credentials: true,
   },
   path: "/socket.io",
   transports: ["websocket", "polling"],
@@ -71,32 +101,6 @@ const io = new SocketIOServer(server, {
 registerVoiceTutorSocket(io);
 
 app.set("trust proxy", 1); // Trust first-hop proxy (e.g. Render, Nginx, Heroku)
-
-const allowedOrigins = [
-  process.env.CLIENT_URL,
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "http://localhost:3000",
-].filter(Boolean).map(url => url.replace(/\/$/, ""));
-
-const checkOrigin = (origin, callback) => {
-  if (!origin) {
-    return callback(null, true);
-  }
-  const normalized = origin.replace(/\/$/, "");
-  const isAllowed = allowedOrigins.includes(normalized) ||
-                    normalized.startsWith("http://localhost:") ||
-                    normalized.startsWith("https://localhost:") ||
-                    normalized.startsWith("http://127.0.0.1:") ||
-                    normalized.startsWith("https://127.0.0.1:") ||
-                    normalized.endsWith("classtech.in") ||
-                    normalized.includes("netlify.app") ||
-                    normalized.includes("vercel.app");
-  if (isAllowed) {
-    return callback(null, true);
-  }
-  return callback(null, false);
-};
 
 app.use(
   helmet({
@@ -112,7 +116,14 @@ app.use(
   })
 );
 app.use(compression());
-app.use(express.json({ limit: "15mb" }));
+app.use(express.json({
+  limit: "15mb",
+  verify: (req, _res, buf) => {
+    if (req.originalUrl && req.originalUrl.includes("/webhook")) {
+      req.rawBody = buf.toString("utf8");
+    }
+  },
+}));
 app.use(express.urlencoded({ limit: "15mb", extended: true }));
 app.use(globalLimiter);
 app.use(idempotencyMiddleware);

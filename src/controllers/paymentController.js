@@ -624,6 +624,29 @@ export const verifyPayment = async (req, res) => {
 // Webhook endpoint for async updates from Cashfree
 export const handleCashfreeWebhook = async (req, res) => {
   try {
+    // 1. Verify Cashfree Webhook HMAC-SHA256 signature (x-webhook-signature + x-webhook-timestamp)
+    const signature = req.headers["x-webhook-signature"];
+    const timestamp = req.headers["x-webhook-timestamp"];
+    const config = await getCashfreeConfig();
+    if (!config?.secretKey || !signature || !timestamp) {
+      return res.status(401).json({ message: "Missing webhook signature" });
+    }
+    const rawPayloadStr =
+      typeof req.rawBody === "string"
+        ? req.rawBody
+        : Buffer.isBuffer(req.rawBody)
+        ? req.rawBody.toString("utf8")
+        : JSON.stringify(req.body || {});
+    const expectedSig = crypto
+      .createHmac("sha256", config.secretKey)
+      .update(`${timestamp}${rawPayloadStr}`)
+      .digest("base64");
+    const sigBuf = Buffer.from(String(signature), "utf8");
+    const expBuf = Buffer.from(expectedSig, "utf8");
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(401).json({ message: "Invalid webhook signature" });
+    }
+
     const rawBody = req.body;
     const cfOrderId = rawBody?.data?.order?.order_id || rawBody?.data?.subscription?.subscription_id;
     if (cfOrderId) {
@@ -637,16 +660,18 @@ export const handleCashfreeWebhook = async (req, res) => {
       });
 
       if (payment) {
+        // Idempotency guard: never double-credit an already-succeeded payment
+        const wasAlreadySuccess = payment.status === "success";
         const type = rawBody?.type;
         if (type === "ORDER_PAID" || type === "SUBSCRIPTION_ACTIVE") {
           payment.status = "success";
         } else if (type === "ORDER_FAILED" || type === "SUBSCRIPTION_CANCELLED") {
-          payment.status = "failed";
+          if (!wasAlreadySuccess) payment.status = "failed";
         }
         payment.cfPaymentDetails = rawBody;
         await payment.save();
 
-        if (payment.status === "success") {
+        if (payment.status === "success" && !wasAlreadySuccess) {
           if (payment.type === "wallet_recharge") {
             // Correctly topup wallet balance
             await creditInstituteWallet(payment.institute, payment.amount);
@@ -2549,23 +2574,50 @@ export const updateNoticeExpirySettings = async (req, res) => {
 export const proxyImage = async (req, res) => {
   try {
     const { url } = req.query;
-    if (!url) {
+    if (!url || typeof url !== "string") {
       return res.status(400).json({ message: "URL is required" });
     }
 
-    if (url.startsWith("data:")) {
+    if (url.startsWith("data:image/")) {
       return res.json({ dataUrl: url });
     }
 
-    const response = await axios.get(url, {
+    // SSRF protection: allow only HTTPS from trusted image/media hosts
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch (_) {
+      return res.status(400).json({ message: "Invalid image URL" });
+    }
+    if (parsedUrl.protocol !== "https:") {
+      return res.status(400).json({ message: "Only HTTPS image URLs are allowed" });
+    }
+    const host = parsedUrl.hostname.toLowerCase();
+    const isAllowedHost =
+      host === "res.cloudinary.com" ||
+      host.endsWith(".cloudinary.com") ||
+      host.endsWith(".supabase.co") ||
+      host === "classtech.in" ||
+      host.endsWith(".classtech.in") ||
+      host === "lh3.googleusercontent.com";
+    if (!isAllowedHost) {
+      return res.status(403).json({ message: "Image host not permitted" });
+    }
+
+    const response = await axios.get(parsedUrl.toString(), {
       responseType: "arraybuffer",
       timeout: 8000,
+      maxContentLength: 8 * 1024 * 1024,
+      maxRedirects: 2,
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
       },
     });
 
-    const contentType = response.headers["content-type"] || "image/png";
+    const contentType = String(response.headers["content-type"] || "image/png").split(";")[0].trim();
+    if (!contentType.startsWith("image/")) {
+      return res.status(400).json({ message: "Remote resource is not an image" });
+    }
     const base64 = Buffer.from(response.data, "binary").toString("base64");
     const dataUrl = `data:${contentType};base64,${base64}`;
 

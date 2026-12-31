@@ -358,6 +358,9 @@ const protect = async (req, res, next) => {
       } catch (_) {}
     }
 
+    // SECURITY: Never trust client-supplied headers (x-is-super-admin / x-super-admin-email /
+    // x-impersonated-by-admin) for privilege escalation. Derive super-admin status strictly
+    // from verified JWT claims or DB user record.
     const isSuperAdminAccess =
       Boolean(req.user?.isSuperAdmin) ||
       Boolean(decoded?.isSuperAdmin) ||
@@ -367,9 +370,6 @@ const protect = async (req, res, next) => {
       decoded?.role === "tech_admin" ||
       Boolean(req.user?.superAdminEmail) ||
       Boolean(decoded?.superAdminEmail) ||
-      req.headers["x-is-super-admin"] === "true" ||
-      Boolean(req.headers["x-super-admin-email"]) ||
-      Boolean(req.headers["x-impersonated-by-admin"]) ||
       (req.user?.email && process.env.SUPER_ADMIN_EMAIL && req.user.email.toLowerCase() === process.env.SUPER_ADMIN_EMAIL.toLowerCase());
 
     if (isSuperAdminAccess && req.user) {

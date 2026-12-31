@@ -22,7 +22,9 @@ export const calculatePendingAmount = (student) => {
   const sObj = typeof student.toObject === "function" ? student.toObject() : student;
   const feePlanType = sObj.feePlanType || "monthly";
   const totalFees = Number(sObj.totalFees ?? sObj.total_fees ?? sObj.fees ?? 0);
-  const paymentHistory = Array.isArray(sObj.paymentHistory) ? sObj.paymentHistory : null;
+  const paymentHistory = Array.isArray(sObj.paymentHistory) && sObj.paymentHistory.length > 0
+    ? sObj.paymentHistory
+    : null;
   const paidAmount = paymentHistory !== null
     ? paymentHistory.reduce((sum, p) => sum + Number(p?.amount || 0), 0)
     : ((sObj.paidAmount !== undefined && sObj.paidAmount !== null && !isNaN(Number(sObj.paidAmount)))

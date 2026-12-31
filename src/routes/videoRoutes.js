@@ -29,6 +29,7 @@ import {
   getSuperAdminVideoStats,
 } from "../controllers/videoController.js";
 import protect from "../middleware/authMiddleware.js";
+import staffOnly from "../middleware/staffMiddleware.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
 
 const router = express.Router();
@@ -57,11 +58,11 @@ router.post("/student/:id/watch-progress", studentAuth, recordStudentWatchProgre
 // Protected Teacher & Super Admin Routes
 router.use(protect);
 
-// Super Admin Settings
-router.get("/super-admin/bunny-settings", getBunnySettings);
-router.put("/super-admin/bunny-settings", updateBunnySettings);
-router.get("/super-admin/stats", getSuperAdminVideoStats);
-router.put("/super-admin/institute-settings/:instituteId", updateInstituteVideoSettings);
+// Super Admin Settings (strictly platform staff only)
+router.get("/super-admin/bunny-settings", staffOnly, getBunnySettings);
+router.put("/super-admin/bunny-settings", staffOnly, updateBunnySettings);
+router.get("/super-admin/stats", staffOnly, getSuperAdminVideoStats);
+router.put("/super-admin/institute-settings/:instituteId", staffOnly, updateInstituteVideoSettings);
 
 // Direct Upload Flow
 router.post("/upload/init", initVideoUpload);

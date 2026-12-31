@@ -846,10 +846,27 @@ export const downloadNote = async (req, res) => {
     }
 
     if (!note && req.query.url) {
-      note = {
-        title: req.query.title || "Study Notes",
-        file_url: req.query.url,
-      };
+      // SSRF protection: only permit trusted HTTPS CDN/storage hosts for query URL fallback
+      try {
+        const u = new URL(String(req.query.url));
+        const h = u.hostname.toLowerCase();
+        const trusted =
+          u.protocol === "https:" &&
+          (h === "res.cloudinary.com" ||
+            h.endsWith(".cloudinary.com") ||
+            h.endsWith(".supabase.co") ||
+            h === "classtech.in" ||
+            h.endsWith(".classtech.in"));
+        if (!trusted) {
+          return res.status(403).json({ message: "Untrusted document host" });
+        }
+        note = {
+          title: req.query.title || "Study Notes",
+          file_url: u.toString(),
+        };
+      } catch (_) {
+        return res.status(400).json({ message: "Invalid document URL" });
+      }
     }
 
     if (!note) {
@@ -943,10 +960,27 @@ export const viewNote = async (req, res) => {
     }
 
     if (!note && req.query.url) {
-      note = {
-        title: req.query.title || "Study Notes",
-        file_url: req.query.url,
-      };
+      // SSRF protection: only permit trusted HTTPS CDN/storage hosts for query URL fallback
+      try {
+        const u = new URL(String(req.query.url));
+        const h = u.hostname.toLowerCase();
+        const trusted =
+          u.protocol === "https:" &&
+          (h === "res.cloudinary.com" ||
+            h.endsWith(".cloudinary.com") ||
+            h.endsWith(".supabase.co") ||
+            h === "classtech.in" ||
+            h.endsWith(".classtech.in"));
+        if (!trusted) {
+          return res.status(403).json({ message: "Untrusted document host" });
+        }
+        note = {
+          title: req.query.title || "Study Notes",
+          file_url: u.toString(),
+        };
+      } catch (_) {
+        return res.status(400).json({ message: "Invalid document URL" });
+      }
     }
 
     if (!note) {

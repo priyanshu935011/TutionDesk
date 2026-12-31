@@ -14,7 +14,7 @@ router.post("/pending-recharges", cronVerifyPendingRecharges);
 
 router.post("/fee-reminders", async (req, res) => {
   const token = req.headers["x-cron-token"];
-  if (process.env.CRON_SECRET && token !== process.env.CRON_SECRET) {
+  if (!process.env.CRON_SECRET || token !== process.env.CRON_SECRET) {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
@@ -106,7 +106,7 @@ router.post("/fee-reminders", async (req, res) => {
 
 router.post("/attendance-reminders", async (req, res) => {
   const token = req.headers["x-cron-token"];
-  if (process.env.CRON_SECRET && token !== process.env.CRON_SECRET) {
+  if (!process.env.CRON_SECRET || token !== process.env.CRON_SECRET) {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
@@ -121,7 +121,7 @@ router.post("/attendance-reminders", async (req, res) => {
 
 router.post("/dpdp-retention", async (req, res) => {
   const token = req.headers["x-cron-token"];
-  if (process.env.CRON_SECRET && token !== process.env.CRON_SECRET) {
+  if (!process.env.CRON_SECRET || token !== process.env.CRON_SECRET) {
     return res.status(401).json({ message: "Unauthorized" });
   }
 

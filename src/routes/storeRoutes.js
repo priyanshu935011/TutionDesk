@@ -1,6 +1,7 @@
 import express from "express";
 import multer from "multer";
 import protect from "../middleware/authMiddleware.js";
+import staffOnly from "../middleware/staffMiddleware.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
 import { edgeCache } from "../middleware/edgeCacheMiddleware.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";
@@ -96,7 +97,7 @@ router.post("/pass/verify-payment", studentAuth, verifyPassPayment);
 router.post("/pass/claim-product", studentAuth, claimProductWithPass);
 
 // ---------------- SUPER ADMIN STORE MANAGEMENT ----------------
-router.use("/admin", protect);
+router.use("/admin", protect, staffOnly);
 
 // Products
 router.get("/admin/stats", getAdminStoreStats);

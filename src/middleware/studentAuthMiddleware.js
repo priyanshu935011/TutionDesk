@@ -243,23 +243,25 @@ const protectStudent = async (req, res, next) => {
       req.student = students[0]; // fallback to first student record
     }
 
-    // Reorder req.students so active student is ALWAYS first at index 0
+    // Clone array before reordering so shared _studentAuthCache entries are never mutated in-place
+    const orderedStudents = Array.isArray(students) ? [...students] : [];
     if (req.student) {
-      const activeIdx = students.findIndex((s) => String(s._id || s.id) === String(req.student._id || req.student.id));
+      const activeIdx = orderedStudents.findIndex((s) => String(s._id || s.id) === String(req.student._id || req.student.id));
       if (activeIdx > 0) {
-        students.splice(activeIdx, 1);
-        students.unshift(req.student);
+        orderedStudents.splice(activeIdx, 1);
+        orderedStudents.unshift(req.student);
       }
     }
+    req.students = orderedStudents;
 
     const isSuperAdminAccess =
       Boolean(decoded?.isSuperAdmin) ||
       decoded?.role === "super_admin" ||
       decoded?.role === "tech_admin" ||
-      Boolean(decoded?.superAdminEmail) ||
-      req.headers["x-is-super-admin"] === "true" ||
-      Boolean(req.headers["x-super-admin-email"]) ||
-      Boolean(req.headers["x-impersonated-by-admin"]);
+      Boolean(decoded?.superAdminEmail);
+    if (isSuperAdminAccess) {
+      req.isSuperAdminAccess = true;
+    }
 
     return next();
   } catch (error) {

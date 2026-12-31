@@ -86,8 +86,8 @@ router.get("/welcome-offer", optionalAuth, getWelcomeOffer);
 router.post("/welcome-offer/claim", optionalAuth, claimWelcomeOffer);
 router.post("/welcome-offer/dismiss", optionalAuth, dismissWelcomeOffer);
 
-// 11. Institute Archive Transition
-router.post("/archive-transition", transitionArchivedStudent);
+// 11. Institute Archive Transition (Super Admin / Platform Staff only)
+router.post("/archive-transition", protect, superAdminOnly, transitionArchivedStudent);
 
 // 12. Super Admin Package & Feature Manager
 router.get("/admin/packages", protect, superAdminOnly, getAdminStudentPackages);
