@@ -12,21 +12,33 @@ import { recordStudentActivity } from "../services/streakService.js";
 import { supabase } from "../utils/supabase.js";
 import { getOrSetSWR, deleteCache } from "../utils/cache.js";
 
-// Helper to extract student/user id safely
+// Helper to extract all candidate student/user IDs safely (handles student.id vs user.id)
+function getCandidateUserIdsFromReq(req) {
+  const raw = [
+    req.student?._id,
+    req.student?.id,
+    req.studentId,
+    req.user?.studentId,
+    req.headers["x-student-id"],
+    req.user?._id,
+    req.user?.id,
+    req.headers["x-user-id"],
+    req.query?.studentId,
+    req.body?.studentId,
+  ];
+  const unique = [];
+  for (const v of raw) {
+    if (v === null || v === undefined) continue;
+    const s = String(v).trim();
+    if (!s || s === "null" || s === "undefined") continue;
+    if (!unique.includes(s)) unique.push(s);
+  }
+  return unique.length > 0 ? unique : ["guest_student"];
+}
+
+// Helper to extract primary student/user id safely
 function getUserIdFromReq(req) {
-  return (
-    req.student?._id ||
-    req.student?.id ||
-    req.studentId ||
-    req.user?.studentId ||
-    req.user?._id ||
-    req.user?.id ||
-    req.headers["x-student-id"] ||
-    req.headers["x-user-id"] ||
-    req.query?.studentId ||
-    req.body?.studentId ||
-    "guest_student"
-  ).toString();
+  return getCandidateUserIdsFromReq(req)[0];
 }
 
 function getInstituteIdFromReq(req) {
@@ -38,7 +50,8 @@ function getInstituteIdFromReq(req) {
  */
 export const getDashboard = async (req, res) => {
   try {
-    const userId = getUserIdFromReq(req);
+    const candidateIds = getCandidateUserIdsFromReq(req);
+    const userId = candidateIds[0];
     const instituteId = getInstituteIdFromReq(req);
     const forceRefresh = req.query?.refresh === "true" || req.query?.nocache === "true";
     const cacheKey = `student:flashcards:dashboard:${userId}`;
@@ -46,12 +59,12 @@ export const getDashboard = async (req, res) => {
     const data = forceRefresh
       ? await (async () => {
           await deleteCache(cacheKey);
-          return getOrSetSWR(cacheKey, () => getDashboardOverview(userId, instituteId), {
+          return getOrSetSWR(cacheKey, () => getDashboardOverview(userId, instituteId, candidateIds), {
             ttlSeconds: 45,
             staleSeconds: 300,
           });
         })()
-      : await getOrSetSWR(cacheKey, () => getDashboardOverview(userId, instituteId), {
+      : await getOrSetSWR(cacheKey, () => getDashboardOverview(userId, instituteId, candidateIds), {
           ttlSeconds: 45,
           staleSeconds: 300,
         });
@@ -142,11 +155,12 @@ export const generateDeck = async (req, res) => {
  */
 export const getStudySession = async (req, res) => {
   try {
-    const userId = getUserIdFromReq(req);
+    const candidateIds = getCandidateUserIdsFromReq(req);
+    const userId = candidateIds[0];
     const { deckId } = req.params;
     const { filter = "all" } = req.query;
 
-    const data = await getStudySessionCards(deckId, userId, filter);
+    const data = await getStudySessionCards(deckId, userId, filter, candidateIds);
     return res.json({
       success: true,
       data,

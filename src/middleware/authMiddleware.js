@@ -469,6 +469,7 @@ export const optionalAuth = async (req, res, next) => {
     }
 
     const userId = decoded.id || decoded._id || decoded.userId || decoded.sub || decoded.studentId;
+    const tokenStudentId = decoded.studentId || (decoded.role === "student" ? (decoded.id || decoded._id || userId) : null);
     let user = null;
     if (userId && mongoose.Types.ObjectId.isValid(userId)) {
       user = await User.findById(userId).select("-password").lean().catch(() => null);
@@ -477,7 +478,7 @@ export const optionalAuth = async (req, res, next) => {
       user = await User.findOne({ email: decoded.email.toLowerCase().trim() }).select("-password").lean().catch(() => null);
     }
     if (!user && (decoded.role === "student" || decoded.studentId)) {
-      const sId = decoded.studentId || decoded.id || userId;
+      const sId = tokenStudentId || userId;
       user = {
         _id: sId,
         id: sId,
@@ -485,7 +486,12 @@ export const optionalAuth = async (req, res, next) => {
         role: "student",
         ...decoded,
       };
-      req.studentId = sId;
+    }
+    if (tokenStudentId) {
+      req.studentId = String(tokenStudentId);
+      if (user && !user.studentId) {
+        user.studentId = String(tokenStudentId);
+      }
     }
 
     req.user = user || null;

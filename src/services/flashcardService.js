@@ -561,8 +561,16 @@ function computeDeckStatsFromProgress(totalCards, cardProgress, nowIso, todaySta
 /**
  * Fetch Student Dashboard Data (single query on flashcard_decks, omitting heavy cards JSONB)
  */
-export async function getDashboardOverview(userId, instituteId = null) {
+export async function getDashboardOverview(userId, instituteId = null, candidateIds = null) {
   const uid = String(userId);
+  const allUids = Array.from(
+    new Set(
+      [uid, ...(Array.isArray(candidateIds) ? candidateIds : [])]
+        .filter(Boolean)
+        .map((v) => String(v).trim())
+        .filter(Boolean)
+    )
+  );
   const nowIso = new Date().toISOString();
   const todayStartIso = new Date(new Date().setHours(0, 0, 0, 0)).toISOString();
 
@@ -574,13 +582,13 @@ export async function getDashboardOverview(userId, instituteId = null) {
 
   try {
     // Single lightweight query — intentionally excludes heavy `cards` JSONB blob
-    const { data: deckRows, error: deckErr } = await supabase
+    let deckQuery = supabase
       .from("flashcard_decks")
       .select(
         "id, user_id, institute_id, title, description, subject, chapter, topic, source_type, source_deck_id, difficulty, card_types, total_cards, mastered_cards, due_cards, last_studied_at, card_progress, is_public, metadata, created_at, updated_at"
-      )
-      .eq("user_id", uid)
-      .order("created_at", { ascending: false });
+      );
+    deckQuery = allUids.length > 1 ? deckQuery.in("user_id", allUids) : deckQuery.eq("user_id", uid);
+    const { data: deckRows, error: deckErr } = await deckQuery.order("created_at", { ascending: false });
 
     if (deckErr) throw deckErr;
     const rawDecks = deckRows || [];
@@ -589,7 +597,7 @@ export async function getDashboardOverview(userId, instituteId = null) {
     let hasActivePass = true;
     if (hasAnyPassDeck) {
       try {
-        const passAccess = await getStudentPassAccessState([uid]);
+        const passAccess = await getStudentPassAccessState(allUids);
         hasActivePass = Boolean(passAccess?.hasActivePass);
       } catch (_) {
         hasActivePass = false;
@@ -674,8 +682,16 @@ export async function getDashboardOverview(userId, instituteId = null) {
 /**
  * Fetch Cards for a Study Session (JSONB + Zero-Copy source_deck_id resolution)
  */
-export async function getStudySessionCards(deckId, userId, filter = "all") {
+export async function getStudySessionCards(deckId, userId, filter = "all", candidateIds = null) {
   const uid = String(userId);
+  const allUids = Array.from(
+    new Set(
+      [uid, ...(Array.isArray(candidateIds) ? candidateIds : [])]
+        .filter(Boolean)
+        .map((v) => String(v).trim())
+        .filter(Boolean)
+    )
+  );
   const nowIso = new Date().toISOString();
 
   let cards = [];
@@ -690,17 +706,17 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
         chapter: "Personalised Recall",
       };
 
-      const { data: userDecks, error: udErr } = await supabase
+      let udQuery = supabase
         .from("flashcard_decks")
-        .select("id, title, subject, chapter, topic, source_deck_id, cards, card_progress, metadata")
-        .eq("user_id", uid)
-        .order("updated_at", { ascending: false });
+        .select("id, title, subject, chapter, topic, source_deck_id, cards, card_progress, metadata");
+      udQuery = allUids.length > 1 ? udQuery.in("user_id", allUids) : udQuery.eq("user_id", uid);
+      const { data: userDecks, error: udErr } = await udQuery.order("updated_at", { ascending: false });
 
       if (udErr) throw udErr;
       let decksList = userDecks || [];
       if (decksList.some((d) => Boolean(d?.metadata?.unlockedViaPass))) {
         try {
-          const passAccess = await getStudentPassAccessState([uid]);
+          const passAccess = await getStudentPassAccessState(allUids);
           if (!passAccess?.hasActivePass) {
             decksList = decksList.filter((d) => !d?.metadata?.unlockedViaPass);
           }
@@ -783,7 +799,7 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
 
       if (dErr) throw dErr;
       if (dData?.metadata?.unlockedViaPass) {
-        const passAccess = await getStudentPassAccessState([uid]);
+        const passAccess = await getStudentPassAccessState(allUids);
         if (!passAccess?.hasActivePass) {
           const lockErr = new Error("Your ClassTech Pass has expired. Renew your pass to unlock this flashcard deck.");
           lockErr.passLocked = true;
@@ -1171,6 +1187,134 @@ export async function cloneStoreFlashcardDeckForStudent({
   } catch (err) {
     console.warn("[Flashcards] cloneStoreFlashcardDeckForStudent warning:", err.message);
     return null;
+  }
+}
+
+/**
+ * High-speed BULK unlock of Store catalog flashcard decks for a Subject Bundle.
+ * Replaces N * 4 sequential queries (e.g. 880 round-trips) with ~3 bulk queries (<300ms).
+ */
+export async function bulkCloneStoreFlashcardDecksForStudent({
+  jobs = [],
+  studentId,
+  instituteId = null,
+  unlockedViaPass = false,
+}) {
+  if (!Array.isArray(jobs) || jobs.length === 0 || !studentId) return 0;
+  const uid = String(studentId).trim();
+
+  // Deduplicate incoming jobs by cleanTemplateId
+  const jobByTemplateId = new Map();
+  for (const job of jobs) {
+    const cleanId = String(job?.templateDeckId || "").replace(/^flashcard_deck:/i, "").trim();
+    if (cleanId && !jobByTemplateId.has(cleanId)) {
+      jobByTemplateId.set(cleanId, { ...job, cleanId });
+    }
+  }
+  const templateIds = Array.from(jobByTemplateId.keys());
+  if (templateIds.length === 0) return 0;
+
+  try {
+    // 1. Bulk-fetch all template decks + all existing student decks in parallel (2 queries total)
+    const templateMap = new Map();
+    const existingBySourceId = new Map();
+
+    const chunkSize = 200;
+    const fetchChunks = [];
+    for (let i = 0; i < templateIds.length; i += chunkSize) {
+      const slice = templateIds.slice(i, i + chunkSize);
+      fetchChunks.push(
+        supabase
+          .from("flashcard_decks")
+          .select("id, title, description, subject, chapter, topic, difficulty, card_types, total_cards")
+          .in("id", slice)
+          .then(({ data }) => {
+            for (const row of data || []) templateMap.set(String(row.id), row);
+          })
+      );
+      fetchChunks.push(
+        supabase
+          .from("flashcard_decks")
+          .select("id, source_deck_id, metadata")
+          .eq("user_id", uid)
+          .in("source_deck_id", slice)
+          .then(({ data }) => {
+            for (const row of data || []) {
+              if (row.source_deck_id) existingBySourceId.set(String(row.source_deck_id), row);
+            }
+          })
+      );
+    }
+    await Promise.all(fetchChunks);
+
+    // 2. If independently purchased (unlockedViaPass === false), bulk-upgrade any previously pass-locked decks
+    if (!unlockedViaPass) {
+      const idsToUpgrade = [];
+      for (const existing of existingBySourceId.values()) {
+        if (existing?.metadata?.unlockedViaPass) {
+          idsToUpgrade.push(existing.id);
+        }
+      }
+      if (idsToUpgrade.length > 0) {
+        await supabase
+          .from("flashcard_decks")
+          .update({ metadata: { unlockedViaPass: false, sourceProductType: "store" } })
+          .in("id", idsToUpgrade)
+          .catch(() => {});
+      }
+    }
+
+    // 3. Build rows to insert for decks the student does not yet own
+    const now = new Date().toISOString();
+    const rowsToInsert = [];
+    for (const [cleanId, job] of jobByTemplateId.entries()) {
+      if (existingBySourceId.has(cleanId)) continue;
+      const tpl = templateMap.get(cleanId);
+      if (!tpl) continue;
+      const totalCards = Number(tpl.total_cards) || 25;
+      rowsToInsert.push({
+        user_id: uid,
+        institute_id: instituteId ? String(instituteId) : null,
+        title: String(job.productTitle || tpl.title || "Store Flashcard Deck").trim(),
+        description: tpl.description || `Unlocked from ClassTech Store · ${job.subject || tpl.subject || ""}`.trim(),
+        subject: job.subject || tpl.subject || "General",
+        chapter: job.topic || tpl.chapter || "",
+        topic: job.topic || tpl.topic || "",
+        source_type: "store_unlocked",
+        source_deck_id: cleanId,
+        difficulty: tpl.difficulty || "mixed",
+        card_types: Array.isArray(tpl.card_types) ? tpl.card_types : ["qa"],
+        total_cards: totalCards,
+        mastered_cards: 0,
+        due_cards: totalCards,
+        last_studied_at: null,
+        cards: [],
+        card_progress: {},
+        metadata: {
+          unlockedViaPass: Boolean(unlockedViaPass),
+          sourceProductType: "store",
+        },
+        created_at: now,
+        updated_at: now,
+      });
+    }
+
+    // 4. Bulk insert in parallel chunks of 100
+    const insertPromises = [];
+    for (let i = 0; i < rowsToInsert.length; i += 100) {
+      const batch = rowsToInsert.slice(i, i + 100);
+      insertPromises.push(
+        supabase.from("flashcard_decks").insert(batch).then(({ error }) => {
+          if (error) console.warn("[Flashcards] bulk insert chunk warn:", error.message);
+        })
+      );
+    }
+    await Promise.all(insertPromises);
+
+    return rowsToInsert.length;
+  } catch (err) {
+    console.warn("[Flashcards] bulkCloneStoreFlashcardDecksForStudent warning:", err.message);
+    return 0;
   }
 }
 

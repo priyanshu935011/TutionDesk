@@ -24,7 +24,10 @@ import {
   getTestSeriesDifficultyPricing,
   syncAllTestSeriesToStore,
 } from "../services/storeSyncService.js";
-import { cloneStoreFlashcardDeckForStudent } from "../services/flashcardService.js";
+import {
+  cloneStoreFlashcardDeckForStudent,
+  bulkCloneStoreFlashcardDecksForStudent,
+} from "../services/flashcardService.js";
 
 const getBaseUrl = (environment) => {
   return environment === "production"
@@ -2130,43 +2133,51 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
       }
     }
 
-    // Bulk insert notes/PDFs/mindmaps in chunks of 50
-    for (let i = 0; i < notesToInsert.length; i += 50) {
-      const chunk = notesToInsert.slice(i, i + 50);
-      try {
-        const { error: insErr } = await supabase.from("notes").insert(chunk);
-        if (insErr) {
-          console.warn("[StoreBundleUnlock] bulk notes insert error, falling back:", insErr.message);
-          // Fallback to Note.create per row if schema differs slightly
-          for (const row of chunk) {
-            await Note.create({
-              institute: row.institute_id,
-              createdBy: row.created_by,
-              title: row.title,
-              pdfUrl: row.file_url,
-              pdfPublicId: row.pdf_public_id,
-              targetType: "student",
-              students: [studentId],
-              notesType: row.notes_type,
-              subject: row.subject,
-              topic: row.topic,
-              isPurchased: true,
-            }).catch(() => {});
-          }
-        }
-      } catch (_) {}
-    }
+    // Run notes bulk insert and flashcards bulk clone IN PARALLEL for sub-second bundle unlock!
+    const notesInsertTask = (async () => {
+      const chunkPromises = [];
+      for (let i = 0; i < notesToInsert.length; i += 100) {
+        const chunk = notesToInsert.slice(i, i + 100);
+        chunkPromises.push(
+          (async () => {
+            try {
+              const { error: insErr } = await supabase.from("notes").insert(chunk);
+              if (insErr) {
+                console.warn("[StoreBundleUnlock] bulk notes insert error, falling back:", insErr.message);
+                for (const row of chunk) {
+                  await Note.create({
+                    institute: row.institute_id,
+                    createdBy: row.created_by,
+                    title: row.title,
+                    pdfUrl: row.file_url,
+                    pdfPublicId: row.pdf_public_id,
+                    targetType: "student",
+                    students: [studentId],
+                    notesType: row.notes_type,
+                    subject: row.subject,
+                    topic: row.topic,
+                    isPurchased: true,
+                  }).catch(() => {});
+                }
+              }
+            } catch (_) {}
+          })()
+        );
+      }
+      await Promise.all(chunkPromises);
+    })();
 
-    // Clone flashcard decks in parallel batches of 10
-    for (let i = 0; i < flashcardJobs.length; i += 10) {
-      const batch = flashcardJobs.slice(i, i + 10);
-      await Promise.all(
-        batch.map((job) => cloneStoreFlashcardDeckForStudent(job).catch(() => {}))
-      );
-    }
+    const flashcardsInsertTask = bulkCloneStoreFlashcardDecksForStudent({
+      jobs: flashcardJobs,
+      studentId,
+      instituteId: order.instituteId || null,
+      unlockedViaPass: publicIdPrefix === "store_pass",
+    });
+
+    const [, insertedDecksCount] = await Promise.all([notesInsertTask, flashcardsInsertTask]);
 
     console.log(
-      `[StoreBundleUnlock] Unlocked ${notesToInsert.length} notes/mindmaps & ${flashcardJobs.length} flashcard decks for ${goal} · ${subject}`
+      `[StoreBundleUnlock] Unlocked ${notesToInsert.length} notes/mindmaps & ${insertedDecksCount}/${flashcardJobs.length} flashcard decks for ${goal} · ${subject}`
     );
   } catch (err) {
     console.warn("[StoreBundleUnlock] warning:", err.message);
