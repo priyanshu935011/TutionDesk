@@ -21,6 +21,9 @@ import {
   updateAdminPremiumPackageDetails,
   createPackageOrder,
   verifyAndUnlockPackage,
+  getWelcomeOffer,
+  claimWelcomeOffer,
+  dismissWelcomeOffer,
   transitionArchivedStudent,
   getAdminStudentPackages,
   createOrUpdateStudentPackage,
@@ -77,6 +80,11 @@ router.get("/store/packages", getStorePackages);
 router.get("/premium-package", optionalAuth, getPremiumPackageDetails);
 router.post("/store/create-order", optionalAuth, createPackageOrder);
 router.post("/store/verify-payment", optionalAuth, verifyAndUnlockPackage);
+
+// 10.5. Post-Onboarding FOMO Welcome Offer (Direct / Non-Institute Students)
+router.get("/welcome-offer", optionalAuth, getWelcomeOffer);
+router.post("/welcome-offer/claim", optionalAuth, claimWelcomeOffer);
+router.post("/welcome-offer/dismiss", optionalAuth, dismissWelcomeOffer);
 
 // 11. Institute Archive Transition
 router.post("/archive-transition", transitionArchivedStudent);

@@ -1067,6 +1067,179 @@ export const updateAdminPremiumPackageDetails = async (req, res) => {
   }
 };
 
+// ============================================================================
+// 10.5. POST-ONBOARDING FOMO WELCOME OFFER (Direct / Non-Institute Students)
+// ============================================================================
+
+const WELCOME_OFFER_DURATION_MS = 30 * 60 * 1000; // 30-minute FOMO window
+
+const rollWeightedWelcomeDiscount = () => {
+  const r = Math.random();
+  if (r < 0.15) return 20;
+  if (r < 0.50) return 30;
+  if (r < 0.85) return 40;
+  return 50;
+};
+
+const isDirectNonInstituteStudent = (student) => {
+  if (!student) return false;
+  const st = String(student.studentType || student.student_type || "").toLowerCase().trim();
+  if (st === "independent_direct" || st === "direct") return true;
+  if (!student.teacher && !student.teacher_id) return true;
+  return false;
+};
+
+const getStudentCustomFields = (student) => {
+  const raw = student?.customFields || student?.custom_fields || {};
+  if (typeof raw === "string") {
+    try { return JSON.parse(raw); } catch (_) { return {}; }
+  }
+  return raw && typeof raw === "object" ? { ...raw } : {};
+};
+
+const getActiveWelcomeOfferFromStudent = (student) => {
+  const cf = getStudentCustomFields(student);
+  const offer = cf.welcomeOffer;
+  if (!offer || typeof offer !== "object") return null;
+  if (offer.redeemedAt || offer.dismissed) return null;
+  const pct = Number(offer.discountPercent || 0);
+  const expMs = offer.expiresAt ? new Date(offer.expiresAt).getTime() : 0;
+  if (pct <= 0 || !expMs || expMs <= Date.now()) return null;
+  return {
+    discountPercent: pct,
+    unlockedAt: offer.unlockedAt,
+    expiresAt: offer.expiresAt,
+    remainingSeconds: Math.max(0, Math.floor((expMs - Date.now()) / 1000)),
+    gameType: offer.gameType || "mystery_vault",
+  };
+};
+
+export const getWelcomeOffer = async (req, res) => {
+  try {
+    const studentId = String(req.user?.studentId || req.user?.id || "");
+    if (!studentId) return res.json({ success: true, eligible: false, active: false, offer: null });
+
+    const student = await Student.findById(studentId);
+    if (!student || !isDirectNonInstituteStudent(student)) {
+      return res.json({ success: true, eligible: false, active: false, offer: null });
+    }
+
+    const tier = String(student.planTier || student.plan_tier || "").toLowerCase();
+    if (tier === "premium") {
+      return res.json({ success: true, eligible: false, active: false, redeemed: true, offer: null });
+    }
+
+    const cf = getStudentCustomFields(student);
+    const rawOffer = cf.welcomeOffer || null;
+    const activeOffer = getActiveWelcomeOfferFromStudent(student);
+
+    if (activeOffer) {
+      return res.json({
+        success: true,
+        eligible: true,
+        active: true,
+        offer: activeOffer,
+      });
+    }
+
+    const alreadyUsedOrDismissed = Boolean(rawOffer && (rawOffer.unlockedAt || rawOffer.dismissed || rawOffer.redeemedAt));
+    return res.json({
+      success: true,
+      eligible: !alreadyUsedOrDismissed,
+      active: false,
+      dismissed: Boolean(rawOffer?.dismissed),
+      redeemed: Boolean(rawOffer?.redeemedAt),
+      offer: null,
+    });
+  } catch (error) {
+    console.error("getWelcomeOffer error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const claimWelcomeOffer = async (req, res) => {
+  try {
+    const studentId = String(req.user?.studentId || req.user?.id || "");
+    if (!studentId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+    const student = await Student.findById(studentId);
+    if (!student || !isDirectNonInstituteStudent(student)) {
+      return res.status(403).json({ success: false, message: "Offer available for self-study students only." });
+    }
+
+    const cf = getStudentCustomFields(student);
+    // Idempotent: if already unlocked once, return existing offer (prevents re-rolling)
+    if (cf.welcomeOffer && cf.welcomeOffer.unlockedAt) {
+      const activeOffer = getActiveWelcomeOfferFromStudent(student);
+      return res.json({
+        success: true,
+        active: Boolean(activeOffer),
+        offer: activeOffer || cf.welcomeOffer,
+      });
+    }
+
+    const discountPercent = rollWeightedWelcomeDiscount();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + WELCOME_OFFER_DURATION_MS);
+    const offerObj = {
+      discountPercent,
+      unlockedAt: now.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      redeemedAt: null,
+      dismissed: false,
+      gameType: "mystery_vault",
+    };
+
+    cf.welcomeOffer = offerObj;
+    student.customFields = cf;
+    if (typeof student.markModified === "function") student.markModified("customFields");
+    await student.save();
+
+    return res.json({
+      success: true,
+      active: true,
+      offer: {
+        ...offerObj,
+        remainingSeconds: Math.floor(WELCOME_OFFER_DURATION_MS / 1000),
+      },
+    });
+  } catch (error) {
+    console.error("claimWelcomeOffer error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const dismissWelcomeOffer = async (req, res) => {
+  try {
+    const studentId = String(req.user?.studentId || req.user?.id || "");
+    if (!studentId) return res.json({ success: true });
+
+    const student = await Student.findById(studentId);
+    if (!student) return res.json({ success: true });
+
+    const cf = getStudentCustomFields(student);
+    // Only mark dismissed if they haven't unlocked an active offer yet
+    if (!cf.welcomeOffer || !cf.welcomeOffer.unlockedAt) {
+      cf.welcomeOffer = {
+        discountPercent: 0,
+        unlockedAt: null,
+        expiresAt: null,
+        redeemedAt: null,
+        dismissed: true,
+        dismissedAt: new Date().toISOString(),
+      };
+      student.customFields = cf;
+      if (typeof student.markModified === "function") student.markModified("customFields");
+      await student.save();
+    }
+
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("dismissWelcomeOffer error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 export const createPackageOrder = async (req, res) => {
   try {
     const studentId = String(req.user?.studentId || req.user?.id || req.body.studentId);
@@ -1082,7 +1255,16 @@ export const createPackageOrder = async (req, res) => {
     }
     if (!pkg) return res.status(404).json({ success: false, message: "Package not found." });
 
-    const finalAmount = Number(pkg.discountedPrice || pkg.discounted_price || pkg.price || 0);
+    const baseAmount = Number(pkg.discountedPrice || pkg.discounted_price || pkg.price || 0);
+
+    // Lookup student profile for Cashfree customer details & active FOMO welcome discount
+    const student = await Student.findById(studentId);
+    const activeWelcomeOffer = getActiveWelcomeOfferFromStudent(student);
+    const appliedWelcomeDiscountPercent = activeWelcomeOffer ? activeWelcomeOffer.discountPercent : 0;
+    const finalAmount =
+      baseAmount > 0 && appliedWelcomeDiscountPercent > 0
+        ? Math.max(1, Math.round(baseAmount * (1 - appliedWelcomeDiscountPercent / 100)))
+        : baseAmount;
 
     // Instant unlock for free plans
     if (finalAmount <= 0) {
@@ -1099,8 +1281,6 @@ export const createPackageOrder = async (req, res) => {
       });
     }
 
-    // Lookup student profile for Cashfree customer details
-    const student = await Student.findById(studentId);
     const user = await User.findById(studentId).catch(() => null);
     const studentName = student?.name || user?.name || "Student";
     const studentEmail = student?.email || user?.email || "student@classtech.in";
@@ -1168,6 +1348,8 @@ export const createPackageOrder = async (req, res) => {
         packageId: String(pkg._id || pkg.id),
         packageName: pkg.title || pkg.name,
         tier: pkg.tier || "premium",
+        baseAmount,
+        welcomeDiscountPercent: appliedWelcomeDiscountPercent,
       },
     }).catch((e) => console.warn("CashfreePayment create warn:", e.message));
 
@@ -1176,6 +1358,8 @@ export const createPackageOrder = async (req, res) => {
       orderId: cfOrderId,
       cfOrderId,
       amount: finalAmount,
+      originalAmount: baseAmount,
+      appliedWelcomeDiscountPercent,
       packageName: pkg.title || pkg.name,
       currency: "INR",
       paymentSessionId,
@@ -1284,6 +1468,20 @@ export const verifyAndUnlockPackage = async (req, res) => {
       pkgQuotas.aiFlashcardsLimit,
       [req.user?.id, req.user?.studentId, req.user?.phone, req.user?.enrollmentNumber]
     );
+
+    // Mark welcome offer redeemed if active
+    try {
+      const stRecord = await Student.findById(studentId);
+      if (stRecord) {
+        const cf = getStudentCustomFields(stRecord);
+        if (cf.welcomeOffer && !cf.welcomeOffer.redeemedAt) {
+          cf.welcomeOffer = { ...cf.welcomeOffer, redeemedAt: new Date().toISOString() };
+          stRecord.customFields = cf;
+          if (typeof stRecord.markModified === "function") stRecord.markModified("customFields");
+          await stRecord.save();
+        }
+      }
+    } catch (_) {}
 
     // Clear student sync & dashboard caches so updated premium status & limits reflect immediately
     await clearCachePattern("student:sync:").catch(() => {});
