@@ -1,5 +1,5 @@
 import axios from "axios";
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import VideoLecture from "../models/VideoLecture.js";
 import VideoPlaylist from "../models/VideoPlaylist.js";
 import VideoPlaylistItem from "../models/VideoPlaylistItem.js";

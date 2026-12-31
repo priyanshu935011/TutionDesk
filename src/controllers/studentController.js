@@ -1,4 +1,4 @@
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import Student from "../models/Student.js";
 import Batch from "../models/Batch.js";
 import { calculatePendingAmount } from "../utils/feeHelper.js";
@@ -561,7 +561,10 @@ export const invalidateStudentCache = async (studentId) => {
 export const getStudentPersonalInfoById = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const cacheKey = `student:personal:${studentId}`;
+    const ownerId = req.user.role === "teacher" 
+      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
+      : req.user._id;
+    const cacheKey = `student:personal:${ownerId}:${studentId}`;
     const isRefresh = req.query.refresh === "true" || req.query.nocache === "true" || req.query.skipCache === "true";
     if (!isRefresh) {
       const cachedData = await getCache(cacheKey);
@@ -569,10 +572,6 @@ export const getStudentPersonalInfoById = async (req, res) => {
         return res.json(cachedData);
       }
     }
-
-    const ownerId = req.user.role === "teacher" 
-      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
-      : req.user._id;
 
     const student = await Student.findOne({ _id: studentId, user: ownerId })
       .select("_id phone email parentName parentPhone address joinedOn customFields profilePicture avatar name enrollmentNumber batch batches");
@@ -606,7 +605,10 @@ export const getStudentPersonalInfoById = async (req, res) => {
 export const getStudentBasicById = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const cacheKey = `student:basic:${studentId}`;
+    const ownerId = (req.user.role === "teacher" || isReceptionist(req.user))
+      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
+      : (req.user.institute?._id || req.user.institute || req.user._id);
+    const cacheKey = `student:basic:${ownerId}:${req.user._id}:${studentId}`;
     const isRefresh = req.query.refresh === "true" || req.query.nocache === "true" || req.query.skipCache === "true";
     if (!isRefresh) {
       const cachedData = await getCache(cacheKey);
@@ -614,10 +616,6 @@ export const getStudentBasicById = async (req, res) => {
         return res.json(cachedData);
       }
     }
-
-    const ownerId = (req.user.role === "teacher" || isReceptionist(req.user))
-      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
-      : (req.user.institute?._id || req.user.institute || req.user._id);
 
     const query = { _id: studentId, user: ownerId };
 
@@ -652,7 +650,10 @@ export const getStudentBasicById = async (req, res) => {
 export const getStudentPaymentsById = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const cacheKey = `student:payments:${studentId}`;
+    const ownerId = req.user.role === "teacher" 
+      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
+      : req.user._id;
+    const cacheKey = `student:payments:${ownerId}:${studentId}`;
     const isRefresh = req.query.refresh === "true" || req.query.nocache === "true" || req.query.skipCache === "true";
     if (!isRefresh) {
       const cachedData = await getCache(cacheKey);
@@ -660,10 +661,6 @@ export const getStudentPaymentsById = async (req, res) => {
         return res.json(cachedData);
       }
     }
-
-    const ownerId = req.user.role === "teacher" 
-      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
-      : req.user._id;
 
     const student = await Student.findOne({ _id: studentId, user: ownerId })
       .select("_id totalFees feePlanType dueDate paymentHistory paidAmount pendingAmount feeStatus");
@@ -698,7 +695,9 @@ export const getStudentPaymentsById = async (req, res) => {
 export const getStudentAttendanceById = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const cacheKey = `student:attendance:${studentId}`;
+    const userIds = getUserIds(req);
+    const tenantScope = String(req.user?.institute?._id || req.user?.institute || req.user?._id || "anon");
+    const cacheKey = `student:attendance:${tenantScope}:${studentId}`;
     const isRefresh = req.query.refresh === "true" || req.query.nocache === "true" || req.query.skipCache === "true";
     if (!isRefresh) {
       const cachedData = await getCache(cacheKey);
@@ -707,14 +706,8 @@ export const getStudentAttendanceById = async (req, res) => {
       }
     }
 
-    const userIds = getUserIds(req);
-
-    let student = await Student.findOne({ _id: studentId, user: { $in: userIds } })
+    const student = await Student.findOne({ _id: studentId, user: { $in: userIds } })
       .select("_id attendanceRecords");
-
-    if (!student) {
-      student = await Student.findById(studentId).select("_id attendanceRecords");
-    }
 
     if (!student) {
       return res.status(404).json({ message: "Student not found" });
@@ -745,7 +738,10 @@ export const getStudentAttendanceById = async (req, res) => {
 export const getStudentById = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const cacheKey = `student:profile:${studentId}`;
+    const ownerId = (req.user.role === "teacher" || isReceptionist(req.user))
+      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
+      : (req.user.institute?._id || req.user.institute || req.user._id);
+    const cacheKey = `student:profile:${ownerId}:${req.user._id}:${studentId}`;
     const isRefresh = req.query.refresh === "true" || req.query.nocache === "true" || req.query.skipCache === "true";
     if (!isRefresh) {
       const cachedData = await getCache(cacheKey);
@@ -753,10 +749,6 @@ export const getStudentById = async (req, res) => {
         return res.json(cachedData);
       }
     }
-
-    const ownerId = (req.user.role === "teacher" || isReceptionist(req.user))
-      ? (req.user.institute?.adminUser || req.user.institute?._id || req.user.institute) 
-      : (req.user.institute?._id || req.user.institute || req.user._id);
     const query = { _id: studentId, user: ownerId };
 
     if (isHiredTeacher(req.user)) {

@@ -1,4 +1,4 @@
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
@@ -1159,7 +1159,7 @@ export const sendLoginOtp = async (req, res) => {
         isNewUser,
         purpose: "unified_login_otp",
       },
-      process.env.JWT_SECRET || "classtech_secret_key_jwt_2026",
+      process.env.JWT_SECRET,
       { expiresIn: "10m" }
     );
 
@@ -1204,7 +1204,7 @@ export const verifyLoginOtp = async (req, res) => {
 
     let decoded;
     try {
-      decoded = jwt.verify(otpToken, process.env.JWT_SECRET || "classtech_secret_key_jwt_2026");
+      decoded = jwt.verify(otpToken, process.env.JWT_SECRET);
     } catch (err) {
       return res.status(400).json({
         success: false,

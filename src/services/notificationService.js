@@ -1,7 +1,7 @@
 import Notification from "../models/Notification.js";
 import Student from "../models/Student.js";
 import User from "../models/User.js";
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import { sendFcmPushNotification } from "./fcmService.js";
 import { parseFcmTokens } from "../utils/fcmTokenHelper.js";
 

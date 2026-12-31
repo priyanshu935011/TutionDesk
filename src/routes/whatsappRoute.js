@@ -1,5 +1,6 @@
 import express from "express";
 import protect from "../middleware/authMiddleware.js";
+import requireInstituteStaff from "../middleware/instituteStaffMiddleware.js";
 import Institute from "../models/Institute.js";
 import { getSessionStatus, initializeSession, logoutSession, sendMessage } from "../services/whatsappService.js";
 import { getCache, setCache, clearCachePattern } from "../utils/cache.js";
@@ -35,7 +36,7 @@ router.post("/webhook", (req, res) => {
   return res.sendStatus(200);
 });
 
-router.use(protect);
+router.use(protect, requireInstituteStaff);
 
 const getInstId = (req) => {
   const rawInst = req.user?.institute;

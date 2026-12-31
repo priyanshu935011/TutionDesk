@@ -1,4 +1,4 @@
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import SystemSetting from "../models/SystemSetting.js";
 import { getInstituteWalletBalance, getInstituteMessageCharge, getSupabaseInstituteRow } from "../services/whatsappService.js";
 import { supabase, updateInstituteWalletBalanceMetadata, updateInstituteAiWalletBalanceMetadata, readInstitutesMetadata, writeInstitutesMetadata } from "../utils/supabaseModel.js";

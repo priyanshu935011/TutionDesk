@@ -10,8 +10,26 @@ import { contactLimiter } from "../middleware/rateLimiter.js";
 import { getPublicTodayTheme } from "../controllers/themeCalendarController.js";
 import { getPublicPaymentOrder, verifyPublicPaymentOrder } from "../controllers/paymentController.js";
 import { getPublicDpdpNotice } from "../controllers/privacyController.js";
+import { getCache, setCache } from "../utils/cache.js";
 
-const upload = multer({ storage: multer.memoryStorage() });
+const ALLOWED_PUBLIC_UPLOAD_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_PUBLIC_UPLOAD_MIMES.has(file.mimetype)) {
+      return cb(null, true);
+    }
+    return cb(new Error("Unsupported file type. Only images and PDFs are allowed."));
+  },
+});
 
 const router = express.Router();
 
@@ -25,11 +43,18 @@ router.get("/website/:slug", async (req, res) => {
 
     const sanitizedSlug = rawSlug.toLowerCase().trim();
 
-    // Query institute by websiteConfig.slug or name match
-    const institutes = await Institute.find({});
-    const institute = institutes.find(
-      (inst) => inst.websiteConfig?.slug?.toLowerCase() === sanitizedSlug || inst.name.toLowerCase().replace(/[^a-z0-9-]/g, "-") === sanitizedSlug
-    );
+    // Query institute by slug with Redis cache (avoids repeated full-table scans)
+    const slugCacheKey = `public:website:slug:${sanitizedSlug}`;
+    let institute = await getCache(slugCacheKey);
+    if (!institute) {
+      const institutes = await Institute.find({});
+      institute = institutes.find(
+        (inst) => inst.websiteConfig?.slug?.toLowerCase() === sanitizedSlug || inst.name.toLowerCase().replace(/[^a-z0-9-]/g, "-") === sanitizedSlug
+      );
+      if (institute) {
+        await setCache(slugCacheKey, institute, 300).catch(() => {});
+      }
+    }
 
     if (!institute) {
       return res.status(404).json({ message: "Tuition website not found." });
@@ -78,7 +103,7 @@ router.get("/website/:slug", async (req, res) => {
 router.get("/lead-forms/short/:shortId", getPublicLeadFormByShortId);
 router.get("/lead-forms/:id", getPublicLeadForm);
 router.post("/lead-forms/:id/submit", submitPublicLead);
-router.post("/website/upload", upload.single("file"), uploadLeadFile);
+router.post("/website/upload", contactLimiter, upload.single("file"), uploadLeadFile);
 
 // Public custom pages routes
 router.get("/pages", getPublicPages);

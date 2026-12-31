@@ -12,6 +12,7 @@ import {
   deleteLeadForm,
 } from "../controllers/leadController.js";
 import protect from "../middleware/authMiddleware.js";
+import requireInstituteStaff from "../middleware/instituteStaffMiddleware.js";
 import { isReceptionist, isReceptionistFeatureAllowed, isHiredTeacher } from "../utils/staffPermissionHelper.js";
 
 const router = express.Router();
@@ -43,7 +44,7 @@ const requireInstituteAdminOnly = (req, res, next) => {
 router.post("/submit", submitLead);
 
 // Protected endpoints for dashboard lead management
-router.use(protect);
+router.use(protect, requireInstituteStaff);
 router.use(requireLeadAccess);
 
 router.get("/", getLeads);

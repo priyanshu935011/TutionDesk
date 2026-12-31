@@ -1,4 +1,4 @@
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import PushNotificationLog from "../models/PushNotificationLog.js";
 import Student from "../models/Student.js";
 import User from "../models/User.js";

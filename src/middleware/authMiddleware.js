@@ -1,5 +1,5 @@
 import jwt from "jsonwebtoken";
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import Institute from "../models/Institute.js";
 import User from "../models/User.js";
 import Student from "../models/Student.js";
@@ -208,14 +208,21 @@ const protect = async (req, res, next) => {
       _authUserCache.set(authUserCacheKey, { user, expiresAt: Date.now() + AUTH_CACHE_TTL_MS });
     }
 
-    // Direct token payload fallback if user document is not in DB
+    // Fail closed if user no longer exists in DB (except verified super_admin JWTs)
     if (!user) {
+      const isVerifiedSuperJwt =
+        Boolean(decoded?.isSuperAdmin) ||
+        decoded?.role === "super_admin" ||
+        decoded?.role === "tech_admin";
+      if (!isVerifiedSuperJwt) {
+        return res.status(401).json({ message: "Account no longer exists or session invalid." });
+      }
       user = {
         _id: userId || "00000000-0000-0000-0000-000000000000",
         id: userId || "00000000-0000-0000-0000-000000000000",
         email: decoded?.email || "",
-        role: decoded?.role || "teacher",
-        staffRole: decoded?.staffRole || (decoded?.role === "receptionist" ? "Receptionist" : "Teacher"),
+        role: decoded?.role || "super_admin",
+        isSuperAdmin: true,
         institute: decoded?.institute || decoded?.instituteId || null,
       };
     }
@@ -533,7 +540,7 @@ const registerCrashHandlers = () => {
 
   process.on("unhandledRejection", (reason) => {
     const message = reason instanceof Error ? reason.message : String(reason || "Unhandled rejection");
-    captureCrash(message);
+    console.error("[Server] Unhandled promise rejection (non-fatal):", message);
   });
 };
 

@@ -29,7 +29,12 @@ import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { sendOTPEmail } from "../utils/mailer.js";
 import { clearCachePattern } from "../utils/cache.js";
 
-const JWT_SECRET = process.env.JWT_SECRET || "classtech_secret_key_jwt_2026";
+const getRequiredJwtSecret = () => {
+  const s = process.env.JWT_SECRET;
+  if (!s) throw new Error("JWT_SECRET environment variable is not configured");
+  return s;
+};
+const JWT_SECRET = process.env.JWT_SECRET;
 
 // ============================================================================
 // 1. DIRECT STUDENT OTP REGISTRATION & LOGIN (Without Institute Code)

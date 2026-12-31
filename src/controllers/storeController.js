@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import axios from "axios";
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import Product from "../models/Product.js";
 import StudentPass from "../models/StudentPass.js";
 import { verifyJwtToken } from "../utils/jwtHelper.js";

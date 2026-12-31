@@ -1,4 +1,4 @@
-import mongoose from "mongoose";
+import mongoose from "../utils/idValidator.js";
 import bcrypt from "bcryptjs";
 import { Readable } from "stream";
 import { calculatePendingAmount } from "../utils/feeHelper.js";

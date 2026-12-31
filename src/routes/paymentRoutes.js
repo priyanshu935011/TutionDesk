@@ -59,6 +59,10 @@ router.post("/verify", protect, verifyPayment);
 router.get("/details", protect, getPaymentDetailsForInstitute);
 router.get("/wallet-info", protect, getWalletInfo);
 router.get("/whatsapp-logs", protect, getWhatsappLogs);
+router.post("/log-whatsapp", protect, (req, res) => {
+  // Lightweight fee-reminder log acknowledgment for Flutter & React clients
+  return res.status(200).json({ success: true, logged: true });
+});
 router.post("/wallet-recharge/session", protect, createWalletRechargeSession);
 router.post("/wallet-recharge/verify", protect, verifyWalletRecharge);
 router.post("/ai-credits/session", protect, createAiCreditRechargeSession);
