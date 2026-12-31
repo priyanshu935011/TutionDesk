@@ -273,11 +273,21 @@ function isPremiumPackageDoc(pkg) {
   );
 }
 
+function sortPremiumPackagesMonthlyFirst(list = []) {
+  const rank = (p) => {
+    const c = String(p?.billingCycle || p?.billing_cycle || "monthly").toLowerCase();
+    return c === "monthly" ? 1 : c === "quarterly" ? 2 : c === "yearly" ? 3 : 4;
+  };
+  return [...list].sort(
+    (a, b) => rank(a) - rank(b) || (Number(a?.priority || 99) - Number(b?.priority || 99))
+  );
+}
+
 async function findActivePremiumPackage() {
   try {
     await ensureDefaultPackages();
     const allPkgs = await StudentPackage.find();
-    const list = Array.isArray(allPkgs) ? allPkgs : [];
+    const list = sortPremiumPackagesMonthlyFirst(Array.isArray(allPkgs) ? allPkgs : []);
     return (
       list.find((p) => isPremiumPackageDoc(p) && p.isActive !== false && p.is_active !== false) ||
       list.find((p) => isPremiumPackageDoc(p)) ||
@@ -321,14 +331,15 @@ export async function getStudentActiveQuotaConfig(studentId, extraIds = []) {
       const allPkgs = await StudentPackage.find();
       const list = Array.isArray(allPkgs) ? allPkgs : [];
       if (isPremium) {
+        const sortedList = sortPremiumPackagesMonthlyFirst(list);
         activePkg =
-          list.find(
+          sortedList.find(
             (p) =>
               (String(p.tier || "").toLowerCase() === "premium" ||
                 String(p.slug || "").toLowerCase().includes("premium")) &&
               p.isActive !== false
           ) ||
-          list.find(
+          sortedList.find(
             (p) =>
               String(p.tier || "").toLowerCase() === "premium" ||
               String(p.slug || "").toLowerCase().includes("premium")
@@ -672,13 +683,22 @@ export async function getOrCreateStudentEntitlement(
         entitlement.activePackage = premPkg;
       }
     }
-  } else if (!isPremiumPackageDoc(entitlement.activePackage)) {
-    // Already marked premium, but activePackage still points to Free package -> upgrade it
-    const premPkg = await findActivePremiumPackage();
-    if (premPkg) {
-      entitlement.activePackage = premPkg._id || premPkg.id || premPkg;
-      await entitlement.save().catch(() => {});
-      entitlement.activePackage = premPkg;
+  } else {
+    // Already marked premium: resolve activePackage if it's a raw ID string (supabaseModel doesn't always populate)
+    let resolvedPkg = entitlement.activePackage;
+    if (resolvedPkg && typeof resolvedPkg !== "object") {
+      resolvedPkg = await StudentPackage.findById(String(resolvedPkg)).catch(() => null);
+    }
+    if (isPremiumPackageDoc(resolvedPkg)) {
+      entitlement.activePackage = resolvedPkg;
+    } else {
+      // ActivePackage still points to Free package or is missing -> upgrade it (preferring monthly default)
+      const premPkg = await findActivePremiumPackage();
+      if (premPkg) {
+        entitlement.activePackage = premPkg._id || premPkg.id || premPkg;
+        await entitlement.save().catch(() => {});
+        entitlement.activePackage = premPkg;
+      }
     }
   }
 

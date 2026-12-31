@@ -914,6 +914,10 @@ export const getPremiumPackageDetails = async (req, res) => {
     const altUserId = req.user?.id && String(req.user.id) !== String(studentId) ? String(req.user.id) : null;
     let isCurrentStudentPremium = false;
     let studentQuota = null;
+    let activePackageId = null;
+    let activeBillingCycle = null;
+    let activePackageTitle = null;
+    let packageExpiresAt = null;
     if (studentId) {
       try {
         const ent = await getOrCreateStudentEntitlement(studentId);
@@ -929,6 +933,19 @@ export const getPremiumPackageDetails = async (req, res) => {
           (ent?.tier || "").toLowerCase() === "premium" ||
           (altEnt?.tier || "").toLowerCase() === "premium" ||
           stuTier === "premium";
+        if (isCurrentStudentPremium) {
+          const activeEnt = (ent?.tier || "").toLowerCase() === "premium" ? ent : altEnt || ent;
+          let activePkgDoc = activeEnt?.activePackage || null;
+          if (activePkgDoc && typeof activePkgDoc !== "object") {
+            activePkgDoc = allPackages.find((p) => String(p._id || p.id) === String(activePkgDoc)) || null;
+          }
+          if (activePkgDoc) {
+            activePackageId = String(activePkgDoc._id || activePkgDoc.id);
+            activeBillingCycle = String(activePkgDoc.billingCycle || activePkgDoc.billing_cycle || "monthly").toLowerCase();
+            activePackageTitle = activePkgDoc.title || activePkgDoc.name || "ClassTech Premium";
+          }
+          packageExpiresAt = activeEnt?.packageExpiresAt || activeEnt?.package_expires_at || null;
+        }
         if (student) {
           studentQuota = {
             limit: student.flashcards_limit ?? (isCurrentStudentPremium ? premiumLimit : freeLimit),
@@ -1004,6 +1021,10 @@ export const getPremiumPackageDetails = async (req, res) => {
         faqs,
         freeLimit,
         isCurrentStudentPremium,
+        activePackageId,
+        activeBillingCycle,
+        activePackageTitle,
+        packageExpiresAt,
         studentQuota,
       },
     });
@@ -1266,8 +1287,14 @@ export const createPackageOrder = async (req, res) => {
       pkg = await StudentPackage.findById(packageId);
     }
     if (!pkg) {
-      const pkgs = await StudentPackage.find({ isActive: true });
-      pkg = pkgs.find((p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium")) || pkgs[0];
+      const pkgs = (await StudentPackage.find({ isActive: true })) || [];
+      const premiumPkgs = pkgs
+        .filter((p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium"))
+        .sort((a, b) => {
+          const rank = (c) => (String(c || "monthly").toLowerCase() === "monthly" ? 1 : 2);
+          return rank(a.billingCycle || a.billing_cycle) - rank(b.billingCycle || b.billing_cycle);
+        });
+      pkg = premiumPkgs[0] || pkgs[0];
     }
     if (!pkg) return res.status(404).json({ success: false, message: "Package not found." });
 
@@ -1351,18 +1378,22 @@ export const createPackageOrder = async (req, res) => {
       });
     }
 
+    const cycleForPayment = String(pkg.billingCycle || pkg.billing_cycle || "monthly").toLowerCase();
     // Cashfree / Gateway Order Record
     await CashfreePayment.create({
       orderId: cfOrderId,
       cfOrderId,
+      plan: cycleForPayment,
+      type: "student_premium",
       amount: finalAmount,
       currency: "INR",
       purpose: `ClassTech Premium: ${pkg.title || pkg.name || "Subscription"}`,
       status: "PENDING",
-      student: studentId,
+      studentId,
       metadata: {
         packageId: String(pkg._id || pkg.id),
         packageName: pkg.title || pkg.name,
+        billingCycle: cycleForPayment,
         tier: pkg.tier || "premium",
         baseAmount,
         welcomeDiscountPercent: appliedWelcomeDiscountPercent,
@@ -1393,13 +1424,27 @@ export const verifyAndUnlockPackage = async (req, res) => {
     const { orderId, cfOrderId, packageId } = req.body;
     const targetOrderId = cfOrderId || orderId;
 
+    let paymentRecord = null;
+    if (targetOrderId) {
+      paymentRecord = await CashfreePayment.findOne({
+        $or: [{ orderId: targetOrderId }, { cfOrderId: targetOrderId }],
+      }).catch(() => null);
+    }
+
+    const authoritativePackageId = paymentRecord?.metadata?.packageId || packageId;
     let pkg = null;
-    if (packageId) {
-      pkg = await StudentPackage.findById(packageId);
+    if (authoritativePackageId) {
+      pkg = await StudentPackage.findById(authoritativePackageId);
     }
     if (!pkg) {
-      const pkgs = await StudentPackage.find({ isActive: true });
-      pkg = pkgs.find((p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium")) || pkgs[0];
+      const pkgs = (await StudentPackage.find({ isActive: true })) || [];
+      const premiumPkgs = pkgs
+        .filter((p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium"))
+        .sort((a, b) => {
+          const rank = (c) => (String(c || "monthly").toLowerCase() === "monthly" ? 1 : 2);
+          return rank(a.billingCycle || a.billing_cycle) - rank(b.billingCycle || b.billing_cycle);
+        });
+      pkg = premiumPkgs[0] || pkgs[0];
     }
     if (!pkg) return res.status(404).json({ success: false, message: "Package not found." });
 
@@ -1407,14 +1452,9 @@ export const verifyAndUnlockPackage = async (req, res) => {
 
     // If order is paid or free
     let isPaid = finalAmount <= 0;
-    let paymentRecord = null;
 
     if (!isPaid && targetOrderId) {
-      paymentRecord = await CashfreePayment.findOne({
-        $or: [{ orderId: targetOrderId }, { cfOrderId: targetOrderId }],
-      });
-
-      if (paymentRecord && paymentRecord.status === "SUCCESS") {
+      if (paymentRecord && String(paymentRecord.status || "").toUpperCase() === "SUCCESS") {
         isPaid = true;
       } else {
         const config = await getCashfreeConfig();

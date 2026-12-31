@@ -553,10 +553,17 @@ export const grantAdminStudentSubscription = async (req, res) => {
       });
       await invalidateStudentPassCaches(sId);
     } else {
-      // Find Premium package
-      let premiumPkg = await StudentPackage.findOne({
-        $or: [{ tier: "premium" }, { slug: "classtech-premium" }],
-      });
+      // Find matching Premium package (monthly for <=180 days, yearly for >180 days)
+      const allPremPkgs = (await StudentPackage.find({})) || [];
+      const premList = allPremPkgs.filter(
+        (p) => String(p.tier || "").toLowerCase() === "premium" || String(p.slug || "").toLowerCase().includes("premium")
+      );
+      const preferredCycle = days > 180 ? "yearly" : "monthly";
+      let premiumPkg =
+        premList.find((p) => String(p.billingCycle || p.billing_cycle || "").toLowerCase() === preferredCycle) ||
+        premList.find((p) => String(p.billingCycle || p.billing_cycle || "").toLowerCase() === "monthly") ||
+        premList[0] ||
+        null;
 
       // Find or create entitlement
       let ent = await StudentEntitlement.findOne({ studentId: sId });

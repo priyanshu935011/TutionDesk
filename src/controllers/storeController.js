@@ -2056,11 +2056,15 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
         .select("id, title, product_type, notes_type, notes_pdf_url, digital_file_url, topic, subject, category")
         .eq("status", "active")
         .neq("product_type", "bundle")
-        .ilike("category", goal)
+        .ilike("category", `%${goal}%`)
         .ilike("subject", subject)
         .range(from, from + 999);
       if (error || !data || data.length === 0) break;
-      allChildProducts.push(...data);
+      for (const row of data) {
+        if (productMatchesCategory(row.category, goal)) {
+          allChildProducts.push(row);
+        }
+      }
       if (data.length < 1000) break;
       from += 1000;
     }
@@ -2073,7 +2077,7 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
       const { data: existingNotes } = await supabase
         .from("notes")
         .select("file_url")
-        .contains("students", [String(studentId)]);
+        .contains("student_ids", [String(studentId)]);
       for (const n of existingNotes || []) {
         if (n?.file_url) existingUrls.add(String(n.file_url).trim());
       }
@@ -2092,7 +2096,7 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
         subject: child.subject,
         topic: child.topic,
       };
-      const fcDeckId = resolveFlashcardTemplateDeckId(mappedChild);
+      const fcDeckId = extractFlashcardDeckId(mappedChild);
       if (fcDeckId) {
         flashcardJobs.push({
           templateDeckId: fcDeckId,
@@ -2114,11 +2118,9 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
           created_by: createdBy || studentId,
           title: child.title || "Bundle Notes",
           file_url: unlockedUrl.trim(),
-          file_public_id: `${publicIdPrefix}_${order.orderNumber}`,
+          pdf_public_id: `${publicIdPrefix}_${order.orderNumber}`,
           target_type: "student",
-          students: [String(studentId)],
-          category: "Store Notes",
-          type: resolvedType,
+          student_ids: [String(studentId)],
           notes_type: resolvedType,
           subject: child.subject || subject,
           topic: child.topic || "",
@@ -2133,6 +2135,7 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
       try {
         const { error: insErr } = await supabase.from("notes").insert(chunk);
         if (insErr) {
+          console.warn("[StoreBundleUnlock] bulk notes insert error, falling back:", insErr.message);
           // Fallback to Note.create per row if schema differs slightly
           for (const row of chunk) {
             await Note.create({
@@ -2140,11 +2143,9 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
               createdBy: row.created_by,
               title: row.title,
               pdfUrl: row.file_url,
-              pdfPublicId: row.file_public_id,
+              pdfPublicId: row.pdf_public_id,
               targetType: "student",
               students: [studentId],
-              category: "Store Notes",
-              type: row.type,
               notesType: row.notes_type,
               subject: row.subject,
               topic: row.topic,
@@ -2233,6 +2234,7 @@ export const storeCheckout = async (req, res) => {
         subject: product.subject || "",
         topic: product.topic || "",
         digitalFileUrl: product.digitalFileUrl || "",
+        category: product.category || "",
         bundleItems: product.bundleItems || [],
       });
     }
@@ -2340,16 +2342,18 @@ export const storeCheckout = async (req, res) => {
         });
       }
 
-      // Invalidate student caches so notes and tests update instantly
+      // Invalidate student caches so notes, tests, and flashcards update instantly
       try {
         const sId = String(order.studentId || studentId || "");
         if (sId) {
           await deleteCache(`student:test_series:${sId}`);
           await deleteCache(`student:notes:${sId}`);
+          await deleteCache(`student:flashcards:dashboard:${sId}`);
           await deleteCache(`student:purchased_product_ids:${sId}`);
         }
         await clearCachePattern(`student:test_series:*`);
         await clearCachePattern(`student:notes:*`);
+        await clearCachePattern(`student:flashcards:dashboard:*`);
         await clearCachePattern(`student:purchased_product_ids:*`);
       } catch (_) {}
 
@@ -2594,16 +2598,18 @@ export const verifyStorePayment = async (req, res) => {
       order.fulfillmentStatus = hasOffline ? "processing" : "fulfilled";
       await order.save();
 
-      // Invalidate student caches so notes and tests update instantly
+      // Invalidate student caches so notes, tests, and flashcards update instantly
       try {
         const sId = String(order.studentId || studentId || "");
         if (sId) {
           await deleteCache(`student:test_series:${sId}`);
           await deleteCache(`student:notes:${sId}`);
+          await deleteCache(`student:flashcards:dashboard:${sId}`);
           await deleteCache(`student:purchased_product_ids:${sId}`);
         }
         await clearCachePattern(`student:test_series:*`);
         await clearCachePattern(`student:notes:*`);
+        await clearCachePattern(`student:flashcards:dashboard:*`);
         await clearCachePattern(`student:purchased_product_ids:*`);
       } catch (_) {}
 
@@ -2797,6 +2803,7 @@ export const claimProductWithPass = async (req, res) => {
       notesType: product.notesType || product.notes_type || "Chapter Notes",
       subject: product.subject || "",
       topic: product.topic || "",
+      category: product.category || "",
       digitalFileUrl: product.digitalFileUrl || "",
       bundleItems: product.bundleItems || [],
     };
@@ -2902,16 +2909,18 @@ export const claimProductWithPass = async (req, res) => {
       }
     } catch (_) {}
 
-    // Invalidate caches so tests & notes lists update immediately
+    // Invalidate caches so tests, notes, and flashcards lists update immediately
     try {
       const sId = String(student._id || student.id || "");
       if (sId) {
         await deleteCache(`student:test_series:${sId}`);
         await deleteCache(`student:notes:${sId}`);
+        await deleteCache(`student:flashcards:dashboard:${sId}`);
         await deleteCache(`student:purchased_product_ids:${sId}`);
       }
       await clearCachePattern(`student:test_series:*`);
       await clearCachePattern(`student:notes:*`);
+      await clearCachePattern(`student:flashcards:dashboard:*`);
       await clearCachePattern(`student:purchased_product_ids:*`);
     } catch (_) {}
 
