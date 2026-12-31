@@ -1294,10 +1294,13 @@ export const getAdminStudents = async (req, res) => {
         const orClauses = [
           `name.ilike.%${safeSearch}%`,
           `phone.ilike.%${safeSearch}%`,
+          `parent_name.ilike.%${safeSearch}%`,
+          `parent_phone.ilike.%${safeSearch}%`,
           `email.ilike.%${safeSearch}%`,
           `enrollment_number.ilike.%${safeSearch}%`,
           `goal.ilike.%${safeSearch}%`,
           `target_goal.ilike.%${safeSearch}%`,
+          `target_exam.ilike.%${safeSearch}%`,
           `batch_name.ilike.%${safeSearch}%`,
         ];
         if (isUuid) {
@@ -1421,6 +1424,7 @@ export const getAdminStudents = async (req, res) => {
     }
 
     const total = Number(listRes.count ?? studentsWithDetails.length);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
     const instituteTotal = Number(instCountRes.count ?? 0);
     const directTotal = Number(directCountRes.count ?? 0);
     const hasMore = offset + rows.length < total;
@@ -1428,6 +1432,7 @@ export const getAdminStudents = async (req, res) => {
     return res.json({
       students: studentsWithDetails,
       total,
+      totalPages,
       instituteTotal,
       directTotal,
       page,
