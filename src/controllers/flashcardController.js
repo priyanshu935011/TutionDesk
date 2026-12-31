@@ -152,6 +152,13 @@ export const getStudySession = async (req, res) => {
       data,
     });
   } catch (error) {
+    if (error?.passLocked) {
+      return res.status(403).json({
+        success: false,
+        passLocked: true,
+        message: error.message || "Your ClassTech Pass has expired. Renew your pass to unlock this deck.",
+      });
+    }
     console.error("[Flashcards] getStudySession error:", error);
     return res.status(500).json({
       success: false,

@@ -2105,6 +2105,7 @@ async function unlockSubjectBundleResources({ item, order, studentId, createdBy,
           productTitle: child.title,
           subject: child.subject || subject,
           topic: child.topic || "",
+          unlockedViaPass: publicIdPrefix === "store_pass",
         });
         continue;
       }
@@ -2836,6 +2837,7 @@ export const claimProductWithPass = async (req, res) => {
         productTitle: product.title,
         subject: product.subject || "",
         topic: product.topic || "",
+        unlockedViaPass: true,
       });
     }
 

@@ -3,6 +3,7 @@ import { supabase } from "../utils/supabase.js";
 import { callGeminiRaw, extractJsonFromText } from "./aiService.js";
 import { autoIngestFromFlashcard } from "./mistakeBookService.js";
 import { getStudentActiveQuotaConfig, getPeriodUsage, incrementPeriodUsage } from "./studentEntitlementService.js";
+import { getStudentPassAccessState } from "./passAccessService.js";
 import fs from "fs";
 import path from "path";
 
@@ -584,10 +585,24 @@ export async function getDashboardOverview(userId, instituteId = null) {
     if (deckErr) throw deckErr;
     const rawDecks = deckRows || [];
 
+    const hasAnyPassDeck = rawDecks.some((d) => Boolean(d?.metadata?.unlockedViaPass));
+    let hasActivePass = true;
+    if (hasAnyPassDeck) {
+      try {
+        const passAccess = await getStudentPassAccessState([uid]);
+        hasActivePass = Boolean(passAccess?.hasActivePass);
+      } catch (_) {
+        hasActivePass = false;
+      }
+    }
+
     decks = rawDecks.map((d) => {
+      const isPassLocked = Boolean(d?.metadata?.unlockedViaPass) && !hasActivePass;
       const stats = computeDeckStatsFromProgress(d.total_cards, d.card_progress, nowIso, todayStartIso);
       totalCards += stats.total;
-      dueToday += stats.due;
+      if (!isPassLocked) {
+        dueToday += stats.due;
+      }
       masteredCards += stats.mastered;
       completedToday += stats.completedToday;
 
@@ -599,6 +614,8 @@ export async function getDashboardOverview(userId, instituteId = null) {
         mastered_cards: stats.mastered,
         due_cards: stats.due,
         mastery_percentage: masteryPct,
+        isPassLocked,
+        passExpired: isPassLocked,
       };
     });
   } catch (err) {
@@ -675,12 +692,22 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
 
       const { data: userDecks, error: udErr } = await supabase
         .from("flashcard_decks")
-        .select("id, title, subject, chapter, topic, source_deck_id, cards, card_progress")
+        .select("id, title, subject, chapter, topic, source_deck_id, cards, card_progress, metadata")
         .eq("user_id", uid)
         .order("updated_at", { ascending: false });
 
       if (udErr) throw udErr;
-      const decksList = userDecks || [];
+      let decksList = userDecks || [];
+      if (decksList.some((d) => Boolean(d?.metadata?.unlockedViaPass))) {
+        try {
+          const passAccess = await getStudentPassAccessState([uid]);
+          if (!passAccess?.hasActivePass) {
+            decksList = decksList.filter((d) => !d?.metadata?.unlockedViaPass);
+          }
+        } catch (_) {
+          decksList = decksList.filter((d) => !d?.metadata?.unlockedViaPass);
+        }
+      }
 
       // Batch-fetch catalog cards for any zero-copy store-unlocked decks in 1 query
       const sourceIds = [
@@ -755,6 +782,15 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
         .single();
 
       if (dErr) throw dErr;
+      if (dData?.metadata?.unlockedViaPass) {
+        const passAccess = await getStudentPassAccessState([uid]);
+        if (!passAccess?.hasActivePass) {
+          const lockErr = new Error("Your ClassTech Pass has expired. Renew your pass to unlock this flashcard deck.");
+          lockErr.passLocked = true;
+          lockErr.statusCode = 403;
+          throw lockErr;
+        }
+      }
       const { cards: _omitCards, card_progress: progMapRaw, ...deckMeta } = dData;
       deckInfo = deckMeta;
 
@@ -790,6 +826,7 @@ export async function getStudySessionCards(deckId, userId, filter = "all") {
         });
     }
   } catch (err) {
+    if (err?.passLocked) throw err;
     console.warn("[Flashcards] DB fetch cards failed, trying fallback:", err.message);
     const store = getFallbackStore();
 
@@ -1032,6 +1069,7 @@ export async function cloneStoreFlashcardDeckForStudent({
   productTitle = "",
   subject = "",
   topic = "",
+  unlockedViaPass = false,
 }) {
   if (!templateDeckId || !studentId) return null;
   const cleanTemplateId = String(templateDeckId).replace(/^flashcard_deck:/i, "").trim();
@@ -1056,22 +1094,41 @@ export async function cloneStoreFlashcardDeckForStudent({
     // 2. Deduplicate: check by source_deck_id first, then fallback by title
     const { data: existingByRef } = await supabase
       .from("flashcard_decks")
-      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards")
+      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards, metadata")
       .eq("user_id", uid)
       .eq("source_deck_id", cleanTemplateId)
       .maybeSingle();
 
-    if (existingByRef) return existingByRef;
+    if (existingByRef) {
+      // If previously claimed via Pass and now independently purchased, upgrade ownership permanently
+      if (!unlockedViaPass && existingByRef.metadata?.unlockedViaPass) {
+        await supabase
+          .from("flashcard_decks")
+          .update({ metadata: { ...(existingByRef.metadata || {}), unlockedViaPass: false } })
+          .eq("id", existingByRef.id)
+          .catch(() => {});
+      }
+      return existingByRef;
+    }
 
     const { data: existingByTitle } = await supabase
       .from("flashcard_decks")
-      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards")
+      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards, metadata")
       .eq("user_id", uid)
       .eq("source_type", "store_unlocked")
       .eq("title", deckTitle)
       .maybeSingle();
 
-    if (existingByTitle) return existingByTitle;
+    if (existingByTitle) {
+      if (!unlockedViaPass && existingByTitle.metadata?.unlockedViaPass) {
+        await supabase
+          .from("flashcard_decks")
+          .update({ metadata: { ...(existingByTitle.metadata || {}), unlockedViaPass: false } })
+          .eq("id", existingByTitle.id)
+          .catch(() => {});
+      }
+      return existingByTitle;
+    }
 
     // 3. Insert 1 lightweight zero-copy pointer row (cards: [], card_progress: {})
     const now = new Date().toISOString();
@@ -1096,10 +1153,14 @@ export async function cloneStoreFlashcardDeckForStudent({
         last_studied_at: null,
         cards: [],
         card_progress: {},
+        metadata: {
+          unlockedViaPass: Boolean(unlockedViaPass),
+          sourceProductType: "store",
+        },
         created_at: now,
         updated_at: now,
       })
-      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards")
+      .select("id, user_id, title, subject, chapter, topic, source_type, source_deck_id, total_cards, mastered_cards, due_cards, metadata")
       .single();
 
     if (insertDeckErr || !newDeck) {

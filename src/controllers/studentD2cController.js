@@ -920,7 +920,11 @@ export const getPremiumPackageDetails = async (req, res) => {
     let packageExpiresAt = null;
     if (studentId) {
       try {
-        const ent = await getOrCreateStudentEntitlement(studentId);
+        const ent = await getOrCreateStudentEntitlement(
+          studentId,
+          "independent_direct",
+          altUserId ? [altUserId] : []
+        );
         let altEnt = null;
         if (altUserId && (ent?.tier || "").toLowerCase() !== "premium") {
           altEnt = await StudentEntitlement.findOne({ studentId: altUserId }).catch(() => null);
@@ -928,11 +932,13 @@ export const getPremiumPackageDetails = async (req, res) => {
         const student =
           (await Student.findById(studentId).catch(() => null)) ||
           (altUserId ? await Student.findById(altUserId).catch(() => null) : null);
-        const stuTier = String(student?.plan_tier || student?.planTier || "").toLowerCase();
-        isCurrentStudentPremium =
-          (ent?.tier || "").toLowerCase() === "premium" ||
-          (altEnt?.tier || "").toLowerCase() === "premium" ||
-          stuTier === "premium";
+        const entIsActivePremium =
+          (ent?.tier || "").toLowerCase() === "premium" &&
+          (!ent?.packageExpiresAt || new Date(ent.packageExpiresAt) >= new Date());
+        const altIsActivePremium =
+          (altEnt?.tier || "").toLowerCase() === "premium" &&
+          (!altEnt?.packageExpiresAt || new Date(altEnt.packageExpiresAt) >= new Date());
+        isCurrentStudentPremium = entIsActivePremium || altIsActivePremium;
         if (isCurrentStudentPremium) {
           const activeEnt = (ent?.tier || "").toLowerCase() === "premium" ? ent : altEnt || ent;
           let activePkgDoc = activeEnt?.activePackage || null;

@@ -565,6 +565,52 @@ export async function addStudentPremiumFlashcards(studentId, overrideLimit = nul
   return { limit: updatedLimit ?? premiumLimit, added: premiumLimit, tier: "premium" };
 }
 
+async function downgradeStudentPlanToFree(candidateIds = [], freePackId = null) {
+  try {
+    const cleanIds = Array.from(
+      new Set(
+        (Array.isArray(candidateIds) ? candidateIds : [candidateIds])
+          .filter(Boolean)
+          .map((v) => String(v).trim())
+          .filter(Boolean)
+      )
+    );
+    if (cleanIds.length === 0) return;
+
+    const freeLimit = await getTierFlashcardLimit("free").catch(() => 25);
+    const { supabase } = await import("../utils/supabase.js");
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuidIds = cleanIds.filter((v) => uuidRegex.test(v));
+
+    if (supabase && uuidIds.length > 0) {
+      const orClauses = uuidIds.flatMap((uid) => [`id.eq.${uid}`, `user_id.eq.${uid}`]);
+      await supabase
+        .from("students")
+        .update({ plan_tier: "free", flashcards_limit: freeLimit })
+        .or(orClauses.join(","))
+        .catch(() => {});
+
+      await supabase
+        .from("student_entitlements")
+        .update({
+          tier: "free",
+          current_tier: "free",
+          active_package: freePackId || null,
+          package_expires_at: null,
+          tier_expires_at: null,
+        })
+        .in("student_id", cleanIds)
+        .catch(() => {});
+    }
+
+    const { clearCachePattern } = await import("../utils/cache.js");
+    await clearCachePattern("student:sync:").catch(() => {});
+    await clearCachePattern("student:dashboard:").catch(() => {});
+  } catch (err) {
+    console.warn("[studentEntitlementService] downgradeStudentPlanToFree warn:", err.message);
+  }
+}
+
 /**
  * Get or create a student's entitlement record
  */
@@ -603,17 +649,25 @@ export async function getOrCreateStudentEntitlement(
     }
   }
 
-  // Check if paid package expired
+  // Check if paid package expired — downgrade entitlement AND students.plan_tier cleanly
+  let justExpired = false;
   if (entitlement.packageExpiresAt && new Date(entitlement.packageExpiresAt) < new Date()) {
+    justExpired = true;
     entitlement.tier = "free";
     const freePack = await StudentPackage.findOne({ slug: "classtech-free" });
-    entitlement.activePackage = freePack?._id || null;
+    const freePackId = freePack?._id || freePack?.id || null;
+    entitlement.activePackage = freePackId;
     entitlement.packageExpiresAt = null;
-    await entitlement.save();
+    await entitlement.save().catch(() => {});
+    if (freePack) {
+      entitlement.activePackage = freePack;
+    }
+    await downgradeStudentPlanToFree(candidateIds, freePackId);
   }
 
   // Self-heal: check alternate entitlement IDs and students.plan_tier across all candidate IDs
-  if (String(entitlement.tier || "").toLowerCase() !== "premium") {
+  // Skip self-heal if this entitlement JUST expired (prevents stale plan_tier from re-upgrading to lifetime Premium)
+  if (!justExpired && String(entitlement.tier || "").toLowerCase() !== "premium") {
     let foundPremium = false;
     let foundPremiumPkg = null;
 
@@ -622,14 +676,21 @@ export async function getOrCreateStudentEntitlement(
       if (cid === String(studentId)) continue;
       try {
         const altEnt = await StudentEntitlement.findOne({ studentId: cid }).populate("activePackage");
-        if (
-          altEnt &&
-          String(altEnt.tier || "").toLowerCase() === "premium" &&
-          (!altEnt.packageExpiresAt || new Date(altEnt.packageExpiresAt) >= new Date())
-        ) {
+        if (altEnt && String(altEnt.tier || "").toLowerCase() === "premium") {
+          if (altEnt.packageExpiresAt && new Date(altEnt.packageExpiresAt) < new Date()) {
+            // Alternate entitlement also expired -> downgrade all records and do NOT self-heal
+            justExpired = true;
+            const freePack = await StudentPackage.findOne({ slug: "classtech-free" });
+            await downgradeStudentPlanToFree(candidateIds, freePack?._id || freePack?.id || null);
+            break;
+          }
           foundPremium = true;
-          if (isPremiumPackageDoc(altEnt.activePackage)) {
-            foundPremiumPkg = altEnt.activePackage;
+          let resolvedAltPkg = altEnt.activePackage;
+          if (resolvedAltPkg && typeof resolvedAltPkg !== "object") {
+            resolvedAltPkg = await StudentPackage.findById(String(resolvedAltPkg)).catch(() => null);
+          }
+          if (isPremiumPackageDoc(resolvedAltPkg)) {
+            foundPremiumPkg = resolvedAltPkg;
           }
           break;
         }
@@ -637,7 +698,7 @@ export async function getOrCreateStudentEntitlement(
     }
 
     // 2. Check students table directly in Supabase by id OR user_id
-    if (!foundPremium) {
+    if (!justExpired && !foundPremium) {
       try {
         const { supabase } = await import("../utils/supabase.js");
         const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -656,7 +717,7 @@ export async function getOrCreateStudentEntitlement(
     }
 
     // 3. Fallback Student model lookup
-    if (!foundPremium) {
+    if (!justExpired && !foundPremium) {
       try {
         const Student = (await import("../models/Student.js")).default;
         for (const cid of candidateIds) {

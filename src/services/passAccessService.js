@@ -309,10 +309,12 @@ export const invalidateStudentPassCaches = async (studentId) => {
     if (sId) {
       await deleteCache(`student:test_series:${sId}`);
       await deleteCache(`student:notes:${sId}`);
+      await deleteCache(`student:flashcards:dashboard:${sId}`);
       await deleteCache(`student:purchased_product_ids:${sId}`);
     }
     await clearCachePattern("student:test_series:*");
     await clearCachePattern("student:notes:*");
+    await clearCachePattern("student:flashcards:dashboard:*");
     await clearCachePattern("student:purchased_product_ids:*");
   } catch (err) {
     console.warn("[passAccessService] Cache invalidation error:", err.message);
