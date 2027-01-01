@@ -48,12 +48,15 @@ export const getBatches = async (req, res) => {
       }
       [batches, students] = await Promise.all([
         Batch.find(query).sort({ createdAt: -1 }).populate("teacher", "name email"),
-        Student.find({ user: { $in: userIds }, isArchived: { $ne: true } }),
+        Student.find({ user: { $in: userIds }, isArchived: { $ne: true } }).skipRecords(),
       ]);
     } else if (isHiredTeacher(req.user)) {
       const assignedIds = await getTeacherAssignedBatchIds(req.user, ownerId);
       const assignedSet = new Set(assignedIds.map((id) => String(id).toLowerCase().trim()));
-      const allInstBatches = await Batch.find({ user: { $in: userIds } }).sort({ createdAt: -1 }).populate("teacher", "name email");
+      const [allInstBatches, instStudents] = await Promise.all([
+        Batch.find({ user: { $in: userIds } }).sort({ createdAt: -1 }).populate("teacher", "name email"),
+        Student.find({ user: { $in: userIds }, isArchived: { $ne: true } }).skipRecords(),
+      ]);
 
       batches = allInstBatches.filter((b) => {
         const bId = String(b._id || b.id || "").toLowerCase().trim();
@@ -73,14 +76,14 @@ export const getBatches = async (req, res) => {
         batches = batches.filter((b) => b.status === req.query.status);
       }
 
-      students = await Student.find({ user: { $in: userIds }, isArchived: { $ne: true } });
+      students = instStudents;
     } else {
       if (req.query.status) {
         query.status = req.query.status;
       }
       [batches, students] = await Promise.all([
         Batch.find(query).sort({ createdAt: -1 }).populate("teacher", "name email"),
-        Student.find({ user: { $in: userIds }, isArchived: { $ne: true } }),
+        Student.find({ user: { $in: userIds }, isArchived: { $ne: true } }).skipRecords(),
       ]);
     }
 

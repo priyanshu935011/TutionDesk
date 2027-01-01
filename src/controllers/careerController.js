@@ -52,7 +52,11 @@ function getAllUserIdsFromReq(req) {
 // Helper to get student's quota and entitlement status
 async function getStudentCareerQuota(userId, extraIds = []) {
   try {
-    const entitlement = await getOrCreateStudentEntitlement(userId, "independent_direct", extraIds);
+    const [entitlement, attemptsCount, counsellorUsed] = await Promise.all([
+      getOrCreateStudentEntitlement(userId, "independent_direct", extraIds),
+      getAssessmentAttemptsCount(userId),
+      getMonthlyCareerUsage(userId, "ai_counsellor"),
+    ]);
     const isPremium = (entitlement?.tier || "").toLowerCase() === "premium";
     const pkg = entitlement?.activePackage || {};
     const quotas = pkg.quotas || {};
@@ -60,12 +64,10 @@ async function getStudentCareerQuota(userId, extraIds = []) {
       ? -1
       : Number(quotas.careerAssessmentAttemptsLimit ?? 1);
 
-    const attemptsCount = await getAssessmentAttemptsCount(userId);
     const canTakeAssessment =
       isPremium || attemptsLimit === -1 || attemptsCount < attemptsLimit;
 
     const counsellorLimit = isPremium ? -1 : 3;
-    const counsellorUsed = await getMonthlyCareerUsage(userId, "ai_counsellor");
     const counsellorRemaining = isPremium
       ? 9999
       : Math.max(0, counsellorLimit - counsellorUsed);
@@ -109,8 +111,10 @@ export const getAssessment = async (req, res) => {
   try {
     const userId = getUserIdFromReq(req);
     const extraIds = getAllUserIdsFromReq(req);
-    const assessment = await getStudentAssessment(userId);
-    const quota = await getStudentCareerQuota(userId, extraIds);
+    const [assessment, quota] = await Promise.all([
+      getStudentAssessment(userId),
+      getStudentCareerQuota(userId, extraIds),
+    ]);
 
     return res.json({
       success: true,

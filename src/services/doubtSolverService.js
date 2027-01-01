@@ -410,23 +410,36 @@ export async function getStudentDoubtHistory({
 }) {
   const uid = String(userId);
   let allDoubts = [];
+  let quota = null;
+
+  const listCols =
+    "id, user_id, institute_id, subject, chapter, topic, question_text, is_starred, saved_to_mistake_book, created_at, updated_at, solution_data";
 
   try {
     let query = supabase
       .from("student_doubts")
-      .select("*")
+      .select(listCols)
       .eq("user_id", uid)
-      .order("created_at", { ascending: false });
+      .order("created_at", { ascending: false })
+      .limit(250);
 
     if (instituteId) query = query.eq("institute_id", instituteId);
 
-    const { data, error } = await query;
+    const [{ data, error }, resolvedQuota] = await Promise.all([
+      query,
+      checkDailyDoubtQuota(uid).catch(() => null),
+    ]);
+    quota = resolvedQuota;
     if (!error && Array.isArray(data)) {
       allDoubts = data;
     }
   } catch (_) {
     const store = getFallbackStore();
     allDoubts = Object.values(store.doubts || {}).filter((d) => String(d.user_id) === uid);
+  }
+
+  if (!quota) {
+    quota = await checkDailyDoubtQuota(uid);
   }
 
   // Analytics
@@ -461,8 +474,6 @@ export async function getStudentDoubtHistory({
   const p = Math.max(1, Number(page) || 1);
   const lim = Math.max(1, Number(limit) || 30);
   const paginated = filtered.slice((p - 1) * lim, p * lim);
-
-  const quota = await checkDailyDoubtQuota(uid);
 
   return {
     analytics: {

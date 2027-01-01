@@ -37,16 +37,15 @@ export const getDashboard = async (req, res) => {
       institute?.id,
     ].filter(Boolean).map(id => String(id).trim())));
 
-    const allBatches = await Batch.find({ user: { $in: userIds } }).select("_id status");
+    const studentQuery = { user: { $in: userIds }, isArchived: { $ne: true } };
+
+    const [allBatches, rawStudents] = await Promise.all([
+      Batch.find({ user: { $in: userIds } }).select("_id status"),
+      Student.find(studentQuery).populate("batch", "name"),
+    ]);
     const activeBatches = allBatches.filter((b) => b.status !== "archived");
     const activeBatchIds = new Set(activeBatches.map((b) => String(b._id)));
     const activeBatchCount = activeBatches.length;
-
-    const studentQuery = { user: { $in: userIds }, isArchived: { $ne: true } };
-
-    const [rawStudents] = await Promise.all([
-      Student.find(studentQuery).populate("batch", "name"),
-    ]);
 
     const students = rawStudents.filter((student) => {
       if (student.isArchived === true || student.is_archived === true || String(student.isArchived) === "true" || String(student.is_archived) === "true") return false;

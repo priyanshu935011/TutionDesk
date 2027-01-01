@@ -1107,15 +1107,7 @@ export const getTestSeriesList = async (req, res) => {
 
     // Query global tests (only institute's added/allowed tests — full catalog is browsed via Library tab)
     let globalTests = [];
-    if (globalTestCondition) {
-      const globalQuery = { ...globalTestCondition };
-      if (folder) globalQuery.folder = folder;
-      if (category && category !== "All") globalQuery.category = category;
-      if (search) globalQuery.title = { $regex: search, $options: "i" };
-      globalTests = await TestSeries.find(globalQuery).sort({ createdAt: -1 });
-    }
-
-    // Query custom tests for this institute or created by this teacher
+    // Parallelize globalTests, customTests, hired teachers, and (for hired teacher) batches
     const customQuery = {
       $or: [
         { institute: instStr },
@@ -1132,7 +1124,27 @@ export const getTestSeriesList = async (req, res) => {
     if (category && category !== "All") customQuery.category = category;
     if (search) customQuery.title = { $regex: search, $options: "i" };
 
-    const customTests = await TestSeries.find(customQuery).sort({ createdAt: -1 });
+    const globalQuery = globalTestCondition ? { ...globalTestCondition } : null;
+    if (globalQuery) {
+      if (folder) globalQuery.folder = folder;
+      if (category && category !== "All") globalQuery.category = category;
+      if (search) globalQuery.title = { $regex: search, $options: "i" };
+    }
+
+    const listSelect =
+      "title description category subject topic folder folderPath durationMinutes totalMarks passingMarks isGlobal isPublished institute institute_id createdBy created_by createdAt updatedAt questionsCount questions";
+
+    const [fetchedGlobalTests, customTests, teachersList, allInstBatches] = await Promise.all([
+      globalQuery ? TestSeries.find(globalQuery).select(listSelect).sort({ createdAt: -1 }) : Promise.resolve([]),
+      TestSeries.find(customQuery).select(listSelect).sort({ createdAt: -1 }),
+      instStr ? User.find({ institute: instStr, role: "teacher" }).select("name _id id").catch(() => []) : Promise.resolve([]),
+      req.user?.role === "teacher" && req.user.institute
+        ? Batch.find({ user: { $in: [instStr, req.user._id, req.user.id].filter(Boolean) } })
+            .select("_id status teacher teachers")
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    globalTests = fetchedGlobalTests || [];
 
     // Combine custom tests (top) and added/allowed global tests (deduplicated)
     const testMap = new Map();
@@ -1147,18 +1159,13 @@ export const getTestSeriesList = async (req, res) => {
     const tests = Array.from(testMap.values());
 
     let hiredTeacherMap = {};
-    if (instStr) {
-      try {
-        const teachers = await User.find({ institute: instStr, role: "teacher" }).select("name _id id");
-        for (const teacher of teachers) {
-          const tId = String(teacher._id || teacher.id);
-          const tUuid = toValidUUID(tId);
-          if (teacher.name) {
-            hiredTeacherMap[tId] = teacher.name;
-            if (tUuid) hiredTeacherMap[tUuid] = teacher.name;
-          }
-        }
-      } catch (_) {}
+    for (const teacher of teachersList || []) {
+      const tId = String(teacher._id || teacher.id);
+      const tUuid = toValidUUID(tId);
+      if (teacher.name) {
+        hiredTeacherMap[tId] = teacher.name;
+        if (tUuid) hiredTeacherMap[tUuid] = teacher.name;
+      }
     }
 
     const enrichedTests = tests.map((t) => {
@@ -1171,6 +1178,12 @@ export const getTestSeriesList = async (req, res) => {
         String(t.institute_id || t.institute) === instUuid ||
         String(t.created_by || t.createdBy) === userId ||
         String(t.created_by || t.createdBy) === userUuid;
+
+      tObj.questionsCount = Array.isArray(tObj.questions)
+        ? tObj.questions.length
+        : Number(tObj.questionsCount || tObj.questions_count || 0);
+      // Strip giant questions array from list responses (detail endpoint returns full questions)
+      delete tObj.questions;
 
       tObj.access = access
         ? {
@@ -1192,9 +1205,7 @@ export const getTestSeriesList = async (req, res) => {
     let finalTests = enrichedTests;
     if (req.user?.role === "teacher" && req.user.institute) {
       try {
-        const userIds = [instStr, req.user._id, req.user.id].filter(Boolean);
-        const allInstBatches = await Batch.find({ user: { $in: userIds } }).select("_id status teacher teachers");
-        const myActiveBatches = allInstBatches.filter((b) => isTeacherOfBatch(b, req.user));
+        const myActiveBatches = (allInstBatches || []).filter((b) => isTeacherOfBatch(b, req.user));
         const myBatchIds = new Set(myActiveBatches.map((b) => String(b._id || b.id)));
         finalTests = enrichedTests.filter((t) => {
           const creator = String(t.created_by || t.createdBy || "").trim();
@@ -1934,7 +1945,6 @@ export const getStudentTests = async (req, res) => {
               timeTakenSeconds: att.timeTakenSeconds || att.time_taken_seconds,
               submittedAt: att.submittedAt || att.submitted_at,
               hasAiAnalysis: Boolean(att.aiAnalysis || att.ai_analysis),
-              aiAnalysis: att.aiAnalysis || att.ai_analysis || null,
             }
           : null,
       };

@@ -1251,9 +1251,19 @@ export const getAdminTransactions = async (req, res) => {
   }
 };
 
+const getCachedStoreSettingsDoc = () =>
+  getOrSetSWR(
+    "store:settings:v1",
+    async () => {
+      const setting = await SystemSetting.findOne({ key: "store_settings" });
+      return setting ? { value: setting.value || {} } : { value: {} };
+    },
+    { ttlSeconds: 300, staleSeconds: 3600 }
+  );
+
 export const getStoreSettings = async (req, res) => {
   try {
-    const setting = await SystemSetting.findOne({ key: "store_settings" });
+    const setting = await getCachedStoreSettingsDoc();
     const defaults = {
       isStoreVisibleInDashboard: true,
       isStoreEnabled: true,
@@ -1410,6 +1420,7 @@ export const updateStoreSettings = async (req, res) => {
       setting.value = { ...setting.value, ...settings };
       await setting.save();
     }
+    await deleteCache("store:settings:v1").catch(() => {});
     res.json({ message: "Store settings updated successfully", settings: setting.value });
   } catch (err) {
     console.error("updateStoreSettings error:", err);
@@ -2683,7 +2694,11 @@ export const getStudentOrders = async (req, res) => {
 
 export const getClassTechPassDetails = async (req, res) => {
   try {
-    const setting = await SystemSetting.findOne({ key: "store_settings" });
+    const studentId = getStudentIdFromReq(req);
+    const [setting, activePass] = await Promise.all([
+      getCachedStoreSettingsDoc(),
+      getStudentActivePass(studentId),
+    ]);
     const passDefaults = {
       isEnabled: true,
       title: "ClassTech All-Access Pass",
@@ -2703,9 +2718,6 @@ export const getClassTechPassDetails = async (req, res) => {
 
     const savedPass = setting?.value?.classtechPass || {};
     const pass = { ...passDefaults, ...savedPass };
-
-    const studentId = getStudentIdFromReq(req);
-    const activePass = await getStudentActivePass(studentId);
 
     res.json({
       success: true,
@@ -3371,6 +3383,7 @@ export const updateAdminClassTechPass = async (req, res) => {
       classtechPass: updatedPass,
     };
     await setting.save();
+    await deleteCache("store:settings:v1").catch(() => {});
 
     res.json({
       success: true,

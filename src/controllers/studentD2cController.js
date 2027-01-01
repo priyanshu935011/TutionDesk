@@ -1808,70 +1808,53 @@ export const getStudentStudyAnalytics = async (req, res) => {
       orFilters.push({ studentPhone: userPhone });
     }
 
-    let attempts = [];
-    if (orFilters.length > 0) {
-      try {
-        attempts = await TestSeriesAttempt.find({ $or: orFilters })
-          .populate("testSeries", "title name subject category totalMarks durationMinutes")
-          .sort({ submittedAt: -1, createdAt: -1 })
-          .limit(100);
-      } catch (attErr) {
-        console.warn("[StudyAnalytics] Error querying attempts:", attErr.message);
-      }
-    }
+    const [attempts, offlineTests, doubtsCount, mistakesTotal, mistakesResolved, streakDoc] = await Promise.all([
+      orFilters.length > 0
+        ? TestSeriesAttempt.find({ $or: orFilters })
+            .populate("testSeries", "title name subject category totalMarks durationMinutes")
+            .sort({ submittedAt: -1, createdAt: -1 })
+            .limit(100)
+            .catch((attErr) => {
+              console.warn("[StudyAnalytics] Error querying attempts:", attErr.message);
+              return [];
+            })
+        : Promise.resolve([]),
+      candidateIds.length > 0
+        ? TestResult.find({ student: { $in: candidateIds } })
+            .sort({ examDate: -1, createdAt: -1 })
+            .limit(50)
+            .catch((offErr) => {
+              console.warn("[StudyAnalytics] Error querying offline test results:", offErr.message);
+              return [];
+            })
+        : Promise.resolve([]),
+      candidateIds.length > 0
+        ? AiDoubtHistory.countDocuments({
+            $or: candidateIds.map((id) => ({ studentId: id })),
+          }).catch(() => 0)
+        : Promise.resolve(0),
+      candidateIds.length > 0
+        ? StudentMistakeBook.countDocuments({
+            $or: candidateIds.map((id) => ({ studentId: id })),
+          }).catch(() => 0)
+        : Promise.resolve(0),
+      candidateIds.length > 0
+        ? StudentMistakeBook.countDocuments({
+            $or: candidateIds.map((id) => ({ studentId: id })),
+            status: "mastered",
+          }).catch(() => 0)
+        : Promise.resolve(0),
+      candidateIds.length > 0
+        ? StudentStreak.findOne({
+            $or: [
+              ...candidateIds.map((id) => ({ student: id })),
+              ...candidateIds.map((id) => ({ studentId: id })),
+            ],
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
-    // 2. Fetch Offline / Teacher Test Results
-    let offlineTests = [];
-    if (candidateIds.length > 0) {
-      try {
-        offlineTests = await TestResult.find({ student: { $in: candidateIds } })
-          .sort({ examDate: -1, createdAt: -1 })
-          .limit(50);
-      } catch (offErr) {
-        console.warn("[StudyAnalytics] Error querying offline test results:", offErr.message);
-      }
-    }
-
-    // 3. Fetch Doubts Solved Count
-    let doubtsCount = 0;
-    if (candidateIds.length > 0) {
-      try {
-        doubtsCount = await AiDoubtHistory.countDocuments({
-          $or: candidateIds.map((id) => ({ studentId: id })),
-        });
-      } catch (_) {}
-    }
-
-    // 4. Fetch Mistakebook Counts
-    let mistakesTotal = 0;
-    let mistakesResolved = 0;
-    if (candidateIds.length > 0) {
-      try {
-        mistakesTotal = await StudentMistakeBook.countDocuments({
-          $or: candidateIds.map((id) => ({ studentId: id })),
-        });
-        mistakesResolved = await StudentMistakeBook.countDocuments({
-          $or: candidateIds.map((id) => ({ studentId: id })),
-          status: "mastered",
-        });
-      } catch (_) {}
-    }
-
-    // 5. Fetch Streak
-    let currentStreak = 0;
-    if (candidateIds.length > 0) {
-      try {
-        const streakDoc = await StudentStreak.findOne({
-          $or: [
-            ...candidateIds.map((id) => ({ student: id })),
-            ...candidateIds.map((id) => ({ studentId: id })),
-          ],
-        });
-        if (streakDoc) {
-          currentStreak = streakDoc.currentStreak || streakDoc.streak || 0;
-        }
-      } catch (_) {}
-    }
+    const currentStreak = streakDoc ? (streakDoc.currentStreak || streakDoc.streak || 0) : 0;
 
     const totalTestsCount = attempts.length + offlineTests.length;
 

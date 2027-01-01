@@ -7,6 +7,7 @@ import {
   resolveCanonicalStreakStudentId,
   seedDefaultStreakData,
 } from "../services/streakService.js";
+import { getOrSetSWR, deleteCache } from "../utils/cache.js";
 
 // ============================================================================
 // STUDENT ENDPOINTS
@@ -20,7 +21,7 @@ export const getStudentStreaks = async (req, res) => {
     let studentId = await resolveCanonicalStreakStudentId(req);
 
     if (!studentId) {
-      const defaultStudent = await Student.findOne().sort({ createdAt: -1 });
+      const defaultStudent = await Student.findOne().select("_id").skipRecords().sort({ createdAt: -1 });
       if (defaultStudent) studentId = String(defaultStudent._id);
     }
 
@@ -74,8 +75,14 @@ export const recordStudentStreakActivity = async (req, res) => {
 
 export const getAllStreakTasksAdmin = async (req, res) => {
   try {
-    await seedDefaultStreakData();
-    const tasks = await StreakTask.find().sort({ sortOrder: 1, createdAt: 1 });
+    const tasks = await getOrSetSWR(
+      "streaks:tasks:v1",
+      async () => {
+        await seedDefaultStreakData();
+        return await StreakTask.find().sort({ sortOrder: 1, createdAt: 1 });
+      },
+      { ttlSeconds: 600, staleSeconds: 3600 }
+    );
     return res.status(200).json({
       success: true,
       tasks,
@@ -104,6 +111,7 @@ export const createStreakTaskAdmin = async (req, res) => {
     });
 
     await task.save();
+    await deleteCache("streaks:tasks:v1").catch(() => {});
     return res.status(201).json({
       success: true,
       message: "Streak task created successfully",
@@ -134,6 +142,7 @@ export const updateStreakTaskAdmin = async (req, res) => {
     if (sortOrder !== undefined) task.sortOrder = Number(sortOrder) || 0;
 
     await task.save();
+    await deleteCache("streaks:tasks:v1").catch(() => {});
     return res.status(200).json({
       success: true,
       message: "Streak task updated successfully",
@@ -153,6 +162,7 @@ export const deleteStreakTaskAdmin = async (req, res) => {
       return res.status(404).json({ message: "Streak task not found" });
     }
 
+    await deleteCache("streaks:tasks:v1").catch(() => {});
     return res.status(200).json({
       success: true,
       message: "Streak task deleted successfully",
@@ -169,8 +179,14 @@ export const deleteStreakTaskAdmin = async (req, res) => {
 
 export const getAllBadgesAdmin = async (req, res) => {
   try {
-    await seedDefaultStreakData();
-    const badges = await Badge.find().sort({ sortOrder: 1, createdAt: 1 });
+    const badges = await getOrSetSWR(
+      "streaks:badges:v1",
+      async () => {
+        await seedDefaultStreakData();
+        return await Badge.find().sort({ sortOrder: 1, createdAt: 1 });
+      },
+      { ttlSeconds: 600, staleSeconds: 3600 }
+    );
     return res.status(200).json({
       success: true,
       badges,

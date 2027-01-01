@@ -2129,8 +2129,55 @@ class SupabaseQuery {
       }
     }
     stripKnownMissingColumns(tableName, currentFilter);
+    // Determine safe SQL column projection when caller provided explicit inclusion .select(...)
+    let selectClause = "*";
+    let selectExcludesRecords = false;
+    if (this.selectFields && tableName !== "test_marks") {
+      try {
+        let tokens = [];
+        let hasExclusion = false;
+        if (typeof this.selectFields === "string") {
+          tokens = this.selectFields.trim().split(/\s+/).filter(Boolean);
+          hasExclusion = tokens.some((t) => t.startsWith("-"));
+        } else if (typeof this.selectFields === "object") {
+          for (const [k, v] of Object.entries(this.selectFields)) {
+            if (v === 0 || v === false) hasExclusion = true;
+            else if (v) tokens.push(k);
+          }
+        }
+        if (!hasExclusion && tokens.length > 0) {
+          const lowerSet = new Set(tokens.map((t) => t.replace(/^\+/, "").toLowerCase()));
+          if (
+            !lowerSet.has("paymenthistory") &&
+            !lowerSet.has("payments") &&
+            !lowerSet.has("attendancerecords") &&
+            !lowerSet.has("attendance")
+          ) {
+            selectExcludesRecords = true;
+          }
+          const hasDotOrVirtual = tokens.some((t) => t.includes(".") || t === "paymentHistory" || t === "attendanceRecords");
+          if (!hasDotOrVirtual && (!this.populateFields || this.populateFields.length === 0)) {
+            const missingCols = KNOWN_MISSING_COLUMNS.get(tableName);
+            const cols = new Set(["id"]);
+            for (const rawTok of tokens) {
+              const clean = rawTok.replace(/^\+/, "");
+              if (clean === "_id" || clean === "id") continue;
+              const snake = camelToSnake(clean);
+              if (missingCols && (missingCols.has(snake) || missingCols.has(clean))) continue;
+              cols.add(snake);
+            }
+            if (cols.size > 0) {
+              selectClause = Array.from(cols).join(",");
+            }
+          }
+        }
+      } catch (_) {
+        selectClause = "*";
+      }
+    }
+
     while (attempt < 5) {
-      let query = this.model.supabase.from(tableName).select("*");
+      let query = this.model.supabase.from(tableName).select(selectClause);
       query = this.model.applyFilters(query, currentFilter);
 
       if (this.sortFields) {
@@ -2177,6 +2224,11 @@ class SupabaseQuery {
           return found ? new SupabaseDocument(tableName, found, this.model) : null;
         }
         if (error && error.message && error.message.includes("does not exist")) {
+          if (selectClause !== "*") {
+            selectClause = "*";
+            attempt++;
+            continue;
+          }
           const match = error.message.match(/column "?([^"\s]+)"?/i);
           if (match && match[1]) {
             let badCol = match[1];
@@ -2277,7 +2329,7 @@ class SupabaseQuery {
         }
 
         const doc = new SupabaseDocument(tableName, targetRow, this.model);
-        if (tableName === "students" && !this._skipStudentRecords) {
+        if (tableName === "students" && !this._skipStudentRecords && !selectExcludesRecords) {
           await this.populateStudentRecords([doc]);
         }
         await this.resolvePopulations([doc]);
@@ -2311,6 +2363,11 @@ class SupabaseQuery {
           return filtered.map(row => new SupabaseDocument(tableName, row, this.model));
         }
         if (error && error.message && error.message.includes("does not exist")) {
+          if (selectClause !== "*") {
+            selectClause = "*";
+            attempt++;
+            continue;
+          }
           const match = error.message.match(/column "?([^"\s]+)"?/i);
           if (match && match[1]) {
             let badCol = match[1];
@@ -2458,7 +2515,7 @@ class SupabaseQuery {
             }
           }
         }
-        if (tableName === "students" && docs.length > 0 && !this._skipStudentRecords) {
+        if (tableName === "students" && docs.length > 0 && !this._skipStudentRecords && !selectExcludesRecords) {
           await this.populateStudentRecords(docs);
         }
         await this.resolvePopulations(docs);

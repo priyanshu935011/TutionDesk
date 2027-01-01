@@ -2336,6 +2336,15 @@ export const getStudentSyncData = async (req, res) => {
       }
       const uniqueBatches = Array.from(batchMap.values());
 
+      // Hoist institute notes fetch outside the per-batch loop (1 query instead of N queries)
+      const allInstNotes = await Note.find({
+        institute: instituteId,
+      })
+        .select("_id targetType target_type batch batch_id batches batch_ids students student_ids title subject createdAt fileUrl")
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .catch(() => []);
+
       for (const currentBatchItem of uniqueBatches) {
         let batch = typeof currentBatchItem === "object" ? currentBatchItem : null;
         if (!batch && currentBatchItem && currentBatchItem !== "unassigned") {
@@ -2366,10 +2375,6 @@ export const getStudentSyncData = async (req, res) => {
         if (Array.isArray(student.batch_ids)) student.batch_ids.forEach((b) => studentBatchIds.push(String(b)));
         const activeStudentBatchIdsSet = new Set(studentBatchIds.filter(Boolean));
         const stIdStr = String(student._id || student.id || "").trim();
-
-        const allInstNotes = await Note.find({
-          institute: instituteId
-        }).select("_id targetType target_type batch batch_id batches batch_ids students student_ids title subject createdAt fileUrl");
 
         const siblingNotesList = (allInstNotes || []).filter((n) => {
           if (!n) return false;

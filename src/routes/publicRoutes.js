@@ -10,7 +10,7 @@ import { contactLimiter } from "../middleware/rateLimiter.js";
 import { getPublicTodayTheme } from "../controllers/themeCalendarController.js";
 import { getPublicPaymentOrder, verifyPublicPaymentOrder } from "../controllers/paymentController.js";
 import { getPublicDpdpNotice } from "../controllers/privacyController.js";
-import { getCache, setCache } from "../utils/cache.js";
+import { getCache, setCache, getOrSetSWR } from "../utils/cache.js";
 
 const ALLOWED_PUBLIC_UPLOAD_MIMES = new Set([
   "image/jpeg",
@@ -113,42 +113,56 @@ router.get("/pages/:slug", getPublicPageBySlug);
 router.post("/contact", contactLimiter, submitContactMessage);
 router.get("/contact-details", getContactDetails);
 
-// Public AdSense configuration
+// Public AdSense configuration (SWR cached 5m)
 router.get("/ads-config", async (req, res) => {
   try {
-    const setting = await SystemSetting.findOne({ key: "ads_settings" });
-    if (!setting) {
-      return res.json({ enableAds: false, adsenseClientId: "", adsenseCodeSnippet: "" });
-    }
-    let val = setting.value;
-    if (typeof val === "string") {
-      try { val = JSON.parse(val); } catch (e) { val = {}; }
-    }
-    return res.json({
-      enableAds: !!val.enableAds,
-      adsenseClientId: val.adsenseClientId || "",
-      adsenseCodeSnippet: val.adsenseCodeSnippet || "",
-    });
+    const payload = await getOrSetSWR(
+      "public:ads_config:v1",
+      async () => {
+        const setting = await SystemSetting.findOne({ key: "ads_settings" });
+        if (!setting) {
+          return { enableAds: false, adsenseClientId: "", adsenseCodeSnippet: "" };
+        }
+        let val = setting.value;
+        if (typeof val === "string") {
+          try { val = JSON.parse(val); } catch (e) { val = {}; }
+        }
+        return {
+          enableAds: !!val.enableAds,
+          adsenseClientId: val.adsenseClientId || "",
+          adsenseCodeSnippet: val.adsenseCodeSnippet || "",
+        };
+      },
+      { ttlSeconds: 300, staleSeconds: 3600 }
+    );
+    return res.json(payload);
   } catch (error) {
     console.error("Public ads-config route error:", error);
     return res.status(500).json({ message: "Could not fetch public ads config." });
   }
 });
 
-// Public website settings (for custom meta tags verification)
+// Public website settings (SWR cached 5m)
 router.get("/website-settings", async (req, res) => {
   try {
-    const setting = await SystemSetting.findOne({ key: "website_settings" });
-    if (!setting) {
-      return res.json({ customMetaTags: "" });
-    }
-    let val = setting.value;
-    if (typeof val === "string") {
-      try { val = JSON.parse(val); } catch (e) { val = {}; }
-    }
-    return res.json({
-      customMetaTags: val.customMetaTags || "",
-    });
+    const payload = await getOrSetSWR(
+      "public:website_settings:v1",
+      async () => {
+        const setting = await SystemSetting.findOne({ key: "website_settings" });
+        if (!setting) {
+          return { customMetaTags: "" };
+        }
+        let val = setting.value;
+        if (typeof val === "string") {
+          try { val = JSON.parse(val); } catch (e) { val = {}; }
+        }
+        return {
+          customMetaTags: val.customMetaTags || "",
+        };
+      },
+      { ttlSeconds: 300, staleSeconds: 3600 }
+    );
+    return res.json(payload);
   } catch (error) {
     console.error("Public website-settings route error:", error);
     return res.status(500).json({ message: "Could not fetch public website settings." });

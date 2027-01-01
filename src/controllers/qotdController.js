@@ -472,7 +472,10 @@ export const getStudentTodayQotd = async (req, res) => {
     const rawGoal = req.query.goal || req.student?.targetExam || req.student?.goal || req.student?.className || "";
     const goal = normalizeGoalName(rawGoal);
 
-    const cal = await loadMonthCalendar(monthStr);
+    const [cal, studentId] = await Promise.all([
+      loadMonthCalendar(monthStr),
+      resolveCanonicalStreakStudentId(req).catch(() => null),
+    ]);
     const dayMap = cal.days?.[todayIST] || {};
 
     let question = dayMap[goal] && dayMap[goal].isActive !== false ? dayMap[goal] : null;
@@ -496,7 +499,6 @@ export const getStudentTodayQotd = async (req, res) => {
     }
 
     // Check if this student already answered today's QOTD (stored inside student_streaks.activityHistory)
-    const studentId = await resolveCanonicalStreakStudentId(req);
     let attempt = null;
     if (studentId) {
       try {

@@ -37,38 +37,36 @@ export const getStudentPassAccessState = async (studentIds, studentFallbackGoal 
 
   if (uniqueIds.length === 0) return state;
 
-  // 1. Inspect all StudentPass documents (active, expired, cancelled, revoked)
-  try {
-    const allPasses = await StudentPass.find({
-      studentId: { $in: uniqueIds },
-    });
-    const now = new Date();
-    for (const p of allPasses || []) {
-      const exp = p.validUntil ? new Date(p.validUntil) : null;
-      const isValidNow = p.status === "active" && exp && !isNaN(exp.getTime()) && exp > now;
-      if (isValidNow) {
-        state.hasActivePass = true;
-        if (!state.activePass) state.activePass = p;
-      }
-      if (Array.isArray(p.claimedProducts)) {
-        p.claimedProducts.forEach((pid) => {
-          if (pid) state.passClaimedProductIds.add(String(pid));
-        });
-      }
-    }
-  } catch (err) {
-    console.warn("[passAccessService] StudentPass lookup error:", err.message);
-  }
-
-  // 2. Inspect all paid/completed orders for this student
-  let studentOrders = [];
-  try {
-    studentOrders = await Order.find({
+  // 1 & 2. Inspect StudentPass + paid Orders in parallel
+  const [allPasses, studentOrders] = await Promise.all([
+    StudentPass.find({ studentId: { $in: uniqueIds } }).catch((err) => {
+      console.warn("[passAccessService] StudentPass lookup error:", err.message);
+      return [];
+    }),
+    Order.find({
       studentId: { $in: uniqueIds },
       paymentStatus: { $in: ["paid", "completed", "success"] },
-    }).sort({ createdAt: -1 });
-  } catch (err) {
-    console.warn("[passAccessService] Order lookup error:", err.message);
+    })
+      .sort({ createdAt: -1 })
+      .catch((err) => {
+        console.warn("[passAccessService] Order lookup error:", err.message);
+        return [];
+      }),
+  ]);
+
+  const now = new Date();
+  for (const p of allPasses || []) {
+    const exp = p.validUntil ? new Date(p.validUntil) : null;
+    const isValidNow = p.status === "active" && exp && !isNaN(exp.getTime()) && exp > now;
+    if (isValidNow) {
+      state.hasActivePass = true;
+      if (!state.activePass) state.activePass = p;
+    }
+    if (Array.isArray(p.claimedProducts)) {
+      p.claimedProducts.forEach((pid) => {
+        if (pid) state.passClaimedProductIds.add(String(pid));
+      });
+    }
   }
 
   // Batch-load all referenced Products in a single query
