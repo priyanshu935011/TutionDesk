@@ -38,7 +38,8 @@ export function registerVoiceTutorSocket(io) {
     let currentStudentId = socket.data.verifiedStudentId || null;
     let activeAbortController = null;
     let liveSession = null;
-    let liveDisabledForSession = false;
+    // Default to Sarvam + Gemini 2.5 Flash streaming; opt-in to Gemini Live via env var
+    let liveDisabledForSession = process.env.VOICE_TUTOR_USE_GEMINI_LIVE !== "true";
 
     const abortActiveTurn = () => {
       if (liveSession) {

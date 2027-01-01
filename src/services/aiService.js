@@ -853,8 +853,123 @@ export async function streamGeminiVoice({
       ? globalSettings.toolModels
       : {};
 
-  // OpenAI Ultra-Low Latency SSE Streaming (gpt-4.1-nano for text, gpt-4o-mini for image)
-  if (provider === "openai" && openaiKey) {
+  const apiKey = (globalSettings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+
+  // Voice Tutor uses Gemini 2.5 Flash streaming + Sarvam TTS by default when Gemini key is available
+  // (falls back to OpenAI only if Gemini key is missing or all Gemini endpoints fail)
+  if (apiKey) {
+    const voiceModels = imageBase64
+      ? ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"]
+      : ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"];
+
+    const userParts = [{ text: prompt || "" }];
+    if (imageBase64) {
+      const cleanB64 = String(imageBase64).replace(/^data:[^;]+;base64,/, "").trim();
+      if (cleanB64) {
+        userParts.push({
+          inlineData: {
+            mimeType: imageMimeType || "image/jpeg",
+            data: cleanB64,
+          },
+        });
+      }
+    }
+
+    const payload = {
+      contents: [{ role: "user", parts: userParts }],
+      generationConfig: {
+        temperature,
+        maxOutputTokens,
+        thinkingConfig: {
+          thinkingBudget: 0,
+        },
+      },
+    };
+    if (systemInstruction) {
+      payload.systemInstruction = {
+        parts: [{ text: systemInstruction }],
+      };
+    }
+
+    let lastGeminiErr = null;
+    for (const modelName of voiceModels) {
+      if (signal?.aborted) return "";
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse&key=${apiKey}`;
+
+      const attemptController = new AbortController();
+      const connectTimeout = setTimeout(() => attemptController.abort(), 9000);
+      const onParentAbort = () => attemptController.abort();
+      if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
+
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: attemptController.signal,
+        });
+        clearTimeout(connectTimeout);
+
+        if (!res.ok || !res.body) {
+          const errBody = await res.text().catch(() => "");
+          lastGeminiErr = new Error(`Gemini stream ${modelName} HTTP ${res.status}: ${errBody.slice(0, 120)}`);
+          if (signal) signal.removeEventListener("abort", onParentAbort);
+          continue;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        let fullText = "";
+
+        while (true) {
+          if (signal?.aborted) {
+            try { await reader.cancel(); } catch (_) {}
+            if (signal) signal.removeEventListener("abort", onParentAbort);
+            return fullText;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === "[DONE]") continue;
+            try {
+              const parsed = JSON.parse(jsonStr);
+              const parts = parsed?.candidates?.[0]?.content?.parts || [];
+              for (const part of parts) {
+                if (part?.text && part.thought !== true) {
+                  fullText += part.text;
+                  if (onToken) onToken(part.text);
+                }
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+        if (fullText.trim()) return fullText;
+      } catch (err) {
+        clearTimeout(connectTimeout);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+        if (signal?.aborted) return "";
+        lastGeminiErr = err;
+        console.warn(`[streamGeminiVoice] Gemini ${modelName} stream failed:`, err.message);
+      }
+    }
+    if (lastGeminiErr) {
+      console.warn("[streamGeminiVoice] All Gemini voice models failed, falling back to OpenAI:", lastGeminiErr.message);
+    }
+  }
+
+  // Fallback: OpenAI Ultra-Low Latency SSE Streaming (gpt-4.1-mini for text, gpt-4o-mini for image)
+  if (openaiKey) {
     const primaryModel = imageBase64
       ? configuredToolModels.voice_tutor_image || BALANCED_OPENAI_TOOL_MODELS.voice_tutor_image
       : configuredToolModels.voice_tutor_text || BALANCED_OPENAI_TOOL_MODELS.voice_tutor_text;
@@ -959,137 +1074,7 @@ export async function streamGeminiVoice({
     }
   }
 
-  const apiKey = (globalSettings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
-
-  if (!apiKey) {
-    const fallback = await callGeminiRaw({
-      prompt,
-      systemInstruction,
-      temperature,
-      imageBase64,
-      imageMimeType,
-      timeout: 15000,
-    });
-    if (fallback && onToken) onToken(fallback);
-    return fallback || "";
-  }
-
-  const voiceModels = imageBase64
-    ? ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest"]
-    : ["gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash"];
-
-  const userParts = [{ text: prompt || "" }];
-  if (imageBase64) {
-    const cleanB64 = String(imageBase64).replace(/^data:[^;]+;base64,/, "").trim();
-    if (cleanB64) {
-      userParts.push({
-        inlineData: {
-          mimeType: imageMimeType || "image/jpeg",
-          data: cleanB64,
-        },
-      });
-    }
-  }
-
-  const payload = {
-    contents: [{ role: "user", parts: userParts }],
-    generationConfig: {
-      temperature,
-      maxOutputTokens,
-    },
-  };
-  if (systemInstruction) {
-    payload.systemInstruction = {
-      parts: [{ text: systemInstruction }],
-    };
-  }
-
-  let lastErr = null;
-  for (const modelName of voiceModels) {
-    if (signal?.aborted) return "";
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:streamGenerateContent?alt=sse&key=${apiKey}`;
-
-    const attemptController = new AbortController();
-    const connectTimeout = setTimeout(() => attemptController.abort(), 9000);
-    const onParentAbort = () => attemptController.abort();
-    if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
-
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: attemptController.signal,
-      });
-      clearTimeout(connectTimeout);
-
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => "");
-        lastErr = new Error(`Gemini stream ${modelName} HTTP ${res.status}: ${errBody.slice(0, 120)}`);
-        if (res.status === 404 || res.status === 400 || res.status === 429 || res.status >= 500) {
-          continue;
-        }
-        throw lastErr;
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let sseBuffer = "";
-      let fullText = "";
-
-      while (true) {
-        if (signal?.aborted) {
-          try { await reader.cancel(); } catch (_) {}
-          return fullText;
-        }
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        sseBuffer += decoder.decode(value, { stream: true });
-        const lines = sseBuffer.split("\n");
-        sseBuffer = lines.pop() || "";
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-          const jsonStr = line.slice(5).trim();
-          if (!jsonStr || jsonStr === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(jsonStr);
-            const parts = parsed?.candidates?.[0]?.content?.parts;
-            if (Array.isArray(parts)) {
-              for (const p of parts) {
-                if (p?.text) {
-                  fullText += p.text;
-                  if (onToken) onToken(p.text);
-                }
-              }
-            }
-          } catch (_) {
-            // Ignore partial JSON frames
-          }
-        }
-      }
-
-      if (fullText.trim().length > 0) {
-        return fullText.trim();
-      }
-    } catch (err) {
-      clearTimeout(connectTimeout);
-      if (signal?.aborted) {
-        return "";
-      }
-      lastErr = err;
-    } finally {
-      clearTimeout(connectTimeout);
-      if (signal) signal.removeEventListener("abort", onParentAbort);
-    }
-  }
-
   // Final fallback to non-streaming callGeminiRaw
-  if (lastErr) {
-    console.warn("[streamGeminiVoice] Fallback to callGeminiRaw:", lastErr.message);
-  }
   const fallback = await callGeminiRaw({
     prompt,
     systemInstruction,
