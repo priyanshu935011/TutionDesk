@@ -66,9 +66,9 @@ export async function getMistakeDashboardOverview({
   );
   let allUserMistakes = [];
 
-  // Try Supabase first (project list columns only — omit heavy ai_root_cause_analysis & ai_twin_question JSONB)
+  // Try Supabase first (verified live columns — omit heavy explanation/options/metadata JSONB on list)
   const listCols =
-    "id, user_id, source_type, source_id, subject, chapter, topic, question_text, student_answer, correct_answer, mistake_reason_tag, status, mastery_level, review_count, next_review_at, is_archived, created_at, updated_at";
+    "id, user_id, institute_id, question_id, question_text, question_type, student_wrong_answer, correct_answer, ai_root_cause, ai_micro_concept, subject, chapter, topic, difficulty, source_channel, source_reference_id, source_title, mistake_reason_tag, status, mastery_score, consecutive_correct, total_retests, next_review_at, last_reviewed_at, is_starred, is_archived, created_at, updated_at";
   try {
     let query = supabase
       .from("student_mistakes")
