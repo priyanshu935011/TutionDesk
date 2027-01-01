@@ -3,7 +3,7 @@ import SystemSetting from "../models/SystemSetting.js";
 import { getInstituteWalletBalance, getInstituteMessageCharge, getSupabaseInstituteRow } from "../services/whatsappService.js";
 import { supabase, updateInstituteWalletBalanceMetadata, updateInstituteAiWalletBalanceMetadata, readInstitutesMetadata, writeInstitutesMetadata } from "../utils/supabaseModel.js";
 import { clearCachePattern } from "../utils/cache.js";
-import { sendRenewalReceiptEmail } from "../utils/mailer.js";
+import { sendRenewalReceiptEmail, invalidateSmtpConfigCache } from "../utils/mailer.js";
 import nodemailer from "nodemailer";
 import CashfreePayment from "../models/CashfreePayment.js";
 import Institute from "../models/Institute.js";
@@ -1137,6 +1137,8 @@ export const updateSmtpSettings = async (req, res) => {
         description: "Dynamic SMTP configuration credentials for Nodemailer/Brevo API",
       });
     }
+
+    invalidateSmtpConfigCache();
 
     return res.json(updatedValue);
   } catch (error) {

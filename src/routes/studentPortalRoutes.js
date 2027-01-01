@@ -17,6 +17,7 @@ import {
 import {
   changeStudentPassword,
   switchProfile,
+  completeStudentOnboarding,
   updateStudentProfile,
   uploadStudentProfilePicture,
 } from "../controllers/studentAuthController.js";
@@ -27,6 +28,10 @@ import protectStudent from "../middleware/studentAuthMiddleware.js";
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage() });
+
+// Must run BEFORE protectStudent because brand-new direct students hold a
+// pending-onboarding JWT and do not have a `students` row until this endpoint succeeds.
+router.post("/complete-onboarding", completeStudentOnboarding);
 
 router.use(protectStudent);
 

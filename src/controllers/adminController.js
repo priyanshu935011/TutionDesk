@@ -59,6 +59,7 @@ import {
   sendTextlocalOTP,
   buildOtpMessage,
   fetchTextBeeDevices,
+  invalidateSmsConfigCache,
 } from "../utils/smsHelper.js";
 import {
   setAccountBanStatus,
@@ -1286,7 +1287,15 @@ export const getAdminStudents = async (req, res) => {
           q = q.not("institute_id", "in", `(${demoInstIds.join(",")})`);
         }
       } else if (targetSegment === "direct") {
-        q = q.is("institute_id", null);
+        // Only show Direct Students who have completed onboarding (hide legacy abandoned "Self-Study Student" placeholders)
+        q = q
+          .is("institute_id", null)
+          .not("name", "is", null)
+          .neq("name", "")
+          .neq("name", "Self-Study Student");
+      } else {
+        // "all": show all institute students + only onboarded direct students
+        q = q.or("institute_id.not.is.null,and(institute_id.is.null,name.neq.Self-Study Student)");
       }
 
       if (safeSearch) {
@@ -3424,6 +3433,8 @@ export const updateTextBeeSettings = async (req, res) => {
         description: "SMS OTP gateway operator (TextBee / Hanu OTP / APITxT / Fast2SMS / MSG91 / 2Factor / Gupshup / Textlocal) and credentials",
       });
     }
+
+    invalidateSmsConfigCache();
 
     const opLabel = SMS_OPERATOR_LABELS[normalizedOp] || normalizedOp;
     return res.json({

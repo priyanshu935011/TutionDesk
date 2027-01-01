@@ -7,8 +7,8 @@ import User from "../models/User.js";
 import Student from "../models/Student.js";
 import ContactMessage from "../models/ContactMessage.js";
 import redisClient from "../config/redis.js";
-import { sendResetEmail, sendDemoRequestEmail, sendOTPEmail } from "../utils/mailer.js";
-import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
+import { sendResetEmail, sendDemoRequestEmail, sendOTPEmail, getSmtpConfig } from "../utils/mailer.js";
+import { sendSMSOTP, isDummyPhoneNumber, getTextBeeConfig } from "../utils/smsHelper.js";
 import { checkAccountBanStatus, SUPPORT_EMAIL } from "../services/banService.js";
 import { signSessionToken, verifyJwtToken } from "../utils/jwtHelper.js";
 import ConsentRecord from "../models/ConsentRecord.js";
@@ -1033,22 +1033,7 @@ export const sendLoginOtp = async (req, res) => {
       return res.status(400).json({ success: false, message: "Please enter a valid personal mobile number." });
     }
 
-    // Block login OTP immediately for banned/restricted users
-    const banStatus = await checkAccountBanStatus({
-      phone: isEmail ? "" : last10,
-      email: isEmail ? rawIdentifier.toLowerCase() : "",
-    });
-    if (banStatus.isBanned) {
-      return res.status(403).json({
-        success: false,
-        accountBanned: true,
-        supportEmail: banStatus.supportEmail || SUPPORT_EMAIL,
-        banReason: banStatus.banReason || "",
-        message: banStatus.message,
-      });
-    }
-
-    // 2. Cooldown per identifier: 60 seconds interval
+    // 2. Cooldown per identifier: 60 seconds interval (check before DB queries)
     const cleanCooldownKey = isEmail ? rawIdentifier.toLowerCase() : last10;
     const lastSentTime = loginOtpPhoneCooldown.get(cleanCooldownKey) || 0;
     if (now - lastSentTime < 60 * 1000) {
@@ -1059,6 +1044,73 @@ export const sendLoginOtp = async (req, res) => {
       });
     }
 
+    const isSuperAdminPhone = !isEmail && last10 === SUPER_ADMIN_PHONE;
+
+    // Run ban check, user/institute/student lookups, and cached SMS/SMTP config in 1 parallel round-trip
+    const [banStatus, directUser, instByAdminPhone, directStudentDoc, gatewayConfig] = await Promise.all([
+      checkAccountBanStatus({
+        phone: isEmail ? "" : last10,
+        email: isEmail ? rawIdentifier.toLowerCase() : "",
+      }),
+      isSuperAdminPhone
+        ? Promise.resolve(null)
+        : isEmail
+        ? User.findOne({ email: rawIdentifier.toLowerCase() }).catch(() => null)
+        : User.findOne({
+            $or: [
+              { phone: last10 },
+              { phone: `+91${last10}` },
+              { phone: `91${last10}` },
+              { email: `teacher_${last10}@classtech.local` },
+              { email: `${last10}@direct.classtech.in` },
+            ],
+          }).catch(() => null),
+      isSuperAdminPhone || isEmail
+        ? Promise.resolve(null)
+        : Institute.findOne({
+            $or: [
+              { adminPhone: last10 },
+              { adminPhone: `+91${last10}` },
+              { adminPhone: `91${last10}` },
+            ],
+          }).catch(() => null),
+      isSuperAdminPhone
+        ? Promise.resolve(null)
+        : Student.findOne(
+            isEmail
+              ? { email: rawIdentifier.toLowerCase() }
+              : {
+                  $or: [
+                    { phone: last10 },
+                    { parentPhone: last10 },
+                    { phone: `+91${last10}` },
+                    { parentPhone: `+91${last10}` },
+                  ],
+                }
+          )
+            .skipRecords()
+            .catch(() => null),
+      isEmail ? getSmtpConfig().catch(() => null) : getTextBeeConfig().catch(() => null),
+    ]);
+
+    // Block login OTP immediately for banned/restricted users
+    if (banStatus?.isBanned) {
+      return res.status(403).json({
+        success: false,
+        accountBanned: true,
+        supportEmail: banStatus.supportEmail || SUPPORT_EMAIL,
+        banReason: banStatus.banReason || "",
+        message: banStatus.message,
+      });
+    }
+
+    if (!isEmail && gatewayConfig && gatewayConfig.enabled === false) {
+      return res.status(503).json({
+        success: false,
+        message: "SMS Gateway dispatch is currently paused. Please try again shortly.",
+      });
+    }
+
     ipRecord.count += 1;
     loginOtpIpTracker.set(clientIp, ipRecord);
     loginOtpPhoneCooldown.set(cleanCooldownKey, now);
@@ -1066,42 +1118,16 @@ export const sendLoginOtp = async (req, res) => {
     let userType = "new_user";
     let studentType = null;
     let isNewUser = false;
-    let existingUser = null;
+    let existingUser = directUser;
 
     // A. Check if Super Admin
-    if (!isEmail && last10 === SUPER_ADMIN_PHONE) {
+    if (isSuperAdminPhone) {
       userType = "super_admin";
       isNewUser = false;
     } else {
-      // B. Check User collection
-      if (isEmail) {
-        existingUser = await User.findOne({ email: rawIdentifier.toLowerCase() });
-      } else {
-        existingUser = await User.findOne({
-          $or: [
-            { phone: last10 },
-            { phone: `+91${last10}` },
-            { phone: `91${last10}` },
-            { email: `teacher_${last10}@classtech.local` },
-            { email: `${last10}@direct.classtech.in` },
-          ],
-        });
-      }
-
-      // Fallback check Institute adminPhone
-      if (!existingUser && !isEmail) {
-        try {
-          const inst = await Institute.findOne({
-            $or: [
-              { adminPhone: last10 },
-              { adminPhone: `+91${last10}` },
-              { adminPhone: `91${last10}` },
-            ],
-          });
-          if (inst && inst.adminUser) {
-            existingUser = await User.findById(inst.adminUser);
-          }
-        } catch (_) {}
+      // Fallback check Institute adminUser if user not found directly
+      if (!existingUser && instByAdminPhone?.adminUser) {
+        existingUser = await User.findById(instByAdminPhone.adminUser).catch(() => null);
       }
 
       if (existingUser) {
@@ -1113,34 +1139,18 @@ export const sendLoginOtp = async (req, res) => {
           userType = "staff";
         } else if (role === "student") {
           userType = "student";
-          const studentDoc = await Student.findOne({ user: existingUser._id });
+          const studentDoc = directStudentDoc || (await Student.findOne({ user: existingUser._id }).skipRecords().catch(() => null));
           studentType = await resolveEffectiveStudentType(studentDoc, existingUser.student_type || "independent_direct");
         } else {
           userType = "teacher";
         }
+      } else if (directStudentDoc) {
+        isNewUser = false;
+        userType = "student";
+        studentType = await resolveEffectiveStudentType(directStudentDoc, "independent_direct");
       } else {
-        // C. Check Student collection
-        const studentDoc = await Student.findOne(
-          isEmail
-            ? { email: rawIdentifier.toLowerCase() }
-            : {
-                $or: [
-                  { phone: last10 },
-                  { parentPhone: last10 },
-                  { phone: `+91${last10}` },
-                  { parentPhone: `+91${last10}` },
-                ],
-              }
-        );
-
-        if (studentDoc) {
-          isNewUser = false;
-          userType = "student";
-          studentType = await resolveEffectiveStudentType(studentDoc, "independent_direct");
-        } else {
-          isNewUser = true;
-          userType = "new_user";
-        }
+        isNewUser = true;
+        userType = "new_user";
       }
     }
 
@@ -1163,14 +1173,14 @@ export const sendLoginOtp = async (req, res) => {
       { expiresIn: "10m" }
     );
 
-    // Send OTP via SMS or Email
+    // Fire-and-forget OTP dispatch so the OTP screen opens in ~150-250ms while SMS/Email delivers in parallel
     const appSignature = (req.body.appSignature || "").toString().trim();
     if (isEmail) {
-      await sendOTPEmail(rawIdentifier.toLowerCase(), existingUser?.name || "User", otp).catch((mailErr) => {
+      sendOTPEmail(rawIdentifier.toLowerCase(), existingUser?.name || "User", otp).catch((mailErr) => {
         console.warn(`[UnifiedAuth] Email OTP warning for ${rawIdentifier}:`, mailErr.message);
       });
     } else {
-      await sendSMSOTP(last10, otp, { appSignature }).catch((smsErr) => {
+      sendSMSOTP(last10, otp, { appSignature }).catch((smsErr) => {
         console.warn(`[UnifiedAuth] SMS OTP warning for ${last10}:`, smsErr.message);
       });
     }
@@ -1549,39 +1559,40 @@ export const verifyLoginOtp = async (req, res) => {
     }
 
     if (chosenRole === "student") {
-      const { user: newStudentUser, student: newStudentDoc } = await createIndependentStudentDirect(phone, name);
-      const sessionId = Date.now().toString() + "_" + Math.random().toString(36).substring(2, 11);
-      const token = generateToken({
-        id: newStudentUser._id,
-        studentId: newStudentDoc._id,
-        name: newStudentUser.name,
-        email: newStudentUser.email || newStudentDoc.email,
-        phone: newStudentUser.phone || phone,
-        enrollmentNumber: newStudentDoc.enrollmentNumber,
-        role: "student",
-        student_type: "independent_direct",
-        sessionId,
-      });
+      // Deferred student creation: DO NOT insert a ghost row into `users` or `students`
+      // until the student completes the onboarding screen (/student-portal/complete-onboarding).
+      const pendingToken = jwt.sign(
+        {
+          phone,
+          email: (decoded.email || "").toLowerCase(),
+          name: (name || "").trim(),
+          role: "student",
+          student_type: "independent_direct",
+          onboardingPending: true,
+          purpose: "student_onboarding",
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: "7d" }
+      );
 
       return res.json({
         success: true,
-        token,
+        token: pendingToken,
         role: "student",
         userType: "student",
         studentType: "independent_direct",
+        isDirectStudent: true,
         isNewUser: true,
+        onboardingPending: true,
         needsOnboardingDetails: true,
-        message: "Account created! Welcome to ClassTech.",
-        student: newStudentDoc,
+        message: "Verified! Please complete your profile to get started.",
         user: {
-          id: newStudentUser._id,
-          _id: newStudentUser._id,
-          name: newStudentUser.name,
+          name: (name || "").trim(),
           phone,
-          email: newStudentUser.email,
+          email: (decoded.email || "").toLowerCase(),
           role: "student",
           student_type: "independent_direct",
-          enrollmentNumber: newStudentDoc.enrollmentNumber,
+          isDirectStudent: true,
         },
       });
     }

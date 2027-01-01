@@ -125,10 +125,25 @@ export const normalizeSmsOperator = (raw) => {
   return "textbee";
 };
 
+const SMS_CONFIG_RAM_TTL_MS = 5 * 60 * 1000; // 5 minutes
+let _smsConfigCache = null;
+let _smsConfigCacheAt = 0;
+
+export const invalidateSmsConfigCache = () => {
+  _smsConfigCache = null;
+  _smsConfigCacheAt = 0;
+};
+
 /**
  * Fetch SMS Gateway settings (all supported Indian OTP operators + active operator) from SystemSetting or process.env
+ * Uses a 5-minute L1 RAM cache so OTP sending avoids an extra DB round-trip per request.
  */
-export const getTextBeeConfig = async () => {
+export const getTextBeeConfig = async ({ forceRefresh = false } = {}) => {
+  const now = Date.now();
+  if (!forceRefresh && _smsConfigCache && now - _smsConfigCacheAt < SMS_CONFIG_RAM_TTL_MS) {
+    return _smsConfigCache;
+  }
+
   let dbConfig = null;
   try {
     const setting = await SystemSetting.findOne({ key: "textbee_sms_settings" });
@@ -207,7 +222,7 @@ export const getTextBeeConfig = async () => {
   };
   const isConfigured = Boolean(configuredByOp[operator]);
 
-  return {
+  const resolved = {
     operator,
     apiKey,
     deviceId,
@@ -245,6 +260,9 @@ export const getTextBeeConfig = async () => {
     isTextlocalConfigured,
     isConfigured,
   };
+  _smsConfigCache = resolved;
+  _smsConfigCacheAt = now;
+  return resolved;
 };
 
 /**

@@ -13,6 +13,8 @@ import cloudinary from "../utils/cloudinary.js";
 import { deleteCache } from "../utils/cache.js";
 import { signSessionToken } from "../utils/jwtHelper.js";
 import { isSubscriptionExpired } from "../utils/subscription.js";
+import { supabase } from "../utils/supabase.js";
+import { getOrCreateStudentEntitlement } from "../services/studentEntitlementService.js";
 
 const isStudentArchivedFlag = (s) =>
   Boolean(
@@ -535,6 +537,227 @@ export const switchProfile = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ message: "Could not switch profile", error: error.message });
+  }
+};
+
+export const completeStudentOnboarding = async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || "");
+    const rawToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!rawToken) {
+      return res.status(401).json({ success: false, message: "Missing authentication token." });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(rawToken, process.env.JWT_SECRET);
+    } catch (_) {
+      return res.status(401).json({ success: false, message: "Session expired. Please log in again." });
+    }
+
+    if (String(decoded?.role || "").toLowerCase() !== "student") {
+      return res.status(403).json({ success: false, message: "Student session required." });
+    }
+
+    const {
+      name,
+      avatar,
+      goal,
+      targetGoal,
+      targetExam,
+      gender,
+      dob,
+      learningPreferences,
+      dailyStudyGoal,
+      customFields,
+    } = req.body || {};
+
+    const cleanName = String(name || "").trim();
+    const cleanGoal = String(goal || targetGoal || targetExam || "").trim();
+    if (cleanName.length < 2) {
+      return res.status(400).json({ success: false, message: "Please enter your full name." });
+    }
+    if (!cleanGoal) {
+      return res.status(400).json({ success: false, message: "Please select your target goal." });
+    }
+
+    const rawPhone = String(decoded.phone || req.body?.phone || "").replace(/\D/g, "");
+    const last10 = rawPhone.length >= 10 ? rawPhone.slice(-10) : rawPhone;
+    const cleanEmail = String(decoded.email || req.body?.email || "").trim().toLowerCase();
+
+    if (!last10 && !cleanEmail && !decoded.studentId && !decoded.id) {
+      return res.status(400).json({ success: false, message: "Unable to identify student account." });
+    }
+
+    // 1. Find or create User row
+    let user = null;
+    if (decoded.id && !decoded.onboardingPending) {
+      user = await User.findById(decoded.id).catch(() => null);
+    }
+    if (!user && (last10 || cleanEmail)) {
+      const orClauses = [];
+      if (last10) {
+        orClauses.push({ phone: last10 }, { phone: `+91${last10}` }, { phone: `91${last10}` });
+      }
+      if (cleanEmail) {
+        orClauses.push({ email: cleanEmail });
+      }
+      user = await User.findOne({ $or: orClauses }).catch(() => null);
+    }
+
+    if (!user) {
+      user = await User.create({
+        name: cleanName,
+        email: cleanEmail || null,
+        phone: last10 || "",
+        role: "student",
+        student_type: "independent_direct",
+        password: crypto.randomBytes(16).toString("hex"),
+      });
+    } else {
+      user.name = cleanName;
+      if (!user.student_type) user.student_type = "independent_direct";
+      await user.save().catch(() => {});
+    }
+
+    // 2. Find or create Student row (NOW that onboarding is completed!)
+    let student = null;
+    if (decoded.studentId && !decoded.onboardingPending) {
+      student = await Student.findById(decoded.studentId).skipRecords().catch(() => null);
+    }
+    if (!student && (last10 || cleanEmail)) {
+      const sOr = [];
+      if (last10) {
+        sOr.push({ phone: last10 }, { parentPhone: last10 }, { phone: `+91${last10}` }, { parentPhone: `+91${last10}` });
+      }
+      if (cleanEmail) {
+        sOr.push({ email: cleanEmail });
+      }
+      student = await Student.findOne({ $or: sOr }).skipRecords().catch(() => null);
+    }
+
+    const nowIso = new Date().toISOString();
+    const mergedCustomFields = {
+      ...(student?.customFields && typeof student.customFields === "object" ? student.customFields : {}),
+      ...(customFields && typeof customFields === "object" ? customFields : {}),
+      ...(avatar ? { avatar: String(avatar).trim() } : {}),
+      goal: cleanGoal,
+      targetGoal: cleanGoal,
+      targetExam: cleanGoal,
+      ...(gender ? { gender: String(gender).trim() } : {}),
+      ...(dob ? { dob: String(dob).trim() } : {}),
+      ...(Array.isArray(learningPreferences) ? { learningPreferences } : {}),
+      ...(dailyStudyGoal ? { dailyStudyGoal: String(dailyStudyGoal).trim() } : {}),
+      onboardingCompleted: true,
+      onboardingCompletedAt: nowIso,
+    };
+
+    if (!student) {
+      student = await Student.create({
+        user: null,
+        name: cleanName,
+        phone: last10 || user.phone || "",
+        email: cleanEmail || (user.email || "").trim(),
+        parentName: "Parent",
+        parentPhone: last10 || user.phone || "",
+        parent_name: "Parent",
+        parent_phone: last10 || user.phone || "",
+        enrollmentNumber: `STU-D2C-${Date.now().toString().slice(-6)}`,
+        goal: cleanGoal,
+        targetGoal: cleanGoal,
+        target_goal: cleanGoal,
+        targetExam: cleanGoal,
+        ...(avatar ? { avatar: String(avatar).trim() } : {}),
+        ...(gender ? { gender: String(gender).trim() } : {}),
+        ...(dob ? { dob: String(dob).trim() } : {}),
+        customFields: mergedCustomFields,
+      });
+    } else {
+      student.name = cleanName;
+      student.goal = cleanGoal;
+      student.targetGoal = cleanGoal;
+      student.target_goal = cleanGoal;
+      student.targetExam = cleanGoal;
+      if (avatar) student.avatar = String(avatar).trim();
+      if (gender) student.gender = String(gender).trim();
+      if (dob) student.dob = String(dob).trim();
+      student.customFields = mergedCustomFields;
+      await student.save().catch(() => {});
+    }
+
+    const studentId = String(student._id || student.id);
+    // Sync canonical Supabase columns directly so Admin & Portal see exact goal + onboardingCompleted immediately
+    try {
+      await supabase
+        .from("students")
+        .update({
+          name: cleanName,
+          goal: cleanGoal,
+          target_goal: cleanGoal,
+          target_exam: cleanGoal,
+          custom_fields: mergedCustomFields,
+          last_active_at: nowIso,
+        })
+        .eq("id", studentId);
+    } catch (_) {}
+
+    // Initialize student entitlement
+    await getOrCreateStudentEntitlement(studentId, "independent_direct", [String(user._id)]).catch(() => {});
+
+    const sessionId = Date.now().toString() + "_" + Math.random().toString(36).substring(2, 11);
+    user.currentSessionId = sessionId;
+    user.lastActiveAt = new Date();
+    await user.save().catch(() => {});
+
+    const fullToken = generateToken({
+      id: user._id,
+      studentId,
+      name: cleanName,
+      email: cleanEmail || user.email || student.email || "",
+      phone: last10 || user.phone || student.phone || "",
+      enrollmentNumber: student.enrollmentNumber || "",
+      role: "student",
+      student_type: "independent_direct",
+      sessionId,
+    });
+
+    return res.json({
+      success: true,
+      message: "Onboarding completed successfully!",
+      token: fullToken,
+      role: "student",
+      userType: "student",
+      studentType: "independent_direct",
+      isDirectStudent: true,
+      student: {
+        id: studentId,
+        _id: studentId,
+        name: cleanName,
+        phone: last10 || student.phone || "",
+        email: cleanEmail || student.email || "",
+        goal: cleanGoal,
+        targetGoal: cleanGoal,
+        targetExam: cleanGoal,
+        enrollmentNumber: student.enrollmentNumber || "",
+        customFields: mergedCustomFields,
+      },
+      user: {
+        id: String(user._id),
+        _id: String(user._id),
+        name: cleanName,
+        phone: last10 || user.phone || "",
+        email: cleanEmail || user.email || "",
+        role: "student",
+        student_type: "independent_direct",
+        enrollmentNumber: student.enrollmentNumber || "",
+      },
+    });
+  } catch (error) {
+    console.error("completeStudentOnboarding error:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Could not complete onboarding. Please try again.",
+    });
   }
 };
 

@@ -1,7 +1,21 @@
 import nodemailer from "nodemailer";
 import SystemSetting from "../models/SystemSetting.js";
 
-export const getSmtpConfig = async () => {
+const SMTP_CONFIG_RAM_TTL_MS = 5 * 60 * 1000; // 5 minutes
+let _smtpConfigCache = null;
+let _smtpConfigCacheAt = 0;
+
+export const invalidateSmtpConfigCache = () => {
+  _smtpConfigCache = null;
+  _smtpConfigCacheAt = 0;
+};
+
+export const getSmtpConfig = async ({ forceRefresh = false } = {}) => {
+  const now = Date.now();
+  if (!forceRefresh && _smtpConfigCache && now - _smtpConfigCacheAt < SMTP_CONFIG_RAM_TTL_MS) {
+    return _smtpConfigCache;
+  }
+
   try {
     const setting = await SystemSetting.findOne({ key: "smtp_settings" });
     if (setting && setting.value) {
@@ -13,7 +27,7 @@ export const getSmtpConfig = async () => {
           val = {};
         }
       }
-      return {
+      const cfg = {
         host: val.host || process.env.SMTP_HOST,
         port: val.port || process.env.SMTP_PORT || 587,
         user: val.user || process.env.SMTP_USER,
@@ -21,11 +35,14 @@ export const getSmtpConfig = async () => {
         from: val.from || process.env.SMTP_FROM || `"Classtech" <support@classtech.in>`,
         brevoApiKey: val.brevoApiKey || process.env.BREVO_API_KEY
       };
+      _smtpConfigCache = cfg;
+      _smtpConfigCacheAt = now;
+      return cfg;
     }
   } catch (error) {
     console.error("Error reading SMTP settings from DB, using fallback:", error);
   }
-  return {
+  const fallback = {
     host: process.env.SMTP_HOST,
     port: process.env.SMTP_PORT || 587,
     user: process.env.SMTP_USER,
@@ -33,6 +50,9 @@ export const getSmtpConfig = async () => {
     from: process.env.SMTP_FROM || `"Classtech" <support@classtech.in>`,
     brevoApiKey: process.env.BREVO_API_KEY
   };
+  _smtpConfigCache = fallback;
+  _smtpConfigCacheAt = now;
+  return fallback;
 };
 
 export const sendResetEmail = async (email, name, resetLink) => {
