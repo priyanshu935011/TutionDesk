@@ -36,6 +36,34 @@ async function harvestAiLog({ userId, studentId, taskType, prompt, response, met
 // Fallback in-memory / local storage for resilient operation
 const localSessions = new Map();
 const localUsage = new Map();
+const greetingAudioCache = new Map(); // key -> { audioBase64, speaker }
+
+function buildShortCrispGreeting({ language = "Hinglish", teachingMode = "ask_anything", chapter = "", isResuming = false }) {
+  const lang = String(language || "Hinglish").toLowerCase().trim();
+  const cleanChapter = String(chapter || "").trim();
+
+  if (isResuming) {
+    if (lang === "english") return "Welcome back! Ready to pick up right where we left off?";
+    if (lang === "hindi") return "वापस आने के लिए स्वागत है! चलो वहीं से आगे बढ़ते हैं।";
+    return "Welcome back! Chalo wahin se aage continue karte hain—bolo?";
+  }
+
+  if (teachingMode === "learn_chapter" && cleanChapter) {
+    if (lang === "english") return `Hey! Ready to master ${cleanChapter} step by step?`;
+    if (lang === "hindi") return `नमस्ते! चलो आज ${cleanChapter} अच्छे से समझते हैं।`;
+    return `Namaste! Chalo aaj ${cleanChapter} easy tareeke se samajhte hain.`;
+  }
+
+  if (teachingMode === "practice_test" && cleanChapter) {
+    if (lang === "english") return `Hey! Ready for a quick oral viva on ${cleanChapter}?`;
+    if (lang === "hindi") return `नमस्ते! ${cleanChapter} का क्विक वाइवा शुरू करें?`;
+    return `Namaste! ${cleanChapter} ka quick viva shuru karein?`;
+  }
+
+  if (lang === "english") return "Hey! Tell me, what are we solving today?";
+  if (lang === "hindi") return "नमस्ते! बताओ, आज कौन सा टॉपिक समझना है?";
+  return "Namaste! Bolo, aaj kya samajhna hai?";
+}
 
 // 5 Core Tutor Personalities Configuration
 export const TUTOR_PROFILES = [
@@ -222,13 +250,15 @@ export async function startTutorSession({
   previousDurationSeconds = 0,
 }) {
   const effectiveId = String(studentId || userId || "guest");
+  const tutor = TUTOR_PROFILES.find((t) => t.id === tutorId) || TUTOR_PROFILES[0];
+
+  // Parallelize quota config + usage check for instant session startup
   const quotaConfig = await getStudentActiveQuotaConfig(studentId || userId, [userId, studentId]);
   const isPremium = quotaConfig.isPremium;
   const tutorLimitMinutes = Number(quotaConfig.aiTutor.limit);
   const tutorPeriod = quotaConfig.aiTutor.period || "daily";
   const isUnlimited = tutorLimitMinutes < 0;
 
-  const tutor = TUTOR_PROFILES.find((t) => t.id === tutorId) || TUTOR_PROFILES[0];
   if (tutor.subscriptionTier === "premium" && !isPremium) {
     const err = new Error("This AI Tutor personality is exclusively available for ClassTech Premium students.");
     err.status = 403;
@@ -286,75 +316,45 @@ export async function startTutorSession({
 
   localSessions.set(sessionId, session);
 
-  const recentResumeContext = isResuming
-    ? normalizedHistory
-        .slice(-6)
-        .map((m) => `${m.role === "user" ? "Student" : "Tutor"}: ${m.content}`)
-        .join("\n")
-    : "";
+  // Instant short & crisp 1-line greeting (0ms LLM cost, pre-cached audio per tutor + language)
+  const initialGreeting = buildShortCrispGreeting({
+    language: session.language,
+    teachingMode: session.teachingMode,
+    chapter: session.chapter,
+    isResuming,
+  });
 
-  const modeOpeningHint =
-    session.teachingMode === "learn_chapter"
-      ? session.chapter
-        ? `You are going to teach the full chapter "${session.chapter}" deeply step-by-step like a dedicated personal tutor. Start with a warm hook and begin Part 1 right away or confirm where to begin.`
-        : `Ask warmly which chapter they want to learn deeply from start to finish today.`
-      : session.teachingMode === "practice_test"
-      ? session.chapter
-        ? `You are starting an interactive oral viva/practice test on "${session.chapter}". Greet warmly and immediately ask Question 1!`
-        : `Greet warmly and ask which chapter or topic they want to take an oral viva on today.`
-      : `Greet warmly and invite the student to ask any doubt or snap a question with the camera.`;
-
-  const greetingPrompt = isResuming
-    ? `You are resuming a previous 1-on-1 tutoring session on ClassTech in ${session.language}.
-Chapter/Topic: ${session.chapter || "Previous topic"}
-Mode: ${session.teachingMode}
-Previous conversation:
-${recentResumeContext}
-
-Warmly welcome the student back in 1-2 short spoken sentences, briefly mention where you left off last time, and invite them to continue right from that point!`
-    : `You are starting a live 1-on-1 oral teaching session on ClassTech in ${session.language}.
-Chapter/Topic: ${session.chapter || "Open / Student will tell you"}
-Mode: ${session.teachingMode}
-${modeOpeningHint}
-Provide a warm, energetic, human opening remark (1-2 short spoken sentences, no markdown).`;
-
-  let initialGreeting = "";
-  try {
-    initialGreeting = await streamGeminiVoice({
-      prompt: greetingPrompt,
-      systemInstruction: tutor.systemPrompt,
-      temperature: 0.45,
-      maxOutputTokens: 100,
-    });
-  } catch (_) {}
-  if (!initialGreeting || !initialGreeting.trim()) {
-    initialGreeting = await callGemini(greetingPrompt, tutor.systemPrompt, {
-      userId,
-      studentId,
-      taskType: "AI_VOICE_TUTOR_GREETING",
-      metadata: { sessionId, tutorId, subject, chapter, language },
-    });
-  } else {
-    initialGreeting = formatDisplayMath(initialGreeting.trim());
-  }
-
-  // Synthesize Sarvam AI voice audio for greeting using this tutor's distinct speaker
   let initialGreetingAudio = null;
   let usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
-  try {
-    const ttsRes = await sarvamService.textToSpeech({
-      text: initialGreeting,
-      tutorId: tutor.id,
-      gender: tutor.gender,
-      speaker: usedSpeaker,
-      language,
-    });
-    if (ttsRes.success && ttsRes.audioBase64) {
-      initialGreetingAudio = ttsRes.audioBase64;
-      usedSpeaker = ttsRes.speaker || usedSpeaker;
+  const cacheKey = `${tutor.id}|${session.language}|${initialGreeting}`;
+  const cachedGreeting = greetingAudioCache.get(cacheKey);
+  if (cachedGreeting) {
+    initialGreetingAudio = cachedGreeting.audioBase64;
+    usedSpeaker = cachedGreeting.speaker || usedSpeaker;
+  } else {
+    try {
+      const ttsRes = await safeSarvamTts(
+        {
+          text: initialGreeting,
+          tutorId: tutor.id,
+          gender: tutor.gender,
+          speaker: usedSpeaker,
+          language,
+        },
+        2800
+      );
+      if (ttsRes.success && ttsRes.audioBase64) {
+        initialGreetingAudio = ttsRes.audioBase64;
+        usedSpeaker = ttsRes.speaker || usedSpeaker;
+        if (greetingAudioCache.size > 100) greetingAudioCache.clear();
+        greetingAudioCache.set(cacheKey, {
+          audioBase64: initialGreetingAudio,
+          speaker: usedSpeaker,
+        });
+      }
+    } catch (ttsErr) {
+      console.warn("[AiTutorService] Initial greeting Sarvam TTS error:", ttsErr.message);
     }
-  } catch (ttsErr) {
-    console.warn("[AiTutorService] Initial greeting Sarvam TTS error:", ttsErr.message);
   }
 
   session.messages.push({
@@ -622,20 +622,21 @@ ${modeDirective}
 Recent context:
 ${recentTurns}
 
-You are ${tutor.name} teaching live in ${session.language} on a digital notebook board.
-${hasImage ? "Read the question from the attached image carefully and start solving & explaining it step-by-step immediately." : "Explain the derivation/solution step-by-step while writing each step cleanly on the notebook board."}
+You are ${tutor.name}, a real Indian personal tuition teacher explaining this live in ${session.language} on a phone call while writing steps on a notebook board.
+${hasImage ? "Read the question from the attached image carefully and explain the FULL solution step by step." : "Explain the FULL solution step by step out loud — NEVER just repeat the question or skip steps."}
 
-STRICT OUTPUT FORMAT — output ONLY valid NDJSON (one compact JSON object per line, NO markdown code fences, NO extra text outside JSON lines):
-{"step":1,"speak":"Natural spoken ${session.language} explanation for this step (1-2 crisp sentences, spoken like a real human tutor — no raw symbols or LaTeX in speak).","boardTitle":"Step 1: Given Data","boardContent":"Clean mathematical/chemical notation for the notebook (use Unicode like ², ³, √, ×, ÷, →, ⇌, H₂SO₄, Δ, θ, π, or clear equations)","boardType":"given"}
-{"step":2,"speak":"...","boardTitle":"Step 2: Formula / Concept","boardContent":"...","boardType":"formula"}
-{"step":3,"speak":"...","boardTitle":"Step 3: Step-by-Step Working","boardContent":"...","boardType":"step"}
-{"step":4,"speak":"...","boardTitle":"Final Answer","boardContent":"...","boardType":"answer"}
+OUTPUT FORMAT (CRITICAL — EASY & RELIABLE):
+Write each step as a single line starting with \`STEP:\` followed by \`Title || Board Equation || Natural Spoken Explanation\`.
+Example:
+STEP: Formula || ax² + bx + c = 0, x = (-b ± √(b² - 4ac)) / 2a || Achha dekho, ye quadratic equation hai, toh hum quadratic formula lagayenge.
+STEP: Substitute Values || a = 2, b = 5, c = -3 → D = 25 + 24 = 49 || Yahan a hai two, b hai five, aur c hai minus three. Discriminant nikalte hain—five squared hua twenty five, plus twenty four equals forty nine.
+STEP: Final Answer || x = 1/2 or x = -3 || Forty nine ka square root seven hota hai, toh x ki do values aayi—half aur minus three. Clear hua?
 
 RULES:
-- Keep 3 to 5 clear steps (never overwhelm).
-- Each "speak" MUST sound like a warm, real Indian teacher talking aloud — use short breathable sentences, natural encouragement, and SPOKEN words for math/chemistry ("x squared", "H two S O four", "equals") with ZERO raw symbols, markdown, or LaTeX inside "speak".
-- Put clean visual Unicode notation strictly inside "boardContent" matching what you say in "speak".
-- boardType must be one of: "given", "formula", "step", "reaction", "answer".`
+- Give 3 to 5 crystal-clear teaching steps.
+- NEVER just repeat the question as your only step — actually teach WHY each step works and do every calculation aloud in plain spoken words.
+- In the Spoken Explanation (after the second \`||\`), use ZERO markdown, ZERO LaTeX, and speak math naturally ("two x squared", "equals", "H two S O four").
+- Put clean Unicode math/chemistry strictly in the Board Equation (between the first and second \`||\`).`
     : `Student says: "${effectiveSpeech}"
 ${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 natural words like 'Haan bolo—' or 'Sure, go ahead—' and pivot immediately to their question.)" : ""}
 ${autoSubjectDirective}
@@ -643,8 +644,11 @@ ${modeDirective}
 Recent context:
 ${recentTurns}
 
-Respond naturally as ${tutor.name} in ${session.language} like a real, warm human tutor sitting right next to the student.
-Start immediately with a crisp, natural first sentence (7-14 words) so the student hears your voice right away, followed by ${session.teachingMode === "learn_chapter" ? "2-3 clear conversational teaching sentences plus a varied 1-line check-in" : "1-2 warm, clear spoken sentences"}.
+Respond naturally as ${tutor.name} in ${session.language} like a real, caring Indian tuition teacher talking on a phone call.
+ACTUALLY EXPLAIN THE CONCEPT CLEARLY (never just repeat the student's question):
+- Start immediately with a warm, crisp first sentence (8-14 words) so the student hears your voice right away.
+- Follow with 3-4 clear, conversational teaching sentences that explain *why* it works + give a concrete everyday or textbook example.
+- End with a natural 1-line check-in ("Samajh aaya?", "Ek example try karein?").
 Speak any math or chemistry in plain spoken words ("x squared", "H two O", "nine point eight meters per second squared"). Never use markdown, asterisks, bullet points, raw LaTeX, or emojis.`;
 
   let sentenceBuffer = "";
@@ -751,8 +755,35 @@ Speak any math or chemistry in plain spoken words ("x squared", "H two O", "nine
   const extractBoardLines = () => {
     while (lineBuffer.includes("\n")) {
       const nlIdx = lineBuffer.indexOf("\n");
-      const rawLine = lineBuffer.slice(0, nlIdx);
+      const rawLine = lineBuffer.slice(0, nlIdx).trim();
       lineBuffer = lineBuffer.slice(nlIdx + 1);
+      if (!rawLine) continue;
+
+      // Primary resilient format: STEP: Title || Board Equation || Spoken Explanation
+      if (/^STEP\s*:/i.test(rawLine) && rawLine.includes("||")) {
+        const body = rawLine.replace(/^STEP\s*:/i, "").trim();
+        const parts = body.split("||").map((p) => p.trim());
+        const boardTitle = parts[0] || `Step ${collectedBoardSteps.length + 1}`;
+        const boardContent = parts[1] || "";
+        const speakText = parts.slice(2).join(" ").trim() || boardContent;
+        const lowerTitle = boardTitle.toLowerCase();
+        const boardType = lowerTitle.includes("answer")
+          ? "answer"
+          : lowerTitle.includes("formula")
+          ? "formula"
+          : lowerTitle.includes("given")
+          ? "given"
+          : "step";
+        dispatchChunk(speakText, {
+          step: collectedBoardSteps.length + 1,
+          boardTitle,
+          boardContent: boardContent || speakText,
+          boardType,
+        });
+        continue;
+      }
+
+      // Backward-compatible NDJSON fallback
       const parsed = parseBoardStepLine(rawLine);
       if (parsed) {
         dispatchChunk(parsed.speak, parsed);
@@ -763,8 +794,8 @@ Speak any math or chemistry in plain spoken words ("x squared", "H two O", "nine
   const fullRawReply = await streamGeminiVoice({
     prompt,
     systemInstruction: tutor.systemPrompt,
-    temperature: useBoard ? 0.25 : 0.4,
-    maxOutputTokens: useBoard ? 850 : 220,
+    temperature: useBoard ? 0.3 : 0.45,
+    maxOutputTokens: useBoard ? 950 : 340,
     imageBase64: hasImage ? imageBase64 : null,
     imageMimeType,
     signal,
@@ -784,15 +815,15 @@ Speak any math or chemistry in plain spoken words ("x squared", "H two O", "nine
   if (!signal?.aborted) {
     if (useBoard) {
       if (lineBuffer.trim().length > 0) {
-        const parsed = parseBoardStepLine(lineBuffer.trim());
-        if (parsed) {
-          dispatchChunk(parsed.speak, parsed);
-        } else if (nextChunkIndex === 0 && fullRawReply) {
-          // Graceful fallback if model returned plain prose instead of NDJSON
-          dispatchChunk(fullRawReply, {
+        lineBuffer += "\n";
+        extractBoardLines();
+        if (nextChunkIndex === 0 && fullRawReply) {
+          // Graceful fallback if model returned plain prose instead of STEP lines
+          const cleanProse = fullRawReply.replace(/^STEP\s*:/gim, "").replace(/\|\|/g, " ").trim();
+          dispatchChunk(cleanProse, {
             step: 1,
             boardTitle: "Step-by-Step Solution",
-            boardContent: fullRawReply,
+            boardContent: cleanProse,
             boardType: "step",
           });
         }

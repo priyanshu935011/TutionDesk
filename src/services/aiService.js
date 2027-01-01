@@ -179,7 +179,7 @@ export const BALANCED_OPENAI_TOOL_MODELS = {
   qotd: "gpt-4.1-mini",
   flashcards: "gpt-4o-mini",
   mistake_book: "gpt-4o-mini",
-  voice_tutor_text: "gpt-4.1-nano",
+  voice_tutor_text: "gpt-4.1-mini",
   voice_tutor_image: "gpt-4o-mini",
   default: "gpt-4o-mini",
 };

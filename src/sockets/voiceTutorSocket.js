@@ -1,6 +1,10 @@
 import jwt from "jsonwebtoken";
-import aiTutorService from "../services/aiTutorService.js";
+import aiTutorService, { TUTOR_PROFILES } from "../services/aiTutorService.js";
 import sarvamService from "../services/sarvamService.js";
+import {
+  getOrCreateGeminiLiveSession,
+  closeGeminiLiveSession,
+} from "../services/geminiLiveService.js";
 import { recordStudentActivity } from "../services/streakService.js";
 
 /**
@@ -33,8 +37,15 @@ export function registerVoiceTutorSocket(io) {
     let currentSessionId = null;
     let currentStudentId = socket.data.verifiedStudentId || null;
     let activeAbortController = null;
+    let liveSession = null;
+    let liveDisabledForSession = false;
 
     const abortActiveTurn = () => {
+      if (liveSession) {
+        try {
+          liveSession.interrupt();
+        } catch (_) {}
+      }
       if (activeAbortController) {
         try {
           activeAbortController.abort();
@@ -46,7 +57,13 @@ export function registerVoiceTutorSocket(io) {
     // 1. Join / Initialize Voice Session
     socket.on("tutor:join", async (data, ack) => {
       try {
-        const { sessionId } = data || {};
+        const {
+          sessionId,
+          tutorId = "aarav",
+          language = "Hinglish",
+          teachingMode = "ask_anything",
+          chapter = "",
+        } = data || {};
         currentSessionId = sessionId;
         // Bind to verified JWT studentId (ignore spoofed client studentId)
         currentStudentId = socket.data.verifiedStudentId || currentStudentId;
@@ -57,11 +74,32 @@ export function registerVoiceTutorSocket(io) {
 
         const sarvam = await sarvamService.getSarvamConfig();
 
+        // Pre-warm Gemini 2.5 Flash Live Native Audio WebSocket in background (0ms block on join!)
+        if (sessionId && !liveDisabledForSession) {
+          const tutor = TUTOR_PROFILES.find((t) => t.id === tutorId) || TUTOR_PROFILES[0];
+          liveSession = getOrCreateGeminiLiveSession({
+            sessionId,
+            tutorId: tutor.id,
+            tutorName: tutor.name,
+            tutorPersona: tutor.systemPrompt,
+            language,
+            teachingMode,
+            chapter,
+          });
+          liveSession.connect(5000).catch((err) => {
+            console.warn("[VoiceTutorSocket] Gemini Live pre-warm fallback:", err.message);
+            liveDisabledForSession = true;
+            closeGeminiLiveSession(sessionId);
+            liveSession = null;
+          });
+        }
+
         const responsePayload = {
           success: true,
           sessionId,
           sarvamEnabled: sarvam.isEnabled,
           streamingEnabled: true,
+          geminiLiveEnabled: !liveDisabledForSession,
           message: "Connected to ClassTech AI Voice Tutor",
         };
 
@@ -137,35 +175,71 @@ export function registerVoiceTutorSocket(io) {
           message: hasImage ? "Reading your question..." : "Tutor is responding...",
         });
 
-        // Stream Gemini -> Step / Sentence Split -> Parallel Sarvam TTS -> Ordered Chunks
-        const result = await aiTutorService.streamInteractWithTutor({
-          sessionId,
-          userSpeech: (finalSpeech || "").trim(),
-          imageBase64: hasImage ? imageBase64 : null,
-          imageMimeType,
-          sessionMeta: {
-            ...sessionMeta,
-            studentId: currentStudentId || sessionMeta?.studentId,
-            language: sessionMeta?.language || language,
-          },
-          isInterruption: isInterruption === true,
-          signal: abortController.signal,
-          onChunk: (chunk) => {
-            if (abortController.signal.aborted) return;
-            socket.emit("tutor:chunk", {
-              sessionId,
-              turnId,
-              chunkIndex: chunk.chunkIndex,
-              text: chunk.text,
-              audioBase64: chunk.audioBase64 || null,
-              boardStep: chunk.boardStep || null,
-              voiceProvider: chunk.voiceProvider || "native",
-              speaker: chunk.speaker,
-              tutorName: chunk.tutorName,
-              timestamp: new Date().toISOString(),
+        // Primary: Gemini 2.5 Flash Live Native Audio (~0.4-0.7s latency) with seamless fallback
+        let result = null;
+        if (!liveDisabledForSession && liveSession && !abortController.signal.aborted) {
+          try {
+            result = await liveSession.sendTurn({
+              userSpeech: (finalSpeech || "").trim(),
+              imageBase64: hasImage ? imageBase64 : null,
+              imageMimeType,
+              signal: abortController.signal,
+              onChunk: (chunk) => {
+                if (abortController.signal.aborted) return;
+                socket.emit("tutor:chunk", {
+                  sessionId,
+                  turnId,
+                  chunkIndex: chunk.chunkIndex,
+                  text: chunk.text,
+                  audioBase64: chunk.audioBase64 || null,
+                  boardStep: chunk.boardStep || null,
+                  voiceProvider: chunk.voiceProvider || "gemini_live",
+                  speaker: chunk.speaker,
+                  tutorName: chunk.tutorName,
+                  timestamp: new Date().toISOString(),
+                });
+              },
             });
-          },
-        });
+          } catch (liveErr) {
+            console.warn("[VoiceTutorSocket] Gemini Live turn fallback:", liveErr.message);
+            liveDisabledForSession = true;
+            closeGeminiLiveSession(sessionId);
+            liveSession = null;
+            result = null;
+          }
+        }
+
+        // Resilient Fallback: OpenAI gpt-4.1-mini Streaming + Step Board + Parallel Sarvam TTS
+        if (!result && !abortController.signal.aborted) {
+          result = await aiTutorService.streamInteractWithTutor({
+            sessionId,
+            userSpeech: (finalSpeech || "").trim(),
+            imageBase64: hasImage ? imageBase64 : null,
+            imageMimeType,
+            sessionMeta: {
+              ...sessionMeta,
+              studentId: currentStudentId || sessionMeta?.studentId,
+              language: sessionMeta?.language || language,
+            },
+            isInterruption: isInterruption === true,
+            signal: abortController.signal,
+            onChunk: (chunk) => {
+              if (abortController.signal.aborted) return;
+              socket.emit("tutor:chunk", {
+                sessionId,
+                turnId,
+                chunkIndex: chunk.chunkIndex,
+                text: chunk.text,
+                audioBase64: chunk.audioBase64 || null,
+                boardStep: chunk.boardStep || null,
+                voiceProvider: chunk.voiceProvider || "native",
+                speaker: chunk.speaker,
+                tutorName: chunk.tutorName,
+                timestamp: new Date().toISOString(),
+              });
+            },
+          });
+        }
 
         if (abortController.signal.aborted) return;
 
@@ -221,6 +295,8 @@ export function registerVoiceTutorSocket(io) {
       abortActiveTurn();
       try {
         const { sessionId = currentSessionId, durationSeconds = 60 } = data || {};
+        if (sessionId) closeGeminiLiveSession(sessionId);
+        liveSession = null;
         const result = await aiTutorService.endTutorSession({
           sessionId,
           durationSeconds: parseInt(durationSeconds || 60, 10),
@@ -237,8 +313,10 @@ export function registerVoiceTutorSocket(io) {
     socket.on("disconnect", () => {
       abortActiveTurn();
       if (currentSessionId) {
+        closeGeminiLiveSession(currentSessionId);
         socket.leave(currentSessionId);
       }
+      liveSession = null;
     });
   });
 }
