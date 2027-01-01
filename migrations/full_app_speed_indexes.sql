@@ -134,3 +134,10 @@ ANALYZE public.products;
 ANALYZE public.test_series;
 ANALYZE public.payments;
 ANALYZE public.attendance;
+
+-- 6. Student Premium & Entitlements fast lookup indexes
+CREATE INDEX IF NOT EXISTS idx_student_entitlements_student_id
+  ON public.student_entitlements (student_id);
+
+CREATE INDEX IF NOT EXISTS idx_student_packages_tier_active
+  ON public.student_packages (tier, is_active);

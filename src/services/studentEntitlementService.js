@@ -5,6 +5,65 @@ import StudentPackage from "../models/StudentPackage.js";
 // In-memory fallback if Redis is unavailable
 const memoryLedger = new Map();
 
+// L1 RAM + Redis cache for student_packages (changes rarely, read on every Premium/Quota request)
+const STUDENT_PACKAGES_REDIS_KEY = "student_packages:all:v1";
+const STUDENT_PACKAGES_RAM_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const STUDENT_PACKAGES_REDIS_TTL_SEC = 10 * 60; // 10 minutes
+let _packagesRamCache = null;
+let _packagesRamCacheAt = 0;
+let _defaultPackagesEnsured = false;
+
+export async function invalidateStudentPackagesCache() {
+  _packagesRamCache = null;
+  _packagesRamCacheAt = 0;
+  try {
+    if (redisClient && redisClient.isOpen) {
+      await redisClient.del(STUDENT_PACKAGES_REDIS_KEY);
+    }
+  } catch (_) {}
+}
+
+export async function getCachedStudentPackages({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && Array.isArray(_packagesRamCache) && now - _packagesRamCacheAt < STUDENT_PACKAGES_RAM_TTL_MS) {
+    return _packagesRamCache;
+  }
+
+  if (!forceRefresh) {
+    try {
+      if (redisClient && redisClient.isOpen) {
+        const raw = await redisClient.get(STUDENT_PACKAGES_REDIS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            _packagesRamCache = parsed;
+            _packagesRamCacheAt = now;
+            return parsed;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (!_defaultPackagesEnsured) {
+    await ensureDefaultPackages();
+    _defaultPackagesEnsured = true;
+  }
+
+  const rows = (await StudentPackage.find()) || [];
+  const list = Array.isArray(rows) ? rows : [];
+  if (list.length > 0) {
+    _packagesRamCache = list;
+    _packagesRamCacheAt = now;
+    try {
+      if (redisClient && redisClient.isOpen) {
+        await redisClient.setEx(STUDENT_PACKAGES_REDIS_KEY, STUDENT_PACKAGES_REDIS_TTL_SEC, JSON.stringify(list));
+      }
+    } catch (_) {}
+  }
+  return list;
+}
+
 /**
  * Default Master Packages for Classtech Student Ecosystem
  */
@@ -285,8 +344,7 @@ function sortPremiumPackagesMonthlyFirst(list = []) {
 
 async function findActivePremiumPackage() {
   try {
-    await ensureDefaultPackages();
-    const allPkgs = await StudentPackage.find();
+    const allPkgs = await getCachedStudentPackages();
     const list = sortPremiumPackagesMonthlyFirst(Array.isArray(allPkgs) ? allPkgs : []);
     return (
       list.find((p) => isPremiumPackageDoc(p) && p.isActive !== false && p.is_active !== false) ||
@@ -328,7 +386,7 @@ export async function getStudentActiveQuotaConfig(studentId, extraIds = []) {
 
   if (!activePkg) {
     try {
-      const allPkgs = await StudentPackage.find();
+      const allPkgs = await getCachedStudentPackages();
       const list = Array.isArray(allPkgs) ? allPkgs : [];
       if (isPremium) {
         const sortedList = sortPremiumPackagesMonthlyFirst(list);
@@ -461,6 +519,7 @@ export async function updateTierFlashcardLimits({ freeLimit, premiumLimit }) {
     } catch (_) {}
   }
 
+  await invalidateStudentPackagesCache();
   return results;
 }
 

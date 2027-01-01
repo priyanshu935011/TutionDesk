@@ -25,6 +25,8 @@ import {
   updateTierFlashcardLimits,
   addStudentPremiumFlashcards,
   normalizePackageQuotas,
+  getCachedStudentPackages,
+  invalidateStudentPackagesCache,
 } from "../services/studentEntitlementService.js";
 import { sendSMSOTP, isDummyPhoneNumber } from "../utils/smsHelper.js";
 import { sendOTPEmail } from "../utils/mailer.js";
@@ -834,8 +836,7 @@ export const getStorePackages = async (req, res) => {
 
 export const getPremiumPackageDetails = async (req, res) => {
   try {
-    await ensureDefaultPackages();
-    const allPackages = (await StudentPackage.find()) || [];
+    const allPackages = await getCachedStudentPackages();
 
     const serializePlan = (p) => {
       const q = normalizePackageQuotas(p);
@@ -921,18 +922,23 @@ export const getPremiumPackageDetails = async (req, res) => {
     let packageExpiresAt = null;
     if (studentId) {
       try {
-        const ent = await getOrCreateStudentEntitlement(
-          studentId,
-          "independent_direct",
-          altUserId ? [altUserId] : []
-        );
-        let altEnt = null;
-        if (altUserId && (ent?.tier || "").toLowerCase() !== "premium") {
-          altEnt = await StudentEntitlement.findOne({ studentId: altUserId }).catch(() => null);
-        }
-        const student =
-          (await Student.findById(studentId).catch(() => null)) ||
-          (altUserId ? await Student.findById(altUserId).catch(() => null) : null);
+        const [ent, primaryStudent] = await Promise.all([
+          getOrCreateStudentEntitlement(
+            studentId,
+            "independent_direct",
+            altUserId ? [altUserId] : []
+          ),
+          Student.findById(studentId).skipRecords().catch(() => null),
+        ]);
+        const [altEnt, fallbackStudent] = await Promise.all([
+          altUserId && (ent?.tier || "").toLowerCase() !== "premium"
+            ? StudentEntitlement.findOne({ studentId: altUserId }).catch(() => null)
+            : Promise.resolve(null),
+          !primaryStudent && altUserId
+            ? Student.findById(altUserId).skipRecords().catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const student = primaryStudent || fallbackStudent;
         const entIsActivePremium =
           (ent?.tier || "").toLowerCase() === "premium" &&
           (!ent?.packageExpiresAt || new Date(ent.packageExpiresAt) >= new Date());
@@ -1099,6 +1105,7 @@ export const updateAdminPremiumPackageDetails = async (req, res) => {
     }
 
     const updated = await StudentPackage.findByIdAndUpdate(premiumPkg._id || premiumPkg.id, updates, { new: true });
+    await invalidateStudentPackagesCache();
 
     return res.json({
       success: true,
@@ -1662,6 +1669,7 @@ export const createOrUpdateStudentPackage = async (req, res) => {
     } else {
       pkg = await StudentPackage.create(payload);
     }
+    await invalidateStudentPackagesCache();
 
     return res.json({ success: true, message: "Package saved successfully.", package: pkg });
   } catch (error) {
