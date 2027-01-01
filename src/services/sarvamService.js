@@ -10,10 +10,10 @@ const VALID_BULBUL_SPEAKERS = [
 
 // Dedicated distinct speaker & pace per AI Tutor persona
 export const TUTOR_VOICE_MAP = {
-  aarav: { speaker: "shubh", pace: 1.02 },      // Friendly, warm young male
-  anaya: { speaker: "ritu", pace: 1.0 },        // Encouraging, expressive female
-  professor: { speaker: "ratan", pace: 0.96 },  // Deep, academic scholarly male
-  coach: { speaker: "dev", pace: 1.08 },        // Energetic, crisp exam coach
+  aarav: { speaker: "shubh", pace: 1.0 },       // Friendly, warm young male
+  anaya: { speaker: "ritu", pace: 0.99 },       // Encouraging, expressive female
+  professor: { speaker: "ratan", pace: 0.95 },  // Deep, academic scholarly male
+  coach: { speaker: "dev", pace: 1.06 },        // Energetic, crisp exam coach
   examiner: { speaker: "amit", pace: 0.98 },    // Firm, authoritative viva examiner
 };
 
@@ -185,7 +185,7 @@ export async function textToSpeech({
   const model = "bulbul:v3";
 
   try {
-    const payload = {
+    const basePayload = {
       text: speechText,
       language_code: targetLanguageCode,
       speaker: selectedSpeaker,
@@ -193,19 +193,48 @@ export async function textToSpeech({
       pace: Number(speechPace) || 1.0,
       speech_sample_rate: 16000, // 16kHz cuts synthesis & transfer size by ~60% for low latency
     };
+    const enhancedPayload = {
+      ...basePayload,
+      enable_preprocessing: true,
+      temperature: 0.65,
+    };
 
-    const response = await axios.post(
-      `${SARVAM_BASE_URL}/text-to-speech`,
-      payload,
-      {
-        headers: {
-          "api-subscription-key": config.apiKey,
-          "Content-Type": "application/json",
-        },
-        timeout: 12000,
-        signal,
+    let response;
+    try {
+      response = await axios.post(
+        `${SARVAM_BASE_URL}/text-to-speech`,
+        enhancedPayload,
+        {
+          headers: {
+            "api-subscription-key": config.apiKey,
+            "Content-Type": "application/json",
+          },
+          timeout: 12000,
+          signal,
+        }
+      );
+    } catch (firstErr) {
+      if (firstErr.name === "CanceledError" || firstErr.code === "ERR_CANCELED") {
+        throw firstErr;
       }
-    );
+      // Graceful fallback if Sarvam rejects optional expressiveness params
+      if (firstErr.response?.status === 400 || firstErr.response?.status === 422) {
+        response = await axios.post(
+          `${SARVAM_BASE_URL}/text-to-speech`,
+          basePayload,
+          {
+            headers: {
+              "api-subscription-key": config.apiKey,
+              "Content-Type": "application/json",
+            },
+            timeout: 12000,
+            signal,
+          }
+        );
+      } else {
+        throw firstErr;
+      }
+    }
 
     const audios = response.data?.audios;
     if (Array.isArray(audios) && audios.length > 0 && audios[0]) {

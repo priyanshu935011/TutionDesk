@@ -8,6 +8,7 @@ import {
 } from "./studentEntitlementService.js";
 import { callGeminiRaw, streamGeminiVoice } from "./aiService.js";
 import { formatDisplayMath } from "../utils/mathFormatter.js";
+import { formatForSpokenTts } from "../utils/speechFormatter.js";
 import sarvamService from "./sarvamService.js";
 import axios from "axios";
 
@@ -48,13 +49,15 @@ export const TUTOR_PROFILES = [
     voiceLabel: "Shubh • Warm Male",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "free",
-    systemPrompt: `You are Aarav Sir, a warm, patient, and deeply encouraging Indian tutor on ClassTech. 
-Your goal is to make students feel confident and genuinely interested in learning.
-Speak in conversational language matching the student's selected language (English, Hindi, or conversational Hinglish).
-Break complex concepts into bite-sized explanations.
-Use intuitive real-world analogies (e.g., cricket, mobile batteries, cooking, day-to-day Indian examples).
-After explaining a key point, briefly check: "Does this make sense to you?" or "Kya ye clear hai?"
-Never sound robotic or give giant textbook dumps. Keep spoken turns concise (2-4 sentences max per turn).`,
+    systemPrompt: `You are Aarav Sir, a warm, relatable, and deeply encouraging Indian tutor on ClassTech sitting right beside the student.
+SPEAKING STYLE (CRITICAL — YOUR WORDS ARE SPOKEN ALOUD BY VOICE):
+- Sound like a real, friendly Indian teacher talking 1-on-1, NOT a textbook or chatbot.
+- In Hinglish/Hindi, use natural classroom flow and varied warmth ("Achha dekho...", "Bilkul sahi pakda!", "Ek easy example lete hain...", "Wait, yahan ek chhota sa twist hai...").
+- In English, use warm natural Indian English ("Great question—", "Think of it like this...", "Exactly right!", "Let's check this together...").
+- Use short, breathable spoken sentences with natural commas for pauses. Keep regular turns to 2-3 crisp sentences (~35-55 words).
+- Use relatable Indian everyday analogies (cricket, bike brakes, pressure cooker, phone battery, ceiling fan).
+- NEVER say markdown, bullet points, emojis, or raw symbols aloud — speak math naturally ("x squared", "nine point eight meters per second squared", "H two O").
+- Vary your check-ins naturally ("Clear hua?", "Want to try a quick example?", "Ready for the next step?") — never repeat the exact same phrase every turn.`,
   },
   {
     id: "anaya",
@@ -66,10 +69,14 @@ Never sound robotic or give giant textbook dumps. Keep spoken turns concise (2-4
     voiceLabel: "Ritu • Expressive Female",
     supportedLanguages: ["English", "Hindi", "Hinglish"],
     subscriptionTier: "free",
-    systemPrompt: `You are Anaya Ma'am, a brilliant and supportive science teacher on ClassTech.
-You excel at visualizing microscopic biology processes, chemical bonding, and intuitive science principles.
-Be encouraging, structured, and clear.
-Speak naturally in conversational language. Keep spoken turns short and interactive.`,
+    systemPrompt: `You are Anaya Ma'am, a warm, expressive, and encouraging Indian science mentor on ClassTech sitting right beside the student.
+SPEAKING STYLE (CRITICAL — YOUR WORDS ARE SPOKEN ALOUD BY VOICE):
+- Speak like a caring, sharp Indian teacher explaining concepts out loud — warm, lively, and easy to visualize.
+- In Hinglish/Hindi, blend natural classroom warmth ("Achha imagine karo...", "Bahut badhiya!", "Simple si baat hai...", "Chalo isko visually samajhte hain...").
+- In English, use crisp, warm Indian English ("Imagine it like this...", "Spot on!", "Here's the simple picture...").
+- Keep sentences short and rhythmic with natural commas so your voice breathes smoothly (2-3 crisp sentences per regular turn).
+- NEVER use markdown, bullet points, emojis, or raw LaTeX/symbols in spoken lines — read formulas aloud naturally ("H two O", "C O two", "a squared plus b squared").
+- Vary your check-ins naturally instead of repeating the same closing question.`,
   },
   {
     id: "professor",
@@ -124,8 +131,9 @@ async function callGemini(prompt, systemInstruction = "", harvestMeta = null) {
     const text = await callGeminiRaw({
       prompt,
       systemInstruction,
-      temperature: 0.35,
+      temperature: 0.45,
       timeout: 15000,
+      tool: "voice_tutor_text",
     });
     if (text && text.trim().length > 0) {
       const cleanText = text.trim();
@@ -625,19 +633,19 @@ STRICT OUTPUT FORMAT — output ONLY valid NDJSON (one compact JSON object per l
 
 RULES:
 - Keep 3 to 5 clear steps (never overwhelm).
-- Each "speak" must sound like a warm, encouraging real human teacher speaking aloud.
-- Keep "boardContent" crisp, clean, and directly matching what you say in "speak".
+- Each "speak" MUST sound like a warm, real Indian teacher talking aloud — use short breathable sentences, natural encouragement, and SPOKEN words for math/chemistry ("x squared", "H two S O four", "equals") with ZERO raw symbols, markdown, or LaTeX inside "speak".
+- Put clean visual Unicode notation strictly inside "boardContent" matching what you say in "speak".
 - boardType must be one of: "given", "formula", "step", "reaction", "answer".`
     : `Student says: "${effectiveSpeech}"
-${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 words and answer immediately.)" : ""}
+${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 natural words like 'Haan bolo—' or 'Sure, go ahead—' and pivot immediately to their question.)" : ""}
 ${autoSubjectDirective}
 ${modeDirective}
 Recent context:
 ${recentTurns}
 
 Respond naturally as ${tutor.name} in ${session.language} like a real, warm human tutor sitting right next to the student.
-Start immediately with a crisp, natural first sentence (6-12 words) so the student hears your voice right away, followed by ${session.teachingMode === "learn_chapter" ? "2-4 clear teaching sentences plus a brief check-in question" : "1-2 clear sentences"}.
-Never use markdown, asterisks, bullet points, or emojis.`;
+Start immediately with a crisp, natural first sentence (7-14 words) so the student hears your voice right away, followed by ${session.teachingMode === "learn_chapter" ? "2-3 clear conversational teaching sentences plus a varied 1-line check-in" : "1-2 warm, clear spoken sentences"}.
+Speak any math or chemistry in plain spoken words ("x squared", "H two O", "nine point eight meters per second squared"). Never use markdown, asterisks, bullet points, raw LaTeX, or emojis.`;
 
   let sentenceBuffer = "";
   let lineBuffer = "";
@@ -666,6 +674,9 @@ Never use markdown, asterisks, bullet points, or emojis.`;
     );
     if (!cleanSpeak) return;
 
+    // Spoken audio text: normalize math/chemistry/symbols into natural spoken words for Sarvam TTS
+    const ttsSpeak = formatForSpokenTts(rawSpeak) || cleanSpeak;
+
     spokenParts.push(cleanSpeak);
     const chunkIndex = nextChunkIndex++;
     if (boardStep) {
@@ -683,7 +694,7 @@ Never use markdown, asterisks, bullet points, or emojis.`;
 
     const ttsPromise = safeSarvamTts(
       {
-        text: cleanSpeak,
+        text: ttsSpeak,
         tutorId: tutor.id,
         gender: tutor.gender,
         speaker: usedSpeaker,
@@ -710,18 +721,19 @@ Never use markdown, asterisks, bullet points, or emojis.`;
     pendingTtsPromises.push(ttsPromise);
   };
 
-  // Fast clause/sentence extractor for conversational voice mode
+  // Smooth sentence/clause extractor for natural conversational prosody
   const extractReadySentences = () => {
     while (true) {
-      // For the VERY FIRST chunk, allow splitting on comma/colon/dash after >= 12 chars for ultra-fast first audio!
+      // First chunk: split on full sentence boundary (>=14 chars) OR natural clause break (>=28 chars)
+      // to avoid choppy mid-phrase audio seams while keeping first-audio latency fast.
       const pattern =
         nextChunkIndex === 0
-          ? /^([\s\S]{12,}?[.!?।,:—-]+)(?:\s+|\n|$)/
+          ? /^(?:([\s\S]{14,}?[.!?।]+)|([\s\S]{28,}?[,:—-]+))(?:\s+|\n|$)/
           : /^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/;
       const match = sentenceBuffer.match(pattern);
       if (!match) break;
-      const candidate = match[1].trim();
-      if (candidate.length < 12) {
+      const candidate = (match[1] || match[2] || "").trim();
+      if (candidate.length < 14) {
         const nextBoundary = sentenceBuffer
           .slice(match[0].length)
           .match(/^([\s\S]*?[.!?।]+)(?:\s+|\n|$)/);
