@@ -1126,10 +1126,34 @@ const WELCOME_OFFER_DURATION_MS = 30 * 60 * 1000; // 30-minute FOMO window
 
 const rollWeightedWelcomeDiscount = () => {
   const r = Math.random();
-  if (r < 0.15) return 20;
-  if (r < 0.50) return 30;
-  if (r < 0.85) return 40;
-  return 50;
+  if (r < 0.20) return 5;
+  if (r < 0.55) return 8;
+  return 10;
+};
+
+/**
+ * Applies the extra Mystery Vault discount and snaps to the nearest *99 price
+ * (or *49 for sub-₹500 plans), strictly respecting floor prices (₹1,799 yearly / ₹249 monthly).
+ */
+const computeWelcomeDiscountedPrice = (baseAmount, discountPercent, billingCycle = "monthly") => {
+  const base = Number(baseAmount || 0);
+  const pct = Number(discountPercent || 0);
+  if (base <= 0 || pct <= 0) return Math.round(base);
+
+  const raw = base * (1 - pct / 100);
+  const isYearly = String(billingCycle || "").toLowerCase() === "yearly" || base >= 500;
+
+  let snapped;
+  if (isYearly) {
+    snapped = Math.round((raw + 1) / 100) * 100 - 1;
+    if (snapped >= base) snapped = base - 100;
+    if (base >= 1799 && snapped < 1799) snapped = 1799;
+  } else {
+    snapped = Math.round((raw + 1) / 50) * 50 - 1;
+    if (snapped >= base) snapped = Math.max(1, base - 50);
+    if (base >= 249 && snapped < 249) snapped = 249;
+  }
+  return Math.max(1, Math.round(snapped));
 };
 
 const isDirectNonInstituteStudent = (student) => {
@@ -1318,9 +1342,10 @@ export const createPackageOrder = async (req, res) => {
     const student = await Student.findById(studentId);
     const activeWelcomeOffer = getActiveWelcomeOfferFromStudent(student);
     const appliedWelcomeDiscountPercent = activeWelcomeOffer ? activeWelcomeOffer.discountPercent : 0;
+    const pkgCycle = String(pkg.billingCycle || pkg.billing_cycle || "monthly").toLowerCase();
     const finalAmount =
       baseAmount > 0 && appliedWelcomeDiscountPercent > 0
-        ? Math.max(1, Math.round(baseAmount * (1 - appliedWelcomeDiscountPercent / 100)))
+        ? computeWelcomeDiscountedPrice(baseAmount, appliedWelcomeDiscountPercent, pkgCycle)
         : baseAmount;
 
     // Instant unlock for free plans
