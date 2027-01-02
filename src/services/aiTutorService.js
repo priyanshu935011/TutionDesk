@@ -419,14 +419,16 @@ export function ensureTutorSession(sessionId, sessionMeta = {}) {
 }
 
 /**
- * Helper: Detect whether a turn should render synchronized step-by-step equations/derivations
- * on the Live Notebook Blackboard.
+ * Helper: Render synchronized step-by-step explanations on the Live Notebook Blackboard
+ * for ALL student questions (math, science, theory, follow-ups, or camera snaps).
+ * Only skips the board for pure 1-2 word greetings/pleasantries.
  */
 function shouldUseBlackboard(userSpeech = "", hasImage = false) {
   if (hasImage) return true;
-  const q = String(userSpeech || "").toLowerCase();
-  return /\b(solve|derive|derivation|formula|equation|reaction|balance|calculate|numerical|proof|prove|integrate|differentiate|factor|simplify|step by step|steps|mechanism|find the value|find x|quadratic|trigonometry|molarity|stoichiometry|ohm|newton|kinematics|thermodynamics)\b/.test(q) ||
-    /[=+\-*/^√∫]/.test(q);
+  const q = String(userSpeech || "").trim().toLowerCase();
+  if (!q) return false;
+  const isPureGreeting = /^(hi|hii|hello|hey|namaste|ok|okay|haan|yes|no|thanks|thank you|bye|good morning|good evening|good night)[!.\s]*$/i.test(q);
+  return !isPureGreeting;
 }
 
 /**
@@ -643,10 +645,11 @@ STEP: Substitute Values || a = 2, b = 5, c = -3 → D = 25 + 24 = 49 || Yahan a 
 STEP: Final Answer || x = 1/2 or x = -3 || Forty nine ka square root seven hota hai, toh x ki do values aayi—half aur minus three. Clear hua?
 
 RULES:
-- For simple 1-step questions (like 2 + 2 or a quick fact), use just 2 crisp steps (Working + Final Answer). For multi-step problems, use 3 to 5 crystal-clear steps.
+- Use this exact \`STEP:\` format for EVERY question — whether it is a numerical/math problem, a science/biology concept, a definition, or a follow-up doubt.
+- For simple 1-step questions (like 2 + 2 or a quick fact), use 2 crisp steps (Working / Core Concept + Final Answer). For multi-step problems or conceptual explanations, use 3 to 5 crystal-clear steps (e.g., Core Idea → Key Formula / Mechanism → Example → Key Takeaway).
 - NEVER just repeat the question — actually teach WHY each step works and do every calculation aloud in plain spoken words.
 - In the Spoken Explanation (after the second \`||\`), use ZERO markdown, ZERO LaTeX, and speak math naturally ("two plus two equals four", "two x squared", "H two S O four").
-- Put clean Unicode math/chemistry strictly in the Board Equation (between the first and second \`||\`).`
+- Put clean Unicode math/chemistry or crisp bullet notes strictly in the Board Content (between the first and second \`||\`).`
     : `Student says: "${effectiveSpeech}"
 ${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 natural words like 'Haan bolo—' or 'Sure, go ahead—' and pivot immediately to their question.)" : ""}
 ${autoSubjectDirective}
@@ -827,17 +830,41 @@ Speak any math or chemistry in plain spoken words ("x squared", "H two O", "nine
       if (lineBuffer.trim().length > 0) {
         lineBuffer += "\n";
         extractBoardLines();
-        if (nextChunkIndex === 0 && fullRawReply) {
-          // Graceful fallback if model returned plain prose instead of STEP lines
-          const cleanProse = fullRawReply.replace(/^STEP\s*:/gim, "").replace(/\|\|/g, " ").trim();
+        lineBuffer = "";
+      }
+      if (collectedBoardSteps.length === 0 && fullRawReply && fullRawReply.trim().length > 0) {
+        // Guaranteed fallback: if model emitted plain prose instead of STEP lines,
+        // split cleanly into step cards so the blackboard is NEVER blank.
+        const cleanProse = fullRawReply
+          .replace(/^STEP\s*:/gim, "")
+          .replace(/\|\|/g, " — ")
+          .trim();
+        const proseParts = cleanProse
+          .split(/(?<=[.!?।])\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (proseParts.length <= 1) {
           dispatchChunk(cleanProse, {
             step: 1,
-            boardTitle: "Step-by-Step Solution",
+            boardTitle: "Explanation",
             boardContent: cleanProse,
             boardType: "step",
           });
+        } else {
+          // Group into 2-4 crisp step cards
+          const stepSize = Math.max(1, Math.ceil(proseParts.length / 3));
+          for (let i = 0; i < proseParts.length; i += stepSize) {
+            const slice = proseParts.slice(i, i + stepSize).join(" ");
+            const stepNum = Math.floor(i / stepSize) + 1;
+            const isLast = i + stepSize >= proseParts.length;
+            dispatchChunk(slice, {
+              step: stepNum,
+              boardTitle: isLast ? "Key Takeaway" : `Step ${stepNum}`,
+              boardContent: slice,
+              boardType: isLast ? "answer" : "step",
+            });
+          }
         }
-        lineBuffer = "";
       }
     } else if (sentenceBuffer.trim().length > 0) {
       dispatchChunk(sentenceBuffer.trim());

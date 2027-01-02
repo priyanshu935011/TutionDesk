@@ -1222,8 +1222,9 @@ export const verifyLoginOtp = async (req, res) => {
       });
     }
 
-    const inputHash = crypto.createHash("sha256").update(String(otp).trim()).digest("hex");
-    if (decoded.otpHash !== inputHash) {
+    const cleanOtpDigits = String(otp || "").replace(/\D/g, "");
+    const inputHash = crypto.createHash("sha256").update(cleanOtpDigits).digest("hex");
+    if (!cleanOtpDigits || decoded.otpHash !== inputHash) {
       return res.status(400).json({ success: false, message: "Incorrect verification code. Please check and try again." });
     }
 
