@@ -24,6 +24,7 @@ import {
 import { getStudentStreaks, recordStudentStreakActivity } from "../controllers/streakController.js";
 import { getStudentTodayQotd, submitStudentQotdAttempt } from "../controllers/qotdController.js";
 import { getStudentStudyAnalytics } from "../controllers/studentD2cController.js";
+import { recordStudyTimeHeartbeat, getStudyTimeSummary } from "../controllers/studyTimeController.js";
 import protectStudent from "../middleware/studentAuthMiddleware.js";
 
 const router = express.Router();
@@ -55,6 +56,8 @@ router.post("/streaks/record", recordStudentStreakActivity);
 router.get("/qotd", getStudentTodayQotd);
 router.post("/qotd/attempt", submitStudentQotdAttempt);
 router.get("/study-analytics", getStudentStudyAnalytics);
+router.post("/study-time/heartbeat", recordStudyTimeHeartbeat);
+router.get("/study-time/summary", getStudyTimeSummary);
 router.get("/notes/:id/download", downloadStudentNote);
 router.get("/notifications", getStudentNotifications);
 router.put("/notifications/read-all", async (req, res) => {
