@@ -12,7 +12,7 @@ import Note from "../models/Note.js";
 import Student from "../models/Student.js";
 import SystemSetting from "../models/SystemSetting.js";
 import cloudinary from "../utils/cloudinary.js";
-import { getCashfreeConfig, checkCashfreeOrderStatus } from "./paymentController.js";
+import { getCashfreeConfig, checkCashfreeOrderStatus, verifyCashfreeOrderWithRetry } from "./paymentController.js";
 import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
 import { clearCachePattern, deleteCache, getOrSetSWR } from "../utils/cache.js";
 import { captureEvent } from "../utils/telemetry.js";
@@ -2510,13 +2510,10 @@ export const verifyStorePayment = async (req, res) => {
     }
 
     const config = await getCashfreeConfig();
-    let cfStatus = await checkCashfreeOrderStatus(order.cfOrderId || cfOrderId, config);
-
-    // If still pending, wait 1.5s and retry once to give Cashfree time to record the payment
-    if (cfStatus?.status === "pending") {
-      await new Promise((r) => setTimeout(r, 1500));
-      cfStatus = await checkCashfreeOrderStatus(order.cfOrderId || cfOrderId, config);
-    }
+    const cfStatus = await verifyCashfreeOrderWithRetry(order.cfOrderId || cfOrderId, config, {
+      maxAttempts: 4,
+      delayMs: 1500,
+    });
 
     const isPaid =
       order.paymentStatus === "paid" ||
@@ -3227,11 +3224,10 @@ export const verifyPassPayment = async (req, res) => {
     }
 
     const config = await getCashfreeConfig();
-    let cfStatus = await checkCashfreeOrderStatus(order.cfOrderId || cfOrderId, config);
-    if (cfStatus?.status === "pending") {
-      await new Promise((r) => setTimeout(r, 1500));
-      cfStatus = await checkCashfreeOrderStatus(order.cfOrderId || cfOrderId, config);
-    }
+    const cfStatus = await verifyCashfreeOrderWithRetry(order.cfOrderId || cfOrderId, config, {
+      maxAttempts: 4,
+      delayMs: 1500,
+    });
 
     const isPaid =
       order.paymentStatus === "paid" ||

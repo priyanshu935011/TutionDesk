@@ -13,7 +13,7 @@ import CashfreePayment from "../models/CashfreePayment.js";
 import TestSeriesAttempt from "../models/TestSeriesAttempt.js";
 import TestResult from "../models/TestResult.js";
 import StudentStreak from "../models/StudentStreak.js";
-import { getCashfreeConfig, getBaseUrl, checkCashfreeOrderStatus } from "./paymentController.js";
+import { getCashfreeConfig, getBaseUrl, checkCashfreeOrderStatus, verifyCashfreeOrderWithRetry } from "./paymentController.js";
 import { callGeminiRaw, extractJsonFromText } from "../services/aiService.js";
 import {
   getOrCreateStudentEntitlement,
@@ -1418,18 +1418,22 @@ export const createPackageOrder = async (req, res) => {
     }
 
     const cycleForPayment = String(pkg.billingCycle || pkg.billing_cycle || "monthly").toLowerCase();
-    // Cashfree / Gateway Order Record
+    // Cashfree / Gateway Order Record (respects cashfree_payments NOT NULL + type/status CHECK constraints)
     await CashfreePayment.create({
+      institute: student?.institute || null,
+      instituteName: student?.instituteName || "ClassTech Direct",
       orderId: cfOrderId,
       cfOrderId,
+      paymentSessionId,
       plan: cycleForPayment,
-      type: "student_premium",
+      type: "subscription",
       amount: finalAmount,
       currency: "INR",
       purpose: `ClassTech Premium: ${pkg.title || pkg.name || "Subscription"}`,
-      status: "PENDING",
+      status: "pending",
       studentId,
       metadata: {
+        paymentCategory: "student_premium",
         packageId: String(pkg._id || pkg.id),
         packageName: pkg.title || pkg.name,
         billingCycle: cycleForPayment,
@@ -1459,7 +1463,9 @@ export const createPackageOrder = async (req, res) => {
 
 export const verifyAndUnlockPackage = async (req, res) => {
   try {
-    const studentId = String(req.user?.studentId || req.user?.id || req.body.studentId);
+    const studentId = String(
+      req.student?._id || req.student?.id || req.user?.studentId || req.user?.id || req.body.studentId || ""
+    );
     const { orderId, cfOrderId, packageId } = req.body;
     const targetOrderId = cfOrderId || orderId;
 
@@ -1497,11 +1503,10 @@ export const verifyAndUnlockPackage = async (req, res) => {
         isPaid = true;
       } else {
         const config = await getCashfreeConfig();
-        let cfStatus = await checkCashfreeOrderStatus(targetOrderId, config);
-        if (cfStatus?.status === "pending") {
-          await new Promise((r) => setTimeout(r, 1200));
-          cfStatus = await checkCashfreeOrderStatus(targetOrderId, config);
-        }
+        const cfStatus = await verifyCashfreeOrderWithRetry(targetOrderId, config, {
+          maxAttempts: 4,
+          delayMs: 1500,
+        });
         isPaid =
           cfStatus?.status === "success" ||
           cfStatus?.status === "paid" ||
@@ -1523,7 +1528,7 @@ export const verifyAndUnlockPackage = async (req, res) => {
     }
 
     if (paymentRecord) {
-      paymentRecord.status = "SUCCESS";
+      paymentRecord.status = "success";
       await paymentRecord.save().catch(() => {});
     }
 

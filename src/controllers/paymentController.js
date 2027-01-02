@@ -216,25 +216,23 @@ export const checkCashfreeOrderStatus = async (cfOrderId, config) => {
 
   for (const baseUrl of tryUrls) {
     try {
-      // 1. Check order payments list (v2023-08-01)
+      // 1. Check main order entity FIRST (only fall over to alternate env if order itself is 404)
+      const orderRes = await axios.get(`${baseUrl}/orders/${cfOrderId}`, { headers, timeout: 10000 });
+      const orderData = orderRes.data || {};
+      const orderStatus = String(orderData.order_status || "").toUpperCase();
+
+      // 2. Check order payments list (v2023-08-01); never abort primary check if /payments 404s briefly
       let paymentsData = [];
       try {
         const payRes = await axios.get(`${baseUrl}/orders/${cfOrderId}/payments`, { headers, timeout: 10000 });
         paymentsData = Array.isArray(payRes.data) ? payRes.data : [];
-      } catch (payErr) {
-        if (payErr.response?.status === 404) {
-          continue;
-        }
+      } catch (_) {
+        paymentsData = [];
       }
 
       const hasSuccessPayment = paymentsData.some(
         (p) => String(p?.payment_status || "").toUpperCase() === "SUCCESS"
       );
-
-      // 2. Check main order entity
-      const orderRes = await axios.get(`${baseUrl}/orders/${cfOrderId}`, { headers, timeout: 10000 });
-      const orderData = orderRes.data || {};
-      const orderStatus = String(orderData.order_status || "").toUpperCase();
 
       if (orderStatus === "PAID" || hasSuccessPayment) {
         return {
@@ -261,6 +259,25 @@ export const checkCashfreeOrderStatus = async (cfOrderId, config) => {
   }
 
   return { status: "pending", rawData: {} };
+};
+
+/**
+ * Polls Cashfree order status with short backoff to absorb UPI / NPCI settlement
+ * latency (2–5s) when the native SDK returns immediately after payment.
+ * Returns immediately on "success" or terminal "failed".
+ */
+export const verifyCashfreeOrderWithRetry = async (
+  cfOrderId,
+  config,
+  { maxAttempts = 4, delayMs = 1500 } = {}
+) => {
+  let result = await checkCashfreeOrderStatus(cfOrderId, config);
+  for (let attempt = 1; attempt < maxAttempts; attempt++) {
+    if (result?.status !== "pending") break;
+    await new Promise((r) => setTimeout(r, delayMs));
+    result = await checkCashfreeOrderStatus(cfOrderId, config);
+  }
+  return result;
 };
 
 const getCoveragePlan = (planStr) => {
@@ -390,7 +407,7 @@ export const createPaymentSession = async (req, res) => {
       
       await CashfreePayment.create({
         institute: instituteId,
-        instituteName: institute.name,
+        instituteName: institute?.name || "Tuition",
         plan: coveragePlan,
         amount,
         type: "recurring",
@@ -435,7 +452,7 @@ export const createPaymentSession = async (req, res) => {
 
       await CashfreePayment.create({
         institute: instituteId,
-        instituteName: institute.name,
+        instituteName: institute?.name || "Tuition",
         plan: coveragePlan,
         amount,
         type: "one_time",
@@ -521,7 +538,7 @@ export const verifyPayment = async (req, res) => {
         console.error("verifyPayment recurring error:", subErr.response?.data || subErr.message);
       }
     } else {
-      const result = await checkCashfreeOrderStatus(payment.cfOrderId || cleanOrderId, config);
+      const result = await verifyCashfreeOrderWithRetry(payment.cfOrderId || cleanOrderId, config);
       status = result.status;
       rawData = result.rawData;
     }
@@ -678,7 +695,7 @@ export const handleCashfreeWebhook = async (req, res) => {
           } else if (payment.type === "ai_wallet_recharge") {
             // Correctly topup AI credits balance
             await creditInstituteAiWallet(payment.institute, payment.amount);
-          } else {
+          } else if (payment.institute) {
             const institute = await Institute.findById(payment.institute);
             if (institute) {
               const coveragePlan = getCoveragePlan(payment.plan);
@@ -2172,7 +2189,7 @@ export const createWalletRechargeSession = async (req, res) => {
 
     await CashfreePayment.create({
       institute: instituteId,
-      instituteName: institute.name,
+      instituteName: institute?.name || "Tuition",
       plan: "wallet_recharge",
       amount: Number(amount),
       type: "wallet_recharge",
@@ -2233,7 +2250,7 @@ export const verifyWalletRecharge = async (req, res) => {
     }
 
     const config = await getCashfreeConfig();
-    const result = await checkCashfreeOrderStatus(payment.cfOrderId || cleanOrderId, config);
+    const result = await verifyCashfreeOrderWithRetry(payment.cfOrderId || cleanOrderId, config);
 
     payment.status = result.status;
     if (result.rawData && Object.keys(result.rawData).length > 0) {
@@ -2394,7 +2411,7 @@ export const verifyAiCreditRecharge = async (req, res) => {
     }
 
     const config = await getCashfreeConfig();
-    const result = await checkCashfreeOrderStatus(payment.cfOrderId || cleanOrderId, config);
+    const result = await verifyCashfreeOrderWithRetry(payment.cfOrderId || cleanOrderId, config);
 
     payment.status = result.status;
     if (result.rawData && Object.keys(result.rawData).length > 0) {
@@ -2727,7 +2744,7 @@ export const verifyPublicPaymentOrder = async (req, res) => {
       return res.status(400).json({ message: "Cashfree gateway credentials not available." });
     }
 
-    const result = await checkCashfreeOrderStatus(payment.cfOrderId || cleanOrderId, config);
+    const result = await verifyCashfreeOrderWithRetry(payment.cfOrderId || cleanOrderId, config);
     payment.status = result.status;
     if (result.rawData && Object.keys(result.rawData).length > 0) {
       payment.cfPaymentDetails = {

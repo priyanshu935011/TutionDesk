@@ -3543,21 +3543,20 @@ class SupabaseModel {
           "institute_expenses", "institute_incomes", "staff_salaries", "staff_attendances",
           "marketing_templates", "marketing_media",
           "marketing_templates_v2", "marketing_template_versions", "marketing_categories",
-          "marketing_assets", "institute_marketing_designs", "marketing_exports", "marketing_template_usage"
+          "marketing_assets", "institute_marketing_designs", "marketing_exports", "marketing_template_usage",
+          "cashfree_payments", "orders", "student_classtech_passes", "student_entitlements", "payments"
         ];
         const isStrictTable = strictTables.includes(this.tableName) || this.tableName.startsWith("video_");
 
+        // Only blacklist a table into MISSING_TABLES when the table genuinely does not exist.
+        // Never poison MISSING_TABLES on row-level constraint errors (23502 NOT NULL / 22P02 UUID).
         if (!isStrictTable && (
           error.code === "42P01" ||
           error.code === "PGRST205" ||
-          error.code === "22P02" ||
-          error.code === "23502" ||
-          error.message.includes("violates not-null constraint") ||
-          error.message.includes("invalid input syntax for type uuid") ||
           error.message.includes("Could not find the table") ||
           (error.message.includes("relation") && error.message.includes("does not exist"))
         )) {
-          console.warn(`Table "${this.tableName}" constraint error (${error.code || error.message}). Dynamically switching to local fallback store.`);
+          console.warn(`Table "${this.tableName}" missing (${error.code || error.message}). Dynamically switching to local fallback store.`);
           MISSING_TABLES.add(this.tableName);
           return this.create(doc);
         }

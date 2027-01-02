@@ -22,6 +22,7 @@ import {
   getCashfreeConfig,
   getBaseUrl,
   checkCashfreeOrderStatus,
+  verifyCashfreeOrderWithRetry,
   creditInstituteWallet,
   creditInstituteAiWallet,
   getClientBaseUrl,
@@ -994,7 +995,7 @@ export const createSalesInstituteRechargeLink = async (req, res) => {
 
     const record = await CashfreePayment.create({
       institute: institute._id || institute.id,
-      instituteName: institute.name,
+      instituteName: institute?.name || "Tuition",
       plan: paymentType,
       amount: num,
       type: paymentType,
@@ -1072,7 +1073,7 @@ export const verifySalesInstituteRecharge = async (req, res) => {
       return res.status(400).json({ message: "Cashfree gateway credentials not available." });
     }
 
-    const result = await checkCashfreeOrderStatus(payment.cfOrderId || cleanOrderId, config);
+    const result = await verifyCashfreeOrderWithRetry(payment.cfOrderId || cleanOrderId, config);
     payment.status = result.status;
     if (result.rawData && Object.keys(result.rawData).length > 0) {
       payment.cfPaymentDetails = {
@@ -1220,8 +1221,8 @@ export const createSalesSubscriptionPaymentLink = async (req, res) => {
 
     await CashfreePayment.create({
       institute: institute._id || institute.id,
-      instituteName: institute.name,
-      plan: institute.subscriptionPlan,
+      instituteName: institute?.name || "Tuition",
+      plan: institute?.subscriptionPlan || "monthly",
       amount,
       type: "subscription",
       status: "pending",
@@ -1310,7 +1311,7 @@ export const verifySalesSubscriptionPayment = async (req, res) => {
       return res.status(400).json({ message: "Cashfree gateway credentials not available." });
     }
 
-    const result = await checkCashfreeOrderStatus(payment?.cfOrderId || cleanOrderId, config);
+    const result = await verifyCashfreeOrderWithRetry(payment?.cfOrderId || cleanOrderId, config);
 
     if (payment) {
       payment.status = result.status;
