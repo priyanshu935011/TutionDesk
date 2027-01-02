@@ -503,6 +503,7 @@ export async function interactWithTutor({
   });
 
   const boardSteps = [];
+  const audioChunks = [];
   let combinedReply = "";
   let firstAudioBase64 = null;
   const usedSpeaker = tutor.voiceSpeaker || sarvamService.getSpeakerForTutor(tutor.id, tutor.gender);
@@ -519,6 +520,13 @@ export async function interactWithTutor({
       if (!firstAudioBase64 && chunk.audioBase64) {
         firstAudioBase64 = chunk.audioBase64;
       }
+      audioChunks.push({
+        chunkIndex: chunk.chunkIndex,
+        text: chunk.text,
+        audioBase64: chunk.audioBase64 || null,
+        boardStep: chunk.boardStep || null,
+        voiceProvider: chunk.voiceProvider || "native",
+      });
       if (chunk.boardStep) {
         boardSteps.push(chunk.boardStep);
       }
@@ -531,6 +539,7 @@ export async function interactWithTutor({
     sessionId: session.id,
     reply: combinedReply,
     audioBase64: firstAudioBase64,
+    audioChunks,
     boardSteps,
     speaker: usedSpeaker,
     voiceProvider: firstAudioBase64 ? "sarvam" : "native",
@@ -625,17 +634,18 @@ ${recentTurns}
 You are ${tutor.name}, a real Indian personal tuition teacher explaining this live in ${session.language} on a phone call while writing steps on a notebook board.
 ${hasImage ? "Read the question from the attached image carefully and explain the FULL solution step by step." : "Explain the FULL solution step by step out loud — NEVER just repeat the question or skip steps."}
 
-OUTPUT FORMAT (CRITICAL — EASY & RELIABLE):
+OUTPUT FORMAT (CRITICAL — FAST & RELIABLE):
 Write each step as a single line starting with \`STEP:\` followed by \`Title || Board Equation || Natural Spoken Explanation\`.
+Keep Step 1's spoken explanation SUPER SHORT (6-11 words) so the student hears your voice in ~1 second while the rest of the steps stream right behind it!
 Example:
-STEP: Formula || ax² + bx + c = 0, x = (-b ± √(b² - 4ac)) / 2a || Achha dekho, ye quadratic equation hai, toh hum quadratic formula lagayenge.
+STEP: Quick Approach || ax² + bx + c = 0 || Achha dekho, yeh quadratic equation hai, chalo solve karte hain.
 STEP: Substitute Values || a = 2, b = 5, c = -3 → D = 25 + 24 = 49 || Yahan a hai two, b hai five, aur c hai minus three. Discriminant nikalte hain—five squared hua twenty five, plus twenty four equals forty nine.
 STEP: Final Answer || x = 1/2 or x = -3 || Forty nine ka square root seven hota hai, toh x ki do values aayi—half aur minus three. Clear hua?
 
 RULES:
-- Give 3 to 5 crystal-clear teaching steps.
-- NEVER just repeat the question as your only step — actually teach WHY each step works and do every calculation aloud in plain spoken words.
-- In the Spoken Explanation (after the second \`||\`), use ZERO markdown, ZERO LaTeX, and speak math naturally ("two x squared", "equals", "H two S O four").
+- For simple 1-step questions (like 2 + 2 or a quick fact), use just 2 crisp steps (Working + Final Answer). For multi-step problems, use 3 to 5 crystal-clear steps.
+- NEVER just repeat the question — actually teach WHY each step works and do every calculation aloud in plain spoken words.
+- In the Spoken Explanation (after the second \`||\`), use ZERO markdown, ZERO LaTeX, and speak math naturally ("two plus two equals four", "two x squared", "H two S O four").
 - Put clean Unicode math/chemistry strictly in the Board Equation (between the first and second \`||\`).`
     : `Student says: "${effectiveSpeech}"
 ${isInterruption ? "(The student just interrupted you. Acknowledge warmly in 2-3 natural words like 'Haan bolo—' or 'Sure, go ahead—' and pivot immediately to their question.)" : ""}
