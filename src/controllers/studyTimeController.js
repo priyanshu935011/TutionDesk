@@ -42,11 +42,12 @@ export const recordStudyTimeHeartbeat = async (req, res) => {
     }
 
     const rawDelta = Number(req.body?.deltaSeconds ?? 0);
-    // Clamp per-heartbeat delta safely between 0 and 600s (10 mins)
+    // Clamp per-heartbeat delta safely between 0 and 1800s (30 mins for offline batch recovery)
     const deltaSeconds = Number.isFinite(rawDelta)
-      ? Math.max(0, Math.min(600, Math.round(rawDelta)))
+      ? Math.max(0, Math.min(1800, Math.round(rawDelta)))
       : 0;
     const isNewSession = req.body?.isNewSession === true;
+    const includeWeekly = isNewSession || req.body?.includeWeekly === true;
 
     const clientDate = String(req.body?.studyDate || "").trim();
     const todayIst = getIstDateString();
@@ -105,7 +106,16 @@ export const recordStudyTimeHeartbeat = async (req, res) => {
       todaySeconds = nextSeconds;
     }
 
-    // Fetch current week's total minutes for cross-device Profile Weekly Snapshot sync
+    // Only fetch current week's total on session startup (or explicit request)
+    // so regular 5-minute / pause heartbeats execute just 1 indexed DB upsert.
+    if (!includeWeekly) {
+      return res.status(200).json({
+        success: true,
+        studyDate,
+        todaySeconds,
+      });
+    }
+
     const weekStart = getIstWeekStartString();
     const { data: weekRows } = await supabase
       .from("student_daily_study_time")
