@@ -13,6 +13,7 @@ import Student from "../models/Student.js";
 import SystemSetting from "../models/SystemSetting.js";
 import cloudinary from "../utils/cloudinary.js";
 import { getCashfreeConfig, checkCashfreeOrderStatus, verifyCashfreeOrderWithRetry } from "./paymentController.js";
+import { fulfillStudentPremiumPayment } from "./studentD2cController.js";
 import { callGeminiApi, extractJsonFromText } from "../services/aiService.js";
 import { clearCachePattern, deleteCache, getOrSetSWR } from "../utils/cache.js";
 import { captureEvent } from "../utils/telemetry.js";
@@ -2649,6 +2650,345 @@ export const verifyStorePayment = async (req, res) => {
   } catch (err) {
     console.error("verifyStorePayment error:", err);
     res.status(500).json({ message: "Failed to verify store payment", error: err.message });
+  }
+};
+
+/**
+ * Shared idempotent Store Product / Bundle fulfillment helper.
+ */
+export const fulfillStoreOrderByRecord = async (order, cfStatus = {}, actorUserId = null) => {
+  if (!order) return { fulfilled: false };
+  if (order.paymentStatus === "paid") return { fulfilled: true, alreadyPaid: true, order };
+
+  order.paymentStatus = "paid";
+  order.cfPaymentId =
+    cfStatus?.payment_id ||
+    cfStatus?.cf_payment_id ||
+    cfStatus?.rawData?.payments?.find(
+      (p) => String(p?.payment_status || "").toUpperCase() === "SUCCESS"
+    )?.cf_payment_id ||
+    order.cfOrderId;
+
+  let hasOffline = false;
+  for (const item of order.items || []) {
+    if (item.isDigital === false || item.productType === "offline") {
+      hasOffline = true;
+      continue;
+    }
+
+    const fcDeckId = extractFlashcardDeckId(item);
+    if (fcDeckId) {
+      await cloneStoreFlashcardDeckForStudent({
+        templateDeckId: fcDeckId,
+        studentId: order.studentId,
+        instituteId: order.instituteId || null,
+        productTitle: item.title,
+        subject: item.subject || "",
+        topic: item.topic || "",
+      });
+      continue;
+    }
+
+    const unlockedPdfUrl = resolveUnlockedNotePdfUrl(item);
+    if (unlockedPdfUrl) {
+      const resolvedType = resolveUnlockedNoteType(item);
+      try {
+        await Note.create({
+          institute: order.instituteId || null,
+          createdBy: actorUserId || order.studentId,
+          title: item.notesTitle || item.title,
+          pdfUrl: unlockedPdfUrl,
+          pdfPublicId: `store_purchased_${order.orderNumber}`,
+          targetType: "student",
+          students: [order.studentId],
+          category: "Store Notes",
+          type: resolvedType,
+          notesType: resolvedType,
+          subject: item.subject || "",
+          topic: item.topic || "",
+          isPurchased: true,
+        });
+      } catch (nErr) {
+        console.warn("Failed to create note record for purchased item:", nErr.message);
+      }
+    }
+
+    if (Array.isArray(item.bundleItems)) {
+      for (const bItem of item.bundleItems) {
+        if (bItem.type === "notes" && bItem.url) {
+          try {
+            await Note.create({
+              institute: order.instituteId || null,
+              createdBy: actorUserId || order.studentId,
+              title: bItem.title || "Bundle Notes",
+              pdfUrl: bItem.url,
+              pdfPublicId: `store_bundle_${order.orderNumber}`,
+              targetType: "student",
+              students: [order.studentId],
+              category: "Store Notes",
+              type: "Chapter Notes",
+              isPurchased: true,
+            });
+          } catch (_) {}
+        }
+      }
+    }
+
+    await unlockSubjectBundleResources({
+      item,
+      order,
+      studentId: order.studentId,
+      createdBy: actorUserId || order.studentId,
+      publicIdPrefix: "store_bundle",
+    });
+  }
+
+  order.fulfillmentStatus = hasOffline ? "processing" : "fulfilled";
+  await order.save();
+
+  try {
+    const sId = String(order.studentId || "");
+    if (sId) {
+      await deleteCache(`student:test_series:${sId}`);
+      await deleteCache(`student:notes:${sId}`);
+      await deleteCache(`student:flashcards:dashboard:${sId}`);
+      await deleteCache(`student:purchased_product_ids:${sId}`);
+    }
+    await clearCachePattern(`student:test_series:*`);
+    await clearCachePattern(`student:notes:*`);
+    await clearCachePattern(`student:flashcards:dashboard:*`);
+    await clearCachePattern(`student:purchased_product_ids:*`);
+  } catch (_) {}
+
+  return { fulfilled: true, order };
+};
+
+/**
+ * Shared idempotent ClassTech All-Access Pass fulfillment helper.
+ */
+export const fulfillPassOrderByRecord = async (order, cfStatus = {}) => {
+  if (!order) return { fulfilled: false };
+  const sId = String(order.studentId || "");
+  if (order.paymentStatus === "paid") {
+    const activePass = sId ? await getStudentActivePass(sId) : null;
+    return { fulfilled: true, alreadyPaid: true, order, pass: activePass };
+  }
+
+  order.paymentStatus = "paid";
+  order.cfPaymentId =
+    cfStatus?.payment_id ||
+    cfStatus?.cf_payment_id ||
+    cfStatus?.rawData?.payments?.find(
+      (p) => String(p?.payment_status || "").toUpperCase() === "SUCCESS"
+    )?.cf_payment_id ||
+    order.cfOrderId;
+  order.fulfillmentStatus = "fulfilled";
+  await order.save();
+
+  const setting = await SystemSetting.findOne({ key: "store_settings" });
+  const passConfig = setting?.value?.classtechPass || {
+    validityDays: 365,
+    title: "ClassTech All-Access Pass",
+  };
+  const validityDays = Number(passConfig.validityDays || 365);
+  const validUntil = new Date(Date.now() + validityDays * 24 * 60 * 60 * 1000);
+
+  const studentPass = await StudentPass.create({
+    studentId: sId,
+    passTitle: passConfig.title || "ClassTech All-Access Pass",
+    price: Number(order.totalAmount || 999),
+    validityDays,
+    orderId: order.orderNumber,
+    cfOrderId: order.cfOrderId,
+    paymentId: order.cfPaymentId,
+    status: "active",
+    validFrom: new Date(),
+    validUntil,
+    claimedProducts: [],
+  });
+
+  if (sId) await invalidateStudentPassCaches(sId);
+  return { fulfilled: true, order, pass: studentPass };
+};
+
+/**
+ * POST /api/store/student/reconcile-pending-orders
+ * Automatically reconciles any pending/processing Student Premium, Pass, or Store
+ * orders from the last 24 hours (or a specific `cfOrderId`) against Cashfree.
+ */
+export const reconcilePendingStudentOrders = async (req, res) => {
+  try {
+    const studentId =
+      req.headers["x-student-id"] ||
+      req.body?.studentId ||
+      req.student?._id ||
+      req.student?.id ||
+      req.user?.studentId ||
+      req.user?._id ||
+      req.user?.id;
+
+    if (!studentId) {
+      return res.status(401).json({ success: false, message: "Unauthorized student" });
+    }
+
+    const candidateIds = [studentId, String(studentId)];
+    if (req.student?._id) candidateIds.push(String(req.student._id));
+    if (req.student?.id) candidateIds.push(String(req.student.id));
+    if (req.user?.studentId) candidateIds.push(String(req.user.studentId));
+    if (req.user?._id) candidateIds.push(String(req.user._id));
+    if (req.user?.id) candidateIds.push(String(req.user.id));
+    const uniqueIds = [...new Set(candidateIds.filter(Boolean).map(String))];
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuidIds = uniqueIds.filter((id) => uuidRegex.test(id));
+    const targetCfOrderId = String(req.body?.cfOrderId || "").trim();
+    const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+    let config = null;
+    try {
+      config = await getCashfreeConfig();
+    } catch (_) {
+      return res.json({
+        success: true,
+        unlockedCount: 0,
+        unlocked: [],
+        failedCount: 0,
+        processingOrders: [],
+        pendingPremiumOrder: null,
+        pendingStoreOrder: null,
+      });
+    }
+
+    const [rawOrders, cfRows] = await Promise.all([
+      Order.find({ studentId: { $in: uniqueIds } }).sort({ createdAt: -1 }).catch(() => []),
+      uuidIds.length > 0
+        ? supabase
+            .from("cashfree_payments")
+            .select("id, order_id, cf_order_id, plan, type, amount, currency, purpose, status, student_id, metadata, created_at")
+            .in("student_id", uuidIds)
+            .order("created_at", { ascending: false })
+            .limit(12)
+            .then((r) => r.data || [])
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const unlocked = [];
+    let failedCount = 0;
+    const processingOrders = [];
+    let checkedCount = 0;
+    const MAX_CHECKS = 6;
+
+    // 1. Reconcile pending Store & Pass orders
+    for (const ord of rawOrders || []) {
+      const st = String(ord.paymentStatus || "pending").toLowerCase();
+      if (st !== "pending" && st !== "processing") continue;
+      const cfId = String(ord.cfOrderId || "").trim();
+      if (!cfId) continue;
+      if (targetCfOrderId && cfId !== targetCfOrderId) continue;
+      const createdIso = new Date(ord.createdAt || 0).toISOString();
+      if (!targetCfOrderId && createdIso < cutoffIso) continue;
+      if (checkedCount >= MAX_CHECKS) break;
+      checkedCount++;
+
+      const items = Array.isArray(ord.items) ? ord.items : [];
+      const isPass =
+        String(ord.orderNumber || "").toUpperCase().startsWith("PASS") ||
+        cfId.startsWith("pass_") ||
+        items.some((it) => String(it?.productType || "").toLowerCase() === "pass");
+
+      const cfStatus = await checkCashfreeOrderStatus(cfId, config);
+      if (cfStatus?.status === "success") {
+        if (isPass) {
+          await fulfillPassOrderByRecord(ord, cfStatus);
+          unlocked.push({ category: "pass", cfOrderId: cfId, title: "ClassTech All-Access Pass" });
+        } else {
+          await fulfillStoreOrderByRecord(ord, cfStatus, req.user?._id || studentId);
+          unlocked.push({
+            category: "product",
+            cfOrderId: cfId,
+            title: items[0]?.title || "Store Order",
+          });
+        }
+      } else if (cfStatus?.status === "failed") {
+        ord.paymentStatus = "failed";
+        await ord.save().catch(() => {});
+        failedCount++;
+      } else {
+        processingOrders.push({
+          orderCategory: isPass ? "pass" : "product",
+          orderNumber: ord.orderNumber || cfId,
+          cfOrderId: cfId,
+          amount: Number(ord.totalAmount || 0),
+          title: isPass
+            ? "ClassTech All-Access Pass"
+            : items[0]?.title || "Store Order",
+          createdAt: ord.createdAt,
+        });
+      }
+    }
+
+    // 2. Reconcile pending ClassTech Premium orders in cashfree_payments
+    for (const row of cfRows || []) {
+      const st = String(row.status || "pending").toLowerCase();
+      if (st !== "pending" && st !== "processing") continue;
+      const cfId = String(row.cf_order_id || row.order_id || "").trim();
+      if (!cfId) continue;
+      if (targetCfOrderId && cfId !== targetCfOrderId) continue;
+      if (!targetCfOrderId && String(row.created_at || "") < cutoffIso) continue;
+      if (checkedCount >= MAX_CHECKS) break;
+      checkedCount++;
+
+      const cfStatus = await checkCashfreeOrderStatus(cfId, config);
+      const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+      const title = meta.packageName || row.purpose || "ClassTech Premium";
+
+      if (cfStatus?.status === "success") {
+        await supabase
+          .from("cashfree_payments")
+          .update({ status: "success", updated_at: new Date().toISOString() })
+          .eq("id", row.id);
+        await fulfillStudentPremiumPayment({
+          studentId: String(row.student_id || studentId),
+          packageId: meta.packageId || null,
+          cfOrderId: cfId,
+          extraStudentIds: uniqueIds,
+        });
+        unlocked.push({ category: "premium", cfOrderId: cfId, title });
+      } else if (cfStatus?.status === "failed") {
+        await supabase
+          .from("cashfree_payments")
+          .update({ status: "failed", updated_at: new Date().toISOString() })
+          .eq("id", row.id);
+        failedCount++;
+      } else {
+        processingOrders.push({
+          orderCategory: "premium",
+          orderNumber: `PREM-${cfId.replace(/[^a-zA-Z0-9]/g, "").slice(-8).toUpperCase()}`,
+          cfOrderId: cfId,
+          amount: Number(row.amount || 0),
+          title,
+          createdAt: row.created_at,
+        });
+      }
+    }
+
+    const pendingPremiumOrder =
+      processingOrders.find((o) => o.orderCategory === "premium") || null;
+    const pendingStoreOrder =
+      processingOrders.find((o) => o.orderCategory === "product" || o.orderCategory === "pass") || null;
+
+    return res.json({
+      success: true,
+      unlockedCount: unlocked.length,
+      unlocked,
+      failedCount,
+      processingOrders,
+      pendingPremiumOrder,
+      pendingStoreOrder,
+    });
+  } catch (err) {
+    console.error("reconcilePendingStudentOrders error:", err);
+    return res.status(500).json({ success: false, message: "Could not reconcile pending orders." });
   }
 };
 

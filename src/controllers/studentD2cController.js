@@ -1461,6 +1461,133 @@ export const createPackageOrder = async (req, res) => {
   }
 };
 
+/**
+ * Shared, idempotent ClassTech Premium fulfillment helper used by:
+ * 1. Direct client verification (`verifyAndUnlockPackage`)
+ * 2. Cashfree server-to-server webhook (`handleCashfreeWebhook`)
+ * 3. Startup / Orders pending-payment reconciler (`reconcilePendingStudentOrders`)
+ */
+export const fulfillStudentPremiumPayment = async ({
+  studentId,
+  packageId = null,
+  cfOrderId = null,
+  paymentRecord = null,
+  extraStudentIds = [],
+}) => {
+  let payRec = paymentRecord;
+  if (!payRec && cfOrderId) {
+    payRec = await CashfreePayment.findOne({
+      $or: [{ orderId: cfOrderId }, { cfOrderId }],
+    }).catch(() => null);
+  }
+
+  const resolvedStudentId = String(
+    studentId || payRec?.studentId || payRec?.student_id || ""
+  ).trim();
+  if (!resolvedStudentId) {
+    return { fulfilled: false, reason: "missing_student_id" };
+  }
+
+  const authoritativePackageId =
+    payRec?.metadata?.packageId || packageId || null;
+  let pkg = null;
+  if (authoritativePackageId) {
+    pkg = await StudentPackage.findById(authoritativePackageId).catch(() => null);
+  }
+  if (!pkg) {
+    const pkgs = (await StudentPackage.find({ isActive: true })) || [];
+    const premiumPkgs = pkgs
+      .filter((p) => (p.tier || "").toLowerCase() === "premium" || (p.slug || "").includes("premium"))
+      .sort((a, b) => {
+        const rank = (c) => (String(c || "monthly").toLowerCase() === "monthly" ? 1 : 2);
+        return rank(a.billingCycle || a.billing_cycle) - rank(b.billingCycle || b.billing_cycle);
+      });
+    pkg = premiumPkgs[0] || pkgs[0];
+  }
+  if (!pkg) {
+    return { fulfilled: false, reason: "package_not_found" };
+  }
+
+  if (payRec && String(payRec.status || "").toLowerCase() !== "success") {
+    payRec.status = "success";
+    await payRec.save().catch(() => {});
+  }
+
+  const entitlement = await getOrCreateStudentEntitlement(resolvedStudentId);
+  entitlement.activePackage = pkg._id || pkg.id;
+  entitlement.tier = "premium";
+
+  const now = new Date();
+  const cycle = String(
+    payRec?.metadata?.billingCycle || pkg.billingCycle || pkg.billing_cycle || "monthly"
+  ).toLowerCase();
+  if (cycle === "yearly") {
+    now.setFullYear(now.getFullYear() + 1);
+  } else {
+    now.setMonth(now.getMonth() + 1);
+  }
+  entitlement.packageExpiresAt = now;
+  await entitlement.save();
+
+  for (const altId of extraStudentIds) {
+    if (altId && String(altId) !== resolvedStudentId) {
+      try {
+        const altEnt = await getOrCreateStudentEntitlement(String(altId));
+        if (altEnt) {
+          altEnt.activePackage = pkg._id || pkg.id;
+          altEnt.tier = "premium";
+          altEnt.packageExpiresAt = now;
+          await altEnt.save();
+        }
+      } catch (_) {}
+    }
+  }
+
+  const pkgQuotas = normalizePackageQuotas(pkg);
+  const quotaUpgrade = await addStudentPremiumFlashcards(
+    resolvedStudentId,
+    pkgQuotas.aiFlashcardsLimit,
+    [resolvedStudentId, ...extraStudentIds].filter(Boolean)
+  );
+
+  try {
+    const stRecord = await Student.findById(resolvedStudentId);
+    if (stRecord) {
+      const cf = getStudentCustomFields(stRecord);
+      if (cf.welcomeOffer && !cf.welcomeOffer.redeemedAt) {
+        cf.welcomeOffer = { ...cf.welcomeOffer, redeemedAt: new Date().toISOString() };
+        stRecord.customFields = cf;
+        if (typeof stRecord.markModified === "function") stRecord.markModified("customFields");
+        await stRecord.save();
+      }
+    }
+  } catch (_) {}
+
+  await clearCachePattern("student:sync:").catch(() => {});
+  await clearCachePattern("student:dashboard:").catch(() => {});
+
+  const finalAmount = Number(payRec?.amount || pkg.discountedPrice || pkg.discounted_price || pkg.price || 0);
+  captureEvent(
+    "server_premium_activated",
+    {
+      plan_type: "premium",
+      billing_cycle: cycle,
+      amount: finalAmount,
+      package_id: String(pkg._id || pkg.id),
+    },
+    resolvedStudentId
+  ).catch(() => {});
+
+  return {
+    fulfilled: true,
+    pkg,
+    cycle,
+    entitlement,
+    quota: quotaUpgrade,
+    expiresAt: entitlement.packageExpiresAt,
+  };
+};
+
 export const verifyAndUnlockPackage = async (req, res) => {
   try {
     const studentId = String(
@@ -1527,86 +1654,27 @@ export const verifyAndUnlockPackage = async (req, res) => {
       });
     }
 
-    if (paymentRecord) {
-      paymentRecord.status = "success";
-      await paymentRecord.save().catch(() => {});
-    }
-
-    const entitlement = await getOrCreateStudentEntitlement(studentId);
-    entitlement.activePackage = pkg._id || pkg.id;
-    entitlement.tier = "premium";
-
-    // Set expiration based on billingCycle
-    const now = new Date();
-    const cycle = (pkg.billingCycle || pkg.billing_cycle || "monthly").toLowerCase();
-    if (cycle === "yearly") {
-      now.setFullYear(now.getFullYear() + 1);
-    } else {
-      now.setMonth(now.getMonth() + 1);
-    }
-    entitlement.packageExpiresAt = now;
-    await entitlement.save();
-
-    // Also sync entitlement under req.user.id if different from req.user.studentId
-    const altUserId = req.user?.id && String(req.user.id) !== String(studentId) ? String(req.user.id) : null;
-    if (altUserId) {
-      try {
-        const altEnt = await getOrCreateStudentEntitlement(altUserId);
-        if (altEnt) {
-          altEnt.activePackage = pkg._id || pkg.id;
-          altEnt.tier = "premium";
-          altEnt.packageExpiresAt = now;
-          await altEnt.save();
-        }
-      } catch (_) {}
-    }
-
-    // Award configured premium flashcards quota and update student table plan_tier = 'premium'
-    const pkgQuotas = normalizePackageQuotas(pkg);
-    const quotaUpgrade = await addStudentPremiumFlashcards(
+    const result = await fulfillStudentPremiumPayment({
       studentId,
-      pkgQuotas.aiFlashcardsLimit,
-      [req.user?.id, req.user?.studentId, req.user?.phone, req.user?.enrollmentNumber]
-    );
-
-    // Mark welcome offer redeemed if active
-    try {
-      const stRecord = await Student.findById(studentId);
-      if (stRecord) {
-        const cf = getStudentCustomFields(stRecord);
-        if (cf.welcomeOffer && !cf.welcomeOffer.redeemedAt) {
-          cf.welcomeOffer = { ...cf.welcomeOffer, redeemedAt: new Date().toISOString() };
-          stRecord.customFields = cf;
-          if (typeof stRecord.markModified === "function") stRecord.markModified("customFields");
-          await stRecord.save();
-        }
-      }
-    } catch (_) {}
-
-    // Clear student sync & dashboard caches so updated premium status & limits reflect immediately
-    await clearCachePattern("student:sync:").catch(() => {});
-    await clearCachePattern("student:dashboard:").catch(() => {});
-
-    // Server-verified PostHog conversion event (non-blocking)
-    captureEvent(
-      "server_premium_activated",
-      {
-        plan_type: "premium",
-        billing_cycle: cycle,
-        amount: finalAmount,
-        package_id: String(pkg._id || pkg.id),
-      },
-      studentId
-    ).catch(() => {});
+      packageId: pkg._id || pkg.id,
+      cfOrderId: targetOrderId,
+      paymentRecord,
+      extraStudentIds: [
+        req.user?.id,
+        req.user?.studentId,
+        req.user?.phone,
+        req.user?.enrollmentNumber,
+      ].filter(Boolean),
+    });
 
     return res.json({
       success: true,
       message: `🎉 Congratulations! ${pkg.title || pkg.name} is now active on your account.`,
       tier: "premium",
       isPremium: true,
-      expiresAt: entitlement.packageExpiresAt,
-      entitlement,
-      quota: quotaUpgrade,
+      expiresAt: result.expiresAt,
+      entitlement: result.entitlement,
+      quota: result.quota,
     });
   } catch (error) {
     console.error("verifyAndUnlockPackage error:", error);

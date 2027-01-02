@@ -6,6 +6,8 @@ import { clearCachePattern } from "../utils/cache.js";
 import { sendRenewalReceiptEmail, invalidateSmtpConfigCache } from "../utils/mailer.js";
 import nodemailer from "nodemailer";
 import CashfreePayment from "../models/CashfreePayment.js";
+import { fulfillStudentPremiumPayment } from "./studentD2cController.js";
+import { fulfillStoreOrderByRecord, fulfillPassOrderByRecord } from "./storeController.js";
 import Institute from "../models/Institute.js";
 import User from "../models/User.js";
 import { resolveSubscriptionEnd } from "../utils/subscription.js";
@@ -689,7 +691,19 @@ export const handleCashfreeWebhook = async (req, res) => {
         await payment.save();
 
         if (payment.status === "success" && !wasAlreadySuccess) {
-          if (payment.type === "wallet_recharge") {
+          const isStudentPremium =
+            Boolean(payment.studentId || payment.student_id) ||
+            cleanOrderId.startsWith("prem_") ||
+            payment.metadata?.paymentCategory === "student_premium";
+
+          if (isStudentPremium) {
+            await fulfillStudentPremiumPayment({
+              studentId: String(payment.studentId || payment.student_id || ""),
+              packageId: payment.metadata?.packageId || null,
+              cfOrderId: cleanOrderId,
+              paymentRecord: payment,
+            });
+          } else if (payment.type === "wallet_recharge") {
             // Correctly topup wallet balance
             await creditInstituteWallet(payment.institute, payment.amount);
           } else if (payment.type === "ai_wallet_recharge") {
@@ -762,64 +776,41 @@ export const handleCashfreeWebhook = async (req, res) => {
             }
           }
         }
-      } else if (cleanOrderId.startsWith("store_") || cleanOrderId.startsWith("ORD-")) {
+      } else if (
+        cleanOrderId.startsWith("store_") ||
+        cleanOrderId.startsWith("pass_") ||
+        cleanOrderId.startsWith("ORD-") ||
+        cleanOrderId.startsWith("PASS-")
+      ) {
         const order = await Order.findOne({
           $or: [{ cfOrderId: cleanOrderId }, { orderNumber: cleanOrderId }],
         });
         if (order && order.paymentStatus !== "paid") {
           const type = rawBody?.type;
-          const orderStatus = rawBody?.data?.order?.order_status;
+          const orderStatus = String(rawBody?.data?.order?.order_status || "").toUpperCase();
           if (type === "ORDER_PAID" || orderStatus === "PAID") {
-            order.paymentStatus = "paid";
-            order.cfPaymentId = rawBody?.data?.payment?.cf_payment_id || cleanOrderId;
-            let hasOffline = false;
-            for (const item of order.items || []) {
-              if (item.isDigital === false || item.productType === "offline") {
-                hasOffline = true;
-                continue;
-              }
-              const digitalUrl = String(item.digitalFileUrl || item.digital_file_url || "").trim();
-              if (digitalUrl.toLowerCase().startsWith("flashcard_deck:")) {
-                try {
-                  const { cloneStoreFlashcardDeckForStudent } = await import("../services/flashcardService.js");
-                  await cloneStoreFlashcardDeckForStudent({
-                    templateDeckId: digitalUrl.slice("flashcard_deck:".length).trim(),
-                    studentId: order.studentId,
-                    instituteId: order.instituteId || null,
-                    productTitle: item.title,
-                    subject: item.subject || "",
-                    topic: item.topic || "",
-                  });
-                } catch (_) {}
-                continue;
-              }
-              const unlockedPdfUrl =
-                item.notesPdfUrl ||
-                (item.productType !== "test_series" && item.productType !== "offline" && item.productType !== "flashcards"
-                  ? item.digitalFileUrl
-                  : "");
-              if (unlockedPdfUrl) {
-                try {
-                  await Note.create({
-                    institute: order.instituteId || null,
-                    createdBy: order.studentId,
-                    title: item.notesTitle || item.title,
-                    pdfUrl: unlockedPdfUrl,
-                    pdfPublicId: `store_purchased_${order.orderNumber}`,
-                    targetType: "student",
-                    students: [order.studentId],
-                    category: "Store Notes",
-                    type: item.notesType || (item.productType && item.productType !== "notes" ? String(item.productType).replace(/[_-]+/g, " ") : "Chapter Notes"),
-                    notesType: item.notesType || (item.productType && item.productType !== "notes" ? String(item.productType).replace(/[_-]+/g, " ") : "Chapter Notes"),
-                    subject: item.subject || "",
-                    topic: item.topic || "",
-                    isPurchased: true,
-                  });
-                } catch (_) {}
-              }
+            const cfStatusPayload = {
+              cf_payment_id: rawBody?.data?.payment?.cf_payment_id || cleanOrderId,
+              rawData: rawBody?.data || {},
+            };
+            const isPassOrder =
+              cleanOrderId.startsWith("pass_") ||
+              String(order.orderNumber || "").toUpperCase().startsWith("PASS") ||
+              (Array.isArray(order.items) &&
+                order.items.some((it) => String(it?.productType || "").toLowerCase() === "pass"));
+
+            if (isPassOrder) {
+              await fulfillPassOrderByRecord(order, cfStatusPayload);
+            } else {
+              await fulfillStoreOrderByRecord(order, cfStatusPayload, order.studentId);
             }
-            order.fulfillmentStatus = hasOffline ? "processing" : "fulfilled";
-            await order.save();
+          } else if (
+            type === "ORDER_FAILED" ||
+            type === "PAYMENT_FAILED_WEBHOOK" ||
+            ["EXPIRED", "CANCELLED", "FAILED"].includes(orderStatus)
+          ) {
+            order.paymentStatus = "failed";
+            await order.save().catch(() => {});
           }
         }
       }

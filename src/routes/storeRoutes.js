@@ -39,6 +39,7 @@ import {
   storeCheckout,
   verifyStorePayment,
   getStudentOrders,
+  reconcilePendingStudentOrders,
   getClassTechPassDetails,
   getStudentPassStatus,
   claimProductWithPass,
@@ -85,6 +86,7 @@ router.get("/pass/details", edgeCache({ maxAge: 60, sMaxAge: 300, staleWhileReva
 
 // ---------------- STUDENT PROTECTED STORE ROUTES ----------------
 router.get("/student/orders", studentAuth, getStudentOrders);
+router.post("/student/reconcile-pending-orders", studentAuth, reconcilePendingStudentOrders);
 router.get("/student/addresses", studentAuth, getStudentAddresses);
 router.post("/student/addresses", studentAuth, createStudentAddress);
 router.put("/student/addresses/:id", studentAuth, updateStudentAddress);
