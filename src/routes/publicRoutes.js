@@ -175,6 +175,73 @@ router.get("/dpdp-notice", getPublicDpdpNotice);
 // Public active Student AI Theme Calendar (IST date-resolved)
 router.get("/theme-calendar/today", getPublicTodayTheme);
 
+// Public Android/Mobile app version & remote force-update policy (SWR cached 2m)
+router.get("/app-version", async (_req, res) => {
+  try {
+    const payload = await getOrSetSWR(
+      "public:app_version:v1",
+      async () => {
+        let dbVal = {};
+        try {
+          const setting = await SystemSetting.findOne({ key: "app_version_config" });
+          if (setting?.value) {
+            dbVal = typeof setting.value === "string" ? JSON.parse(setting.value) : setting.value;
+          }
+        } catch (_) {}
+
+        const envMin = Number(process.env.ANDROID_MIN_VERSION_CODE);
+        const envLatest = Number(process.env.ANDROID_LATEST_VERSION_CODE);
+        const minVersionCode =
+          Number.isFinite(envMin) && envMin > 0
+            ? envMin
+            : Number(dbVal.minVersionCode || 1);
+        const latestVersionCode =
+          Number.isFinite(envLatest) && envLatest > 0
+            ? envLatest
+            : Number(dbVal.latestVersionCode || 105);
+        const forceUpdate =
+          process.env.ANDROID_FORCE_UPDATE === "true" || dbVal.forceUpdate === true;
+
+        return {
+          success: true,
+          android: {
+            minVersionCode,
+            latestVersionCode,
+            latestVersionName:
+              process.env.ANDROID_LATEST_VERSION_NAME ||
+              dbVal.latestVersionName ||
+              "3.0.0",
+            forceUpdate,
+            updateMessage:
+              process.env.ANDROID_UPDATE_MESSAGE ||
+              dbVal.updateMessage ||
+              "A newer, faster version of ClassTech is available on Google Play.",
+            playStoreUrl:
+              process.env.ANDROID_PLAY_STORE_URL ||
+              dbVal.playStoreUrl ||
+              "https://play.google.com/store/apps/details?id=com.classtech.classtech_tuition",
+          },
+        };
+      },
+      { ttlSeconds: 120, staleSeconds: 1800 }
+    );
+    return res.json(payload);
+  } catch (error) {
+    console.error("Public app-version route error:", error);
+    return res.status(200).json({
+      success: false,
+      android: {
+        minVersionCode: 1,
+        latestVersionCode: 105,
+        latestVersionName: "3.0.0",
+        forceUpdate: false,
+        playStoreUrl:
+          "https://play.google.com/store/apps/details?id=com.classtech.classtech_tuition",
+      },
+    });
+  }
+});
+
 // Public payment checkout & verification routes
 router.get("/pay/:orderId", getPublicPaymentOrder);
 router.post("/pay/:orderId/verify", verifyPublicPaymentOrder);
