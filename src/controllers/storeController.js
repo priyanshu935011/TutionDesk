@@ -2659,6 +2659,7 @@ export const getStudentOrders = async (req, res) => {
       req.query.studentId ||
       req.student?._id ||
       req.student?.id ||
+      req.user?.studentId ||
       req.user?._id ||
       req.user?.id;
 
@@ -2669,16 +2670,131 @@ export const getStudentOrders = async (req, res) => {
     const candidateIds = [studentId, String(studentId)];
     if (req.student?._id) candidateIds.push(req.student._id, String(req.student._id));
     if (req.student?.id) candidateIds.push(req.student.id, String(req.student.id));
+    if (req.user?.studentId) candidateIds.push(req.user.studentId, String(req.user.studentId));
+    if (req.user?._id) candidateIds.push(req.user._id, String(req.user._id));
+    if (req.user?.id) candidateIds.push(req.user.id, String(req.user.id));
     if (Array.isArray(req.students)) {
       req.students.forEach((s) => {
         if (s._id) candidateIds.push(s._id, String(s._id));
         if (s.id) candidateIds.push(s.id, String(s.id));
       });
     }
-    const uniqueIds = [...new Set(candidateIds.filter(Boolean))];
+    const uniqueIds = [...new Set(candidateIds.filter(Boolean).map(String))];
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuidIds = uniqueIds.filter((id) => uuidRegex.test(id));
 
-    const orders = await Order.find({ studentId: { $in: uniqueIds } }).sort({ createdAt: -1 });
-    res.json({ orders: orders || [] });
+    const normalizeStatus = (raw) => {
+      const s = String(raw || "pending").trim().toLowerCase();
+      if (s === "paid" || s === "success" || s === "completed" || s === "active") return "success";
+      if (s === "failed") return "failed";
+      if (s === "cancelled" || s === "canceled" || s === "expired") return "cancelled";
+      if (s === "refunded") return "refunded";
+      return "processing";
+    };
+
+    // Fetch Store/Pass orders, ClassTech Premium gateway records, and StudentPasses in parallel
+    const [rawOrders, cfRowsRes, passRows] = await Promise.all([
+      Order.find({ studentId: { $in: uniqueIds } }).sort({ createdAt: -1 }).catch(() => []),
+      uuidIds.length > 0
+        ? supabase
+            .from("cashfree_payments")
+            .select("id, order_id, cf_order_id, plan, type, amount, currency, purpose, status, student_id, metadata, created_at")
+            .in("student_id", uuidIds)
+            .order("created_at", { ascending: false })
+            .then((r) => r.data || [])
+            .catch(() => [])
+        : Promise.resolve([]),
+      StudentPass.find({ studentId: { $in: uniqueIds } }).catch(() => []),
+    ]);
+
+    const seenCfIds = new Set();
+    const unifiedOrders = [];
+
+    // 1. Store Products, Bundles & Pass Orders
+    for (const ord of rawOrders || []) {
+      const plain = typeof ord.toObject === "function" ? ord.toObject() : { ...ord };
+      const items = Array.isArray(plain.items) ? plain.items : [];
+      const cfId = String(plain.cfOrderId || plain.cf_order_id || "").trim();
+      if (cfId) seenCfIds.add(cfId);
+
+      const isPassOrder =
+        String(plain.orderNumber || "").toUpperCase().startsWith("PASS") ||
+        cfId.startsWith("pass_") ||
+        items.some((it) => String(it?.productType || "").toLowerCase() === "pass");
+
+      unifiedOrders.push({
+        ...plain,
+        orderCategory: isPassOrder ? "pass" : "product",
+        paymentStatus: normalizeStatus(plain.paymentStatus || plain.payment_status),
+        createdAt: plain.createdAt || plain.created_at || new Date().toISOString(),
+      });
+    }
+
+    // 2. ClassTech Premium Subscriptions from cashfree_payments
+    for (const row of cfRowsRes || []) {
+      const cfId = String(row.cf_order_id || row.order_id || "").trim();
+      if (cfId && seenCfIds.has(cfId)) continue;
+      if (cfId) seenCfIds.add(cfId);
+
+      const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+      const billingCycle = String(meta.billingCycle || row.plan || "monthly").toLowerCase();
+      const cycleLabel = billingCycle === "yearly" ? "Yearly" : "Monthly";
+      const title = meta.packageName || row.purpose || `ClassTech Premium (${cycleLabel})`;
+      const shortCode = (cfId || String(row.id || "")).replace(/[^a-zA-Z0-9]/g, "").slice(-8).toUpperCase();
+
+      unifiedOrders.push({
+        _id: row.id,
+        id: row.id,
+        orderNumber: `PREM-${shortCode || "ORDER"}`,
+        orderCategory: "premium",
+        paymentStatus: normalizeStatus(row.status),
+        totalAmount: Number(row.amount || 0),
+        currency: row.currency || "INR",
+        cfOrderId: cfId,
+        createdAt: row.created_at || new Date().toISOString(),
+        items: [
+          {
+            title,
+            price: Number(row.amount || 0),
+            productType: "premium",
+            billingCycle,
+            isDigital: true,
+          },
+        ],
+      });
+    }
+
+    // 3. Any standalone ClassTech Pass records not already represented in orders
+    for (const p of passRows || []) {
+      const plain = typeof p.toObject === "function" ? p.toObject() : { ...p };
+      const cfId = String(plain.cfOrderId || plain.cf_order_id || "").trim();
+      if (cfId && seenCfIds.has(cfId)) continue;
+      if (cfId) seenCfIds.add(cfId);
+
+      unifiedOrders.push({
+        _id: plain._id || plain.id,
+        id: plain._id || plain.id,
+        orderNumber: plain.orderId || `PASS-${String(plain._id || plain.id || "").slice(-8).toUpperCase()}`,
+        orderCategory: "pass",
+        paymentStatus: normalizeStatus(plain.status || "success"),
+        totalAmount: Number(plain.price || 0),
+        currency: "INR",
+        cfOrderId: cfId,
+        createdAt: plain.createdAt || plain.created_at || plain.validFrom || new Date().toISOString(),
+        items: [
+          {
+            title: plain.passTitle || "ClassTech All-Access Pass",
+            price: Number(plain.price || 0),
+            productType: "pass",
+            isDigital: true,
+          },
+        ],
+      });
+    }
+
+    unifiedOrders.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+    res.json({ success: true, orders: unifiedOrders });
   } catch (err) {
     console.error("getStudentOrders error:", err);
     res.status(500).json({ message: "Failed to fetch student orders", error: err.message });
